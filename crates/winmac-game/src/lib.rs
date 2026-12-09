@@ -8,6 +8,7 @@ pub mod hooks;
 // The title functions of mip streaming that name memory (`WINMAC_MIPS_ON_CARD`).
 pub mod mips;
 pub mod pipelines;
+pub mod prompts;
 pub mod settings;
 pub mod sgd5;
 pub mod shaderpack;
@@ -32,6 +33,8 @@ pub struct KnownBuild {
     /// not finished a frame for 30 checks, which a world load streamed from
     /// slow storage and the first world frames outlast.
     pub hang_watchdog: &'static [CodePatch],
+    /// Checked offsets for the button prompt hook (`prompts::hook`).
+    pub key_prompts: prompts::HookOffsets,
 }
 
 /// Bytes to replace at an RVA of the mapped image, applied only where the
@@ -73,6 +76,11 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             replacement: &[0x66, 0x90],
         },
     ],
+    // From larp-macos cb78f61 (`larp-game/src/lib.rs`), the same executable.
+    key_prompts: prompts::HookOffsets {
+        movie_address_builder: prompts::PointerOffset(0x62f_3388),
+        string_assign: prompts::CodeOffset(0xeb_ba60),
+    },
 }];
 
 /// Looks up a build by the BLAKE3 hash of its executable.

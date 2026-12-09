@@ -682,6 +682,8 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // DualSense port: release the triggers and stop pad rumble first.
+    super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     winmac_gpu::pipeline::save_pipeline_cache();

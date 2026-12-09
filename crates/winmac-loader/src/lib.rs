@@ -67,6 +67,12 @@ pub use insertq::translate_insertq;
 mod rewrite;
 #[cfg(windows)]
 mod windows;
+// DualSense port (from larp-macos via mtl4): the R2 vehicle notch and the PS5
+// rumble curve, placed by `winmac_hle`'s PlayStation pad reader.
+#[cfg(windows)]
+pub mod ps5_rumble;
+#[cfg(windows)]
+pub mod vehicle_notch;
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
@@ -102,7 +108,8 @@ pub use threads::{disable_thread_calls, in_title_image};
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
+    BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
+    load_title_dlls,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

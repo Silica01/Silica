@@ -520,6 +520,33 @@ pub fn run(
     }
     winmac_loader::report_crashes();
     winmac_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // PlayStation button prompts (from larp-macos via mtl4): Cross / Circle /
+    // Square / Triangle, L1-R2, Touchpad in place of the Xbox letters, chosen
+    // once:
+    //   WINMAC_PROMPTS=auto (default): PlayStation symbols while a DualSense
+    //     or DualShock 4 is connected over HID, else the title's own;
+    //   WINMAC_PROMPTS=playstation|ps|dualsense: always PlayStation symbols;
+    //   WINMAC_PROMPTS=xbox: always the title's own.
+    if let Some(build) = known
+        && let Some(style) = prompt_style()
+    {
+        // SAFETY: no title thread runs yet.
+        match unsafe { winmac_game::prompts::hook::install(&image, build.key_prompts, style) } {
+            Ok(()) => println!("prompts        PlayStation symbols: hook placed"),
+            Err(refused) => println!("prompts        PlayStation symbols: {refused}"),
+        }
+    }
+    // DualSense port (from larp-macos via mtl4): the title's PS5 effects
+    // (adaptive triggers, light bar, R2 vehicle notch, rumble curve) go to a
+    // PlayStation pad read from HID; released again however `run` ends.
+    winmac_hle::modules::gameinput::install_dualsense_triggers();
+    struct PadReleaseGuard;
+    impl Drop for PadReleaseGuard {
+        fn drop(&mut self) {
+            winmac_hle::modules::gameinput::shutdown();
+        }
+    }
+    let _pad_release = PadReleaseGuard;
     winmac_hle::runtime::use_console_timers();
     if guard_lookup {
         winmac_loader::probe_guard::watch();
@@ -956,6 +983,27 @@ mod tests {
         #[cfg(not(target_arch = "x86_64"))]
         let expected_ok = true;
         assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
+    }
+}
+
+/// The button prompt style `WINMAC_PROMPTS` asks for (see `run`): `None`
+/// keeps the title's own Xbox prompts.
+#[cfg(windows)]
+fn prompt_style() -> Option<winmac_game::prompts::Style> {
+    use winmac_game::prompts::Style;
+    let asked = std::env::var("WINMAC_PROMPTS").unwrap_or_default();
+    match asked.trim().to_ascii_lowercase().as_str() {
+        "xbox" => None,
+        "playstation" | "ps" | "dualsense" => Some(Style::PlayStation),
+        _ => {
+            let pad = winmac_hle::modules::gameinput::playstation_pad_present();
+            tracing::info!(
+                playstation_pad = pad,
+                "prompts: WINMAC_PROMPTS=auto picked {}",
+                if pad { "PlayStation symbols" } else { "the title's own" }
+            );
+            pad.then_some(Style::PlayStation)
+        }
     }
 }
 

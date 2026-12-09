@@ -33,6 +33,84 @@ pub(crate) mod controls;
 #[cfg(any(windows, test))]
 #[path = "gameinput_menu.rs"]
 mod menu;
+// DualSense port (from larp-macos via mtl4): PlayStation pads read from HID,
+// with the title's PS5 effects (adaptive triggers, light bar, R2 notch, rumble
+// curve).
+mod playstation;
+mod ps5_trigger;
+
+/// Whether a PlayStation pad (DualSense, DualSense Edge, DualShock 4) is
+/// connected over HID.
+#[cfg(windows)]
+pub fn playstation_pad_present() -> bool {
+    playstation::present()
+}
+
+/// Whether an XInput pad is in any of the four slots right now (asked once at
+/// start for the prompt style: an empty slot is slow to answer).
+#[cfg(windows)]
+pub fn xinput_pad_present() -> bool {
+    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+    (0..4u32).any(|slot| {
+        let mut state = XINPUT_STATE::default();
+        // SAFETY: room for the state.
+        unsafe { XInputGetState(slot, &mut state) == 0 }
+    })
+}
+
+/// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble
+/// curve and light bar hooks in the title's image, and a console handler that
+/// releases the triggers on Ctrl+C / console close.
+pub fn install_dualsense_triggers() {
+    #[cfg(windows)]
+    {
+        playstation::install_hook();
+        install_console_ctrl_handler();
+    }
+}
+
+/// Releases DualSense adaptive triggers and stops the motors of the open
+/// PlayStation pads. Safe to call from any exit path, more than once.
+pub fn shutdown() {
+    #[cfg(windows)]
+    {
+        playstation::stop_rumble();
+    }
+}
+
+/// Stops rumble and releases the triggers of every open PlayStation pad.
+pub fn stop_playstation_rumble() -> bool {
+    #[cfg(windows)]
+    {
+        playstation::stop_rumble()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn install_console_ctrl_handler() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+    unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
+        // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
+        if ctrl_type <= 2 {
+            shutdown();
+        }
+        0 // FALSE: the default handler runs after the pads are released.
+    }
+    INSTALLED.call_once(|| {
+        // SAFETY: a process-lifetime console control handler.
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_ctrl), 1);
+        }
+    });
+}
 
 /// A `WINMAC_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
 /// `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them to
@@ -522,7 +600,9 @@ impl Device {
             // Low and high frequency.
             // macOS port: the one pad's too (`WINMAC_ONE_PAD`).
             rumble_motors: if index < PADS || one_pad && index == FALLBACK {
-                0x3
+                // DualSense port: the trigger motors too, so the title sends
+                // their levels (`set_rumble`'s `params[2..4]`).
+                if playstation::hooks_enabled() { 0xF } else { 0x3 }
             } else {
                 0
             },
@@ -1420,12 +1500,16 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index >= PADS && !one_pad {
         return;
     }
-    let [low, high, ..] = if params.is_null() {
+    let [low, high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    // DualSense port: the trigger levels become adaptive-trigger vibration.
+    if playstation::enabled() {
+        playstation::set_levels(left_trigger, right_trigger);
+    }
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The host pads the one pad takes in (asking the host again here would
     // move the pad watchdog's and watch's counts).
@@ -2002,8 +2086,18 @@ mod host {
         }
     }
 
+    /// DualSense port: the PlayStation HID pad (its connection id) in each
+    /// slot, `u64::MAX` for none; rumble for that slot goes to it.
+    static PS_SLOT_IDS: [std::sync::atomic::AtomicU64; PADS] =
+        [const { std::sync::atomic::AtomicU64::new(u64::MAX) }; PADS];
+
     #[derive(Default)]
     pub(super) struct Host {
+        /// DualSense port: the open PlayStation pads' latest states, read
+        /// once per poll (at slot 0).
+        ps_cache: Vec<(u64, PadState)>,
+        /// DualSense port: which slots XInput had a pad in at the last poll.
+        xinput_slot: [bool; PADS],
         empty_until: [Option<Instant>; PADS],
         /// macOS port: `WINMAC_INPUT_REFOCUS`.
         refocus: super::mac::Refocus,
@@ -2028,8 +2122,55 @@ mod host {
         }
     }
 
-    impl Source for Host {
-        fn pad(&mut self, slot: usize) -> Option<PadState> {
+    impl Host {
+        /// DualSense port: XInput's pad in `slot`, else a PlayStation HID
+        /// pad. `WINMAC_DUALSENSE` decides: `0` none, `1` in every slot
+        /// XInput leaves empty, unset only while XInput has no pad at all
+        /// (a remapper can show the same pad twice).
+        fn pad_or_playstation(&mut self, slot: usize) -> Option<PadState> {
+            use super::playstation::{self, Mode};
+            use std::sync::atomic::Ordering;
+            let mode = playstation::mode();
+            if slot == 0 {
+                if mode == Mode::Off {
+                    self.ps_cache.clear();
+                } else {
+                    playstation::pads_into(&mut self.ps_cache);
+                }
+            }
+            // Wine: XInput's pads that are only Wine's copies of the
+            // PlayStation pads read here are left out, so each pad is one
+            // pad and gets its triggers and light bar.
+            let copies = mode != Mode::Off
+                && !self.ps_cache.is_empty()
+                && playstation::xinput_pads_are_playstation();
+            if copies && slot == 0 {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!("PlayStation pads: XInput's pads are Wine's copies of them; read from HID instead");
+                });
+            }
+            let xinput = if copies { None } else { self.xinput_pad(slot) };
+            self.xinput_slot[slot] = xinput.is_some();
+            let blocked = mode == Mode::Off || mode == Mode::Auto && self.xinput_slot.iter().any(|&x| x);
+            if xinput.is_some() || blocked {
+                PS_SLOT_IDS[slot].store(u64::MAX, Ordering::Relaxed);
+                return xinput;
+            }
+            let empty_before = (0..slot).filter(|&i| !self.xinput_slot[i]).count();
+            match self.ps_cache.get(empty_before) {
+                Some(&(id, pad)) => {
+                    PS_SLOT_IDS[slot].store(id, Ordering::Relaxed);
+                    Some(pad)
+                }
+                None => {
+                    PS_SLOT_IDS[slot].store(u64::MAX, Ordering::Relaxed);
+                    None
+                }
+            }
+        }
+
+        fn xinput_pad(&mut self, slot: usize) -> Option<PadState> {
             // macOS port: `WINMAC_HOST_PADS=0` leaves every XInput slot empty, so
             // only the keyboard's stand-in pad exists (bench runs: a controller
             // waking over Bluetooth took over from the scripted keys and paused
@@ -2059,6 +2200,12 @@ mod host {
             let packet = state.dwPacketNumber;
             self.watch.pad(slot, Some((pad, packet)), now());
             self.rearm.pad(slot, Some(Some((pad, packet))), now())
+        }
+    }
+
+    impl Source for Host {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            self.pad_or_playstation(slot)
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
@@ -2109,6 +2256,12 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            // DualSense port: a PlayStation pad's slot rumbles that pad.
+            let ps_id = PS_SLOT_IDS[slot].load(std::sync::atomic::Ordering::Relaxed);
+            if ps_id != u64::MAX {
+                super::playstation::rumble(ps_id, low, high);
+                return;
+            }
             self.watch.rumble(slot, low, high, now());
             // macOS port: `WINMAC_PAD_RUMBLE=0` drops it; not while
             // `WINMAC_PAD_REARM` re-arms XInput.
@@ -2425,7 +2578,9 @@ mod tests {
         let p = one(hub);
         assert_eq!((p.buttons, p.left_x, p.left_y), (A | X, 1.0, -0.5));
         assert!(!hub.state().slots[2].connected);
-        assert_eq!(hub.devices[FALLBACK].info.rumble_motors, 0x3);
+        // DualSense port: the trigger motors too while the PS5 hooks may be placed.
+        let motors = if playstation::hooks_enabled() { 0xF } else { 0x3 };
+        assert_eq!(hub.devices[FALLBACK].info.rumble_motors, motors);
         let device: *const Device = &hub.devices[FALLBACK];
         set_rumble(device, &[1.0, 0.0, 0.0, 0.0]);
         assert_eq!(host.lock().unwrap().rumble, [(2, u16::MAX, 0)]);

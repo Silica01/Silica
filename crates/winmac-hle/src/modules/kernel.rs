@@ -243,6 +243,8 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::warn!(code, from = %host::callers(), "title exits");
     recorder_ending();
+    // DualSense port: no stiff triggers or running motors after the title.
+    super::gameinput::shutdown();
     host::exit(code)
 }
 
@@ -257,6 +259,8 @@ fn recorder_ending() {
 pub extern "C" fn abort() -> ! {
     tracing::error!(from = %host::callers(), "title aborts");
     recorder_ending();
+    // DualSense port: no stiff triggers or running motors after the title.
+    super::gameinput::shutdown();
     host::abort()
 }
 
@@ -265,6 +269,8 @@ pub extern "C" fn abort() -> ! {
 pub extern "C" fn terminate() -> ! {
     tracing::error!(from = %host::callers(), "title calls terminate");
     recorder_ending();
+    // DualSense port: no stiff triggers or running motors after the title.
+    super::gameinput::shutdown();
     host::abort()
 }
 
@@ -301,6 +307,8 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
     if process as isize == -1 {
         tracing::warn!(code, from = %host::callers(), "title terminates the process");
         recorder_ending();
+        // DualSense port: no stiff triggers or running motors after the title.
+        super::gameinput::shutdown();
     }
     host::terminate_process(process, code)
 }
