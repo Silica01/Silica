@@ -1,0 +1,293 @@
+//! The hooks placed in the title's own code for the layer's settings: what
+//! the build is `winmac_game::hooks`, the detours are the loader's.
+//! The title's pick of an upscaler is not detoured.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// `frame_settings_mgr_apply` as it was.
+static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
+/// `frame_settings_mgr_needs_update` as it was.
+static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `frame_settings_mgr_apply(manager, settings, flag)`: the
+/// layer's settings go into the block (`winmac_hle::settings`), then the
+/// function applies it. Every reader of the settings reads them from the
+/// block this makes current.
+extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) -> u64 {
+    // SAFETY: the title's settings block, 0x6F8 bytes, which it is about to
+    // read whole on this thread.
+    unsafe { winmac_hle::settings::applying(settings as *mut u8) };
+    // SAFETY: the function as it was, with its own arguments.
+    let original: extern "system" fn(usize, usize, u32) -> u64 =
+        unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
+    original(manager, settings, flag)
+}
+
+/// In place of `frame_settings_mgr_needs_update(manager)`, the condition
+/// of the update's node: a change of the layer's settings that takes
+/// effect in this run goes to the manager's set first
+/// (`winmac_hle::settings::asking`), then the condition answers with what
+/// the set left pending. One argument in rcx; `al` returned.
+extern "system" fn settings_asked(manager: usize) -> u64 {
+    // SAFETY: the title's settings manager, at the entry of its update's
+    // condition.
+    unsafe { winmac_hle::settings::asking(manager) };
+    // SAFETY: the function as it was, with its argument.
+    let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
+    original(manager)
+}
+
+/// Detours the title's settings apply and its settings manager's update
+/// in the image at `base`, if it is a build we have them for: the layer's
+/// settings (the settings file and the menu, `winmac_hle::settings`,
+/// among them the frame-rate cap of `WINMAC_FRAME_RATE`) reach the title
+/// at its own points. Call before the title runs, after the settings are
+/// loaded.
+pub fn settings(blake3_hex: &str, base: usize) {
+    let Some(m) = winmac_game::hooks::hooks(blake3_hex).and_then(|h| h.settings.as_ref()) else {
+        tracing::warn!("hook: none for this build (frame_settings_mgr_apply): the title's settings are not changed");
+        return;
+    };
+    let f = &m.apply;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet.
+    match unsafe {
+        winmac_loader::detour(base + f.rva, f.entry, f.rip_relative, settings_applied as *const () as usize, &SETTINGS_APPLY)
+    } {
+        Ok(()) => tracing::debug!("hook: frame_settings_mgr_apply at title+{:#x} (settings)", f.rva),
+        Err(e) => {
+            tracing::warn!("settings: frame_settings_mgr_apply at title+{:#x} not placed: {e}; the title's settings are not changed", f.rva);
+            return;
+        }
+    }
+    let f = &m.needs_update;
+    // SAFETY: as above.
+    let live = match unsafe {
+        winmac_loader::detour(base + f.rva, f.entry, f.rip_relative, settings_asked as *const () as usize, &SETTINGS_ASK)
+    } {
+        Ok(()) => {
+            tracing::debug!("hook: frame_settings_mgr_needs_update at title+{:#x} (settings changed while the title runs)", f.rva);
+            true
+        }
+        Err(e) => {
+            tracing::warn!("settings: frame_settings_mgr_needs_update at title+{:#x} not placed: {e}; every change waits for the next start", f.rva);
+            false
+        }
+    };
+    winmac_hle::settings::hooked(m, live);
+}
+
+/// Holds the title's world LOD scale at the value the
+/// `lod_scale` option asks for, in the image at `base`, if it is a build we
+/// have it for (`winmac_game::hooks::LodScale`). The title's LOD start-up
+/// stores 1.0 into it and a subsystem init 0.0, about 40 s into a run, and
+/// its per-frame consumer divides by it, so the option was lost for the
+/// rest of the session. The check runs in the settings manager update's
+/// condition, which the title asks every frame in the world; when that is
+/// not hooked, a thread every half second instead. Nothing is written while
+/// the option is at the title's own value. Call before the title runs,
+/// after `settings`.
+pub fn lod_scale(blake3_hex: &str, base: usize) {
+    let Some(r) = winmac_game::hooks::hooks(blake3_hex).and_then(|h| h.lod_scale.as_ref()) else {
+        tracing::warn!("hook: none for this build (lod scale hold): the title's LOD start-up wins after it runs");
+        return;
+    };
+    winmac_hle::settings::lod_scale_at(base + r.scale);
+    if winmac_hle::settings::live() {
+        return;
+    }
+    tracing::info!("settings: the update's condition is not watched: object detail distance held by a thread");
+    let started = std::thread::Builder::new().name("winmac-lod".to_owned()).spawn(|| {
+        loop {
+            winmac_hle::settings::lod_scale_once();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
+    if let Err(error) = started {
+        tracing::warn!("settings: object detail distance is not held, its thread did not start: {error}");
+    }
+}
+
+/// `xmem_alloc_wc_256_or_break` and `xmem_free_bvh` as they were.
+static BVH_ALLOC: AtomicUsize = AtomicUsize::new(0);
+static BVH_FREE: AtomicUsize = AtomicUsize::new(0);
+
+/// Beside `xmem_alloc_wc_256_or_break(size)`: the function as it was makes the block, and the
+/// layer remembers it (`winmac_gpu::bvh::structure_block`). The title's structure memory
+/// stays the title's.
+extern "system" fn bvh_alloc(size: u64) -> u64 {
+    // SAFETY: the function as it was, which takes the size and returns the address.
+    let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(BVH_ALLOC.load(Ordering::Acquire)) };
+    let at = original(size);
+    winmac_hle::bvh::structure_block(at, size);
+    at
+}
+
+/// Beside `xmem_free_bvh(memory)`: the layer ends what it holds at the address
+/// (`winmac_gpu::bvh::structure_freed`), then the function as it was gives the memory back;
+/// its `rax` is passed back.
+extern "system" fn bvh_freed(memory: u64) -> u64 {
+    winmac_hle::bvh::structure_freed(memory);
+    // SAFETY: the function as it was, which takes the address.
+    let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(BVH_FREE.load(Ordering::Acquire)) };
+    original(memory)
+}
+
+/// mac (`WINMAC_METAL_RT`): where the title counts its failed allocations of structure memory, for the
+/// counters' line.
+pub fn bvh_failures(blake3_hex: &str, base: usize) {
+    if let Some(at) = winmac_game::hooks::hooks(blake3_hex).and_then(|h| h.bvh_alloc_fail) {
+        winmac_hle::bvh::alloc_failures_at(base + at);
+    }
+}
+
+/// mac (`WINMAC_METAL_RT_FREE=1`): detours `xmem_alloc_wc_256_or_break`
+/// and `xmem_free_bvh` in the image at `base`, both or neither (both entries compared first),
+/// to observe them, and gives `winmac_gpu::bvh` the structure arena's global. Call before the
+/// title runs.
+pub fn bvh_memory(blake3_hex: &str, base: usize) -> bool {
+    let hooks = winmac_game::hooks::hooks(blake3_hex);
+    let (Some(alloc), Some(free), Some(arena)) = (hooks.and_then(|h| h.bvh_alloc), hooks.and_then(|h| h.bvh_free), hooks.and_then(|h| h.bvh_arena)) else {
+        tracing::warn!("hook: none for this build (xmem_alloc_wc_256_or_break, xmem_free_bvh, g_mem_bvh_arena_q): WINMAC_METAL_RT_FREE does nothing");
+        return false;
+    };
+    // SAFETY: the image is mapped at `base`; each entry's bytes are read.
+    let differs = [("xmem_alloc_wc_256_or_break", alloc), ("xmem_free_bvh", free)]
+        .into_iter()
+        .find(|(_, f)| unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry);
+    if let Some((name, f)) = differs {
+        tracing::warn!("hook: {name} at title+{:#x} is not the code the table names: WINMAC_METAL_RT_FREE does nothing", f.rva);
+        return false;
+    }
+    winmac_hle::bvh::arena_at(base + arena);
+    if let Some(at) = hooks.and_then(|h| h.bvh_alloc_fail) {
+        winmac_hle::bvh::alloc_failures_at(base + at);
+    }
+    let placed = [
+        ("xmem_alloc_wc_256_or_break", alloc, bvh_alloc as *const () as usize, &BVH_ALLOC),
+        ("xmem_free_bvh", free, bvh_freed as *const () as usize, &BVH_FREE),
+    ];
+    for (name, f, hook, original) in placed {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry compared above, and
+        // no title code runs yet. Each detour alone only observes and runs the function as it was.
+        match unsafe { winmac_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (Metal structures' frees)", f.rva),
+            Err(e) => {
+                tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
+                return false;
+            }
+        }
+    }
+    println!("metal rt       the title's structure memory's alloc and free are observed (WINMAC_METAL_RT_FREE=1)");
+    true
+}
+
+/// The FidelityFX object's render size as it was.
+static FSR_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
+/// The frame reset's callback that sets the sizes, as it was.
+static RESET_SIZES: AtomicUsize = AtomicUsize::new(0);
+/// `frame_post_frame_token` as it was.
+static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `frame_reset_cb_output_render_size()`: what the settings ask
+/// of the render size is taken (`winmac_hle::settings::scale`
+/// `resetting`), then the function itself, which asks the upscaler's
+/// render size, as does every callback of the reset after it.
+extern "system" fn reset_sizes() {
+    winmac_hle::settings::scale::resetting();
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, which takes nothing and returns nothing.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };
+    original()
+}
+
+/// In place of `frame_upscaler_fsr_render_size`: the function itself, then,
+/// where the settings ask for one, a render size of ours over its results:
+/// the part of the output size asked for, on the title's grid
+/// (`winmac_hle::settings::scale` `render_size`). With nothing asked the
+/// title's own stands (0.6667 of the output as a Series S).
+extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
+    type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was.
+    let original: Original = unsafe { std::mem::transmute(FSR_RENDER_SIZE.load(Ordering::Acquire)) };
+    let result = original(fsr, width, height, out_width, out_height);
+    // SAFETY: the two results the title's function has just written.
+    let own = unsafe { (width.read(), height.read()) };
+    match winmac_hle::settings::scale::render_size(out_width, out_height, own) {
+        Some((w, h)) => {
+            // SAFETY: as above.
+            unsafe {
+                width.write(w);
+                height.write(h);
+            }
+            h
+        }
+        None => result,
+    }
+}
+
+/// In place of `frame_post_frame_token(token)`, which the render thread
+/// calls as it begins a frame: a change of the render size not yet taken
+/// asks for the title's frame reset (`winmac_hle::settings::scale`
+/// `render_frame_begins`), then the function, which posts the item the
+/// submit thread runs.
+extern "system" fn frame_token_posting(token: u64) -> u64 {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
+    winmac_hle::settings::scale::render_frame_begins();
+    original(token)
+}
+
+/// Detours the render size of the title's FidelityFX path in the image at
+/// `base`, the frame reset's callback that sets the sizes and the render
+/// thread's posting of a frame's token, if it is a build we have them for:
+/// the settings' upscaler mode is then the render size, and a change of it
+/// is taken while the title runs (without the last two, at the next
+/// start). Call before the title runs, after the settings are loaded.
+pub fn upscaler_mode(blake3_hex: &str, base: usize) {
+    let hooks = winmac_game::hooks::hooks(blake3_hex);
+    let Some(mode) = hooks.and_then(|h| h.upscaler_mode.as_ref()) else {
+        tracing::warn!("hook: none for this build (frame_upscaler_fsr_render_size): the settings' upscaler mode is not used");
+        return;
+    };
+    let f = &mode.render_size;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { winmac_loader::detour(base + f.rva, f.entry, f.rip_relative, fsr_render_size as *const () as usize, &FSR_RENDER_SIZE) } {
+        Ok(()) => {
+            winmac_hle::settings::scale::size_hooked();
+            tracing::debug!("hook: frame_upscaler_fsr_render_size at title+{:#x} (the settings' part of the output size)", f.rva);
+        }
+        Err(e) => {
+            tracing::warn!("upscaler: frame_upscaler_fsr_render_size at title+{:#x} not placed: {e}; the settings' upscaler mode is not used", f.rva);
+            return;
+        }
+    }
+    // The frame reset and the render thread's frame begin: a change of the
+    // settings while the title runs needs both, the start neither.
+    let f = &mode.reset_sizes;
+    // SAFETY: as above.
+    match unsafe { winmac_loader::detour(base + f.rva, f.entry, f.rip_relative, reset_sizes as *const () as usize, &RESET_SIZES) } {
+        Ok(()) => {
+            winmac_hle::settings::scale::reset_hooked(base + mode.reset_request);
+            tracing::debug!("hook: frame_reset_cb_output_render_size at title+{:#x} (the render size taken at the title's frame reset)", f.rva);
+        }
+        Err(e) => {
+            tracing::warn!("upscaler: frame_reset_cb_output_render_size at title+{:#x} not placed: {e}; a change of the upscaler mode waits for the next start", f.rva);
+            return;
+        }
+    }
+    let Some(f) = hooks.and_then(|h| h.post_frame_token.as_ref()) else {
+        tracing::warn!("hook: none for this build (frame_post_frame_token): a change of the upscaler mode waits for the next start");
+        return;
+    };
+    // SAFETY: as above.
+    match unsafe { winmac_loader::detour(base + f.rva, f.entry, f.rip_relative, frame_token_posting as *const () as usize, &POST_FRAME_TOKEN) } {
+        Ok(()) => {
+            winmac_hle::settings::scale::render_thread_hooked();
+            tracing::debug!("hook: frame_post_frame_token at title+{:#x} (the render thread's frame begin)", f.rva);
+        }
+        Err(e) => tracing::warn!("upscaler: frame_post_frame_token at title+{:#x} not placed: {e}; a change of the upscaler mode waits for the next start", f.rva),
+    }
+}

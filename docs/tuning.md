@@ -1,0 +1,200 @@
+# Tuning guide
+
+How to set WinMac up for your Mac before the first start, and what to change while you play. Every setting has a working default; this page says what each one trades.
+
+Three places hold settings, and the higher one wins:
+
+1. **Environment variables** you put in front of a launcher (`WINMAC_*`, `RAYS`). They win over everything.
+2. **The F10 menu** and its file, **`settings.ini`**, beside your saves.
+3. **The launcher's defaults** (`tools/macos/play-main-mac.sh`, `tools/macos/rays.sh`, `tools/macos/repro-native.sh`).
+
+```bash
+# A variable before the launcher applies to that run only:
+RAYS=0 WINMAC_UPSCALER_MODE=performance tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+```
+
+---
+
+## 1. Pick a launcher
+
+| Launcher | Use it for |
+|---|---|
+| `tools/macos/repro-native.sh <exe>` | **Recommended.** Native Metal backend, Series S profile, 1280x720 output (rays on only with replacement shaders in place) |
+| `WINMAC_GAME_EXE=<exe> tools/macos/play-logged.sh <name>` | The same, with a 1920x1080 output and the session's log kept in `bench-logs/<name>.log` (frames over 100 ms are noted) |
+| `tools/macos/play-main-mac.sh <exe>` | Apple's D3DMetal path. No Metal ray tracing |
+
+`WINMAC_CONSOLE=series-x` plays the Series X profile (more memory and GPU load; Series S is the measured one).
+
+The launchers press Enter on the first screens (20, 30 and 40 s in) so a start reaches the menu by itself. `WINMAC_KEYS=` (empty) turns that off.
+
+---
+
+## 2. The F10 settings menu
+
+Press **F10** (fn+F10 on a Mac keyboard), or a pad's **View and Menu buttons together**. Arrows or the d-pad move, Enter or A changes a value, Esc or B goes back, Tab or the shoulders change the page. While the menu is open the game gets no input.
+
+Each change takes effect at once unless it says otherwise, and is written at once to `settings.ini`. `default` leaves a value to the title or the launcher.
+
+### Picture page
+
+| Option | Values | Notes |
+|---|---|---|
+| Resolution | 3840x2160, 2560x1440, 1920x1080, 1664x936, 1280x720 | **At the next start** (the title makes its window once) |
+| Frame-rate cap | 30, 40, 60 | |
+| Upscaler (MetalFX) | temporal, spatial, bilinear | temporal is the sharpest |
+| Upscaler mode | quality (0.667), balanced (0.58), performance (0.5), ultra performance (0.333) | Render size per side before upscaling. Marked "now, resets": render targets are made again |
+| Frame generation | off, on | MetalFX frame interpolation, macOS 26 or newer. Doubles the frames shown; fast pans show streaks at the edges |
+| FG motion clean-up | off, on | Mended motion vectors for frame generation: less flicker behind fast vehicles |
+| Window scaling | nearest, linear, metalfx | How the picture is scaled to the window |
+| Frame-rate counter | off, on | The counter at the top: fps, frame time, CPU, memory, shader progress, `FG` when frame generation runs |
+| Render scale, anti-aliasing, motion blur (limit, scale), gamma, sync interval | | The title's own settings |
+
+### Controls page
+
+| Option | Values | Notes |
+|---|---|---|
+| Trackpad pressure | off, driving, always | Click pressure as an analog trigger. `driving`: only in a driver's seat; on foot a click is a full press |
+| Full press at | 40 % to 100 % | How hard a press gives the whole trigger. Lower is lighter |
+| Lightest press | 0 % to 40 % | The trigger's value at the lightest click |
+| Double click brakes | off, on | Double click and hold the second press to brake |
+| W / S at the wheel | off, on | W throttle, S brake in a driver's seat |
+| Mouse look speed | 0.5x to 3x | Camera speed for the mouse and trackpad |
+
+### Untested page
+
+About 80 of the title's quality levels and distances (lighting, shadows, reflections, textures, detail distances, ray-traced shadows). They are passed to the title as its own menu would; their effect on a Mac is not measured. The one that matters most is below.
+
+---
+
+## 3. Ray-traced lighting (`RAYS`)
+
+On the native Metal backend the title's own lighting can run on the Mac GPU's ray-tracing hardware: lamps light their own pools, shade is shade, and headlamps throw light where they point. It needs tracing **replacement shaders** for the title's lighting programs, and **WinMac does not ship any** ([shaders/replace](../shaders/replace/README.md) describes the format). Without them the launcher runs as `RAYS=0`.
+
+| Setting | Effect |
+|---|---|
+| no replacements (the default) | Rays off: the translated shaders with the stand-in lighting (an even fill light, flatter at night). GI and the upscaler follow `settings.ini` |
+| replacements in `shaders/replace` or `WINMAC_SHADER_REPLACE_DIR` | Rays on by default: hardware ray tracing, GI quality medium, upscaler balanced |
+| **`RAYS=0`** | Rays off even with replacements in place, about 2 fps faster |
+| `WINMAC_GI_QUALITY=low\|medium\|high\|ultra` | Global illumination quality. Wins over the menu |
+| `WINMAC_UPSCALER_MODE=...` | Render size. Wins over the menu |
+| `RAYS_PLUS=1` | Adds the replacement programs that do not trace (water, decals and others) |
+
+**Keep GI at medium or higher with rays on.** At `low` the screen probes get too few rays and light and shadow edges flicker from frame to frame near lamps. Medium costs about 6 fps at the same render size; the balanced upscaler wins most of it back.
+
+Measured on a 24 GB M5 Pro, Series S, standing at night: about 23.5 fps with rays (GI medium, balanced) against about 25 without.
+
+To keep your own menu values for GI and the upscaler while rays stay on, set the variables empty:
+
+```bash
+WINMAC_GI_QUALITY= WINMAC_UPSCALER_MODE= tools/macos/repro-native.sh "<exe>"
+```
+
+---
+
+## 4. Trackpad, mouse and keyboard
+
+| Variable | Default | Effect |
+|---|---|---|
+| `WINMAC_KEYMAP` | `pc` | `legacy` brings back the older keyboard table |
+| `WINMAC_TRACKPAD_PRESSURE` | `1` | `0` off, `1` while driving, `always` |
+| `WINMAC_TRACKPAD_CURVE` | `0.05,0.4,1` | `<lightest>,<full>,<gamma>`: trigger = lightest + (1 - lightest) × (pressure / full)^gamma. Raise `full` for a firmer press, gamma above 1 for a softer start |
+| `WINMAC_TRACKPAD_DOUBLE_BRAKE` | on | Double click and hold brakes; `WINMAC_TRACKPAD_DOUBLE_MS` is the double-click window (350 ms) |
+| `WINMAC_TRACKPAD_BEHAVIOR` | `generic` | `default`, `accelerator` or `click` for the trackpad's pressure steps |
+| `WINMAC_KEYBOARD_DRIVING` | `1` | W / S as throttle and brake at the wheel |
+| `WINMAC_MOUSE_PAD` | on | `0` turns mouse look off |
+| `WINMAC_MOUSE_SENS`, `WINMAC_MOUSE_DEADZONE` | | Mouse look speed and dead zone |
+| `WINMAC_STEER_RAMP` | on | A / D steering ramps to full lock in about 110 ms; `0` is instant |
+| `WINMAC_STICK_DEADZONE` | `0.15` | A pad's stick dead zone |
+| `WINMAC_PAD_RUMBLE` | `0` | `1` turns pad rumble on |
+
+The pressure throttle reads which seat the player is in, for the one supported build of the title only. On any other build pressure stays off and a click is a full press.
+
+---
+
+## 5. Memory
+
+| Mac | What to do |
+|---|---|
+| 16 GB | `WINMAC_SET=16gb` (reads `tools/macos/sets/16gb.txt`: textures given up earlier, shader containers kept on disk). Use 1280x720 and the performance upscaler mode |
+| 24 GB | Nothing; the launcher sets a Metal budget of 45 % of memory and logs memory every 5 s |
+| 32 GB | Nothing; as 24 GB |
+| 48 GB and more | Nothing. If runs slow down partway, see [SLOW-RUNS.md](SLOW-RUNS.md) for the wire limit |
+
+If memory is tight or textures turn to coloured noise:
+
+| Variable | Effect |
+|---|---|
+| `WINMAC_METAL_TEX_MIP_DROP=0..3` | Leaves out the finest levels of large textures (saves memory, less sharp). Default 0 |
+| `WINMAC_METAL_BUDGET_GB=<n>` | Above this the device gives empty heaps back at once |
+| `WINMAC_METAL_GOVERNOR=1` | Frees unused textures when the device nears its working set |
+
+---
+
+## 6. Picture and speed
+
+| Variable | Default | Effect |
+|---|---|---|
+| `WINMAC_FIDELITYFX_METALFX` | `temporal` | `spatial`, `bilinear`, or `0` for the title's own upscaler |
+| `WINMAC_METALFX_FG` | `1` | MetalFX frame generation; `0` off |
+| `WINMAC_METALFX_FG_CLEAN` | `1` | Motion-vector clean-up for frame generation |
+| `WINMAC_METAL_RETINA` | `1` | Draws at the display's own pixels. `0` if you get a black window |
+| `WINMAC_METAL_PRESENT_FILTER` | `nearest` | `linear` or `metalfx` scaling to the window |
+| `WINMAC_METAL_FPS_OVERLAY` | on | `0` hides the counter; `WINMAC_METAL_HUD_SCALE=1..6` sizes it |
+| `WINMAC_METAL_NO_APP_NAP` | `1` | Keeps macOS App Nap away from the game's process only |
+
+**Textures packed in BCPack.** Many of the title's textures are stored in Microsoft's BCPack format. WinMac unpacks them with the format's constant tables, built in (`crates/winmac-formats/src/bcpack-tables.bin`). `WINMAC_BCPACK_TABLES=<file>` reads another copy of the tables instead (a macOS or `Z:\...` path); you should not need it.
+
+Shader cache: the first start, and the first start after an update that changes the translator, translates every shader again: 10 minutes or more at 1 to 15 fps, with things such as water missing until their shaders are done. Quit when the counter's `Shaders N left` reaches 0 and start again. `WINMAC_METAL_CACHE=<folder>` moves the cache; `WINMAC_METAL_NO_CACHE=1` bypasses it.
+
+---
+
+## 7. `settings.ini`
+
+The F10 menu writes `settings.ini` beside the saves:
+
+```
+<Wine prefix>/drive_c/users/crossover/AppData/Local/winmac/data/<title id>/settings.ini
+```
+
+The default prefix is `target/wineprefix-play` (set `WINEPREFIX` to use another). You can edit the file by hand with the game closed. Example:
+
+```ini
+[picture]
+resolution = 1920x1080
+frame_rate = 30
+upscaler = temporal
+upscaler_mode = balanced
+frame_generation = on
+present_filter = metalfx
+frame_counter = on
+
+[controls]
+trackpad_pressure = driving
+pressure_full = 40%
+pressure_min = 5%
+double_click_brake = on
+keyboard_driving = on
+mouse_speed = 1x
+
+[untested]
+global_illumination_quality = medium
+```
+
+A value the option does not take is reported in the log and ignored. Environment variables still win: the log's `settings` line lists what was "fixed by the environment".
+
+---
+
+## 8. When something is wrong
+
+| Symptom | Try |
+|---|---|
+| Input stops right after an update, or the trackpad does nothing | Build the Metal bridge again (`sh tools/macos/metal-bridge.sh target/metal <mingw compiler>`). A bridge older than the program reads the wrong fields |
+| A crash some seconds into the start after an update | The same: rebuild the bridge |
+| Skin or other surfaces in one flat colour, `BCPack requests fail` in the log | The BCPack tables did not load: unset `WINMAC_BCPACK_TABLES`, or check the file it names (section 6) |
+| Very slow first minutes | Shaders are being translated; watch the counter's `Shaders N left` |
+| Shadow edges flicker at night | GI quality is low; set it to medium |
+| Black window | `WINMAC_METAL_RETINA=0` |
+| Runs slow down after hours of play | App Nap or the wire limit: see [SLOW-RUNS.md](SLOW-RUNS.md) |
+| A pad is not seen | [macos.md](macos.md), game controllers |
+
+More switches, and the problems they solve: [macos.md](macos.md).

@@ -1,0 +1,136 @@
+# WinMac
+
+![WinMac: a program window above the layers WinMac, Wine with D3DMetal, Metal and Apple Silicon](docs/images/banner.svg)
+
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+
+**WinMac** is a compatibility layer that runs an Xbox Series title on Apple Silicon Macs, from files you supply. The layer is a Windows program that runs under CrossOver Wine (x86-64 code through Rosetta 2). GPU work goes through WinMac's own **native Metal backend** (with Metal hardware ray tracing for replacement shaders you supply), or through Apple's D3DMetal.
+
+**This repository contains no game files, code or assets.** You need your own copy of the title. WinMac is not affiliated with or endorsed by any developer, publisher or platform holder. See [NOTICE](NOTICE).
+
+---
+
+## Documentation
+
+| Guide | What it covers |
+|---|---|
+| **[Tuning guide](docs/tuning.md)** | Every setting worth changing before and during play: the F10 menu, `settings.ini`, rays, memory presets, trackpad pressure, the frame-rate counter |
+| **[Mac reference](docs/macos.md)** | Controls, game controllers, Wine patches, Metal and Rosetta problems and the switches that fix them |
+| **[Architecture](docs/architecture.md)** | How the loader, runtime, GPU layer and shader translator fit together |
+| **[Asset policy](docs/asset-policy.md)** | What may and may not be committed |
+| **[Developing](DEVELOPING.md) / [Contributing](CONTRIBUTING.md)** | Building, tests, the rules for a change |
+
+---
+
+## Requirements
+
+- Apple Silicon Mac (M1 or newer), macOS 15 or newer. Measured mostly on a Mac mini M5 Pro with 24 GB.
+- Rosetta 2 (`softwareupdate --install-rosetta`), the Xcode command line tools and [Homebrew](https://brew.sh).
+- About 15 GB of free disk space. The first `./setup.sh` run takes about an hour.
+- Apple's **Game Porting Toolkit 4.0 beta 3 or newer** (the `.dmg`, left unopened in `~/Downloads`).
+- An `x86_64-w64-mingw32` C compiler for the Windows side of the Metal bridge (`brew install mingw-w64`, or llvm-mingw).
+- Your own copy of the title, in its original folder layout.
+
+## Quick start
+
+1. **Get Apple's Game Porting Toolkit** `.dmg` from [developer.apple.com](https://developer.apple.com/games/game-porting-toolkit/) (any Apple account) into `~/Downloads`.
+2. **Build everything**: Wine, D3DMetal, WinMac and the Metal bridge. About an hour the first time; finished steps are skipped when you run it again.
+   ```bash
+   ./setup.sh
+   ```
+3. **Point WinMac at your copy.** Setup makes `winmac.toml` from `winmac.example.toml`: set `game_dir` in it to your game folder (outside this repository). `tools/macos/winmac.sh config` shows what was read.
+4. **Play on the native Metal backend** with the measured defaults:
+   ```bash
+   tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+   ```
+   Or keep a log of the session in `bench-logs/<name>.log`:
+   ```bash
+   WINMAC_GAME_EXE="/path/to/<title executable>.exe" tools/macos/play-logged.sh mysession
+   ```
+5. **Let the shaders compile, then start again.** The first start translates every shader: 10 minutes or more at 1 to 15 fps, and until they are done some things (water, effects, some objects) may be missing. The frame-rate counter shows `Shaders N left · M done` with an ETA. When it reaches 0, quit and start again: later starts use the cache and run at full speed.
+
+Using an AI agent? Point it at [AGENTS.md](AGENTS.md): it has the setup, the run command, the defaults and what to tell you about the first run.
+
+`tools/macos/play-main-mac.sh "<title executable>"` alone runs the D3DMetal path, which has no Metal ray tracing.
+
+---
+
+## Tune before you play
+
+Everything below has a working default; change it only if your Mac or your taste differs. Full details: **[docs/tuning.md](docs/tuning.md)**.
+
+| What | How | Default |
+|---|---|---|
+| **Settings menu over the game** | **F10** (fn+F10 on a Mac keyboard), or a pad's **View + Menu** together | on (`WINMAC_SETTINGS_MENU=0` turns it off) |
+| **Ray-traced lighting** | Needs tracing replacement shaders, which WinMac does not ship (see [shaders/replace](shaders/replace/README.md)). Without them the launcher runs `RAYS=0`: the translated shaders with the stand-in lighting. With replacements in place rays come on by default and `RAYS=0` turns them off | off (no replacements shipped) |
+| **Global illumination** | `WINMAC_GI_QUALITY=low\|medium\|high\|ultra` (wins over the menu). With rays on, **low makes shadow edges flicker**: keep medium or higher | `settings.ini` (medium with rays) |
+| **Render size** | `WINMAC_UPSCALER_MODE=quality\|balanced\|performance\|ultra performance`, or F10 > Upscaler mode | `settings.ini` (balanced with rays) |
+| **Output resolution** | F10 > Resolution (takes effect at the next start), or `WINMAC_RESOLUTION=1920x1080` | 1280x720 (`repro-native.sh`), 1920x1080 (`play-logged.sh`) |
+| **Frame generation** | F10 > Frame generation (MetalFX, macOS 26 or newer), or `WINMAC_METALFX_FG=0` | on |
+| **Trackpad pressure** | On a Force Touch trackpad the click's pressure is an analog throttle and brake while driving. F10 > Controls, or `WINMAC_TRACKPAD_PRESSURE=0` | on, driving only |
+| **Mouse look** | Click the window to capture the mouse; **F8** or **Option+Esc** releases it. F10 > Mouse look speed | on |
+| **Frame-rate counter** | F10 > Frame-rate counter, or `WINMAC_METAL_FPS_OVERLAY=0` | on |
+| **16 GB Macs** | `WINMAC_SET=16gb` before the launcher | Macs with 32 GB or less get a Metal budget of 45 % of memory automatically |
+
+Examples:
+
+```bash
+# A smaller render size for more frames:
+WINMAC_UPSCALER_MODE=performance tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+
+# A 16 GB Mac:
+WINMAC_SET=16gb tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+```
+
+A `WINMAC_*` variable you set before a launcher wins over the launcher's default. Every F10 change is saved at once to `settings.ini` beside your saves and is read again at the next start.
+
+---
+
+## Controls (PC layout, the default)
+
+| Input | Action |
+|---|---|
+| Click in the window | Capture the mouse for the camera (F8 or Option+Esc gives the cursor back; plain Esc is the pause menu) |
+| Mouse / trackpad movement | Camera |
+| Left / right click | Right / left trigger. While driving, **click pressure** sets the throttle |
+| Two-finger click, or double click and hold | Brake while driving |
+| W A S D | Move. At the wheel W is the throttle and S the brake |
+| Shift / Space / F / R | A / X / Y / B |
+| Tab / Q or E | Left / right shoulder |
+| Left Ctrl or C / Z | Left / right stick click |
+| V / Esc or P | View / Menu |
+| Arrow keys | D-pad |
+| I J K L | Camera from the keyboard |
+| F10 | Settings menu |
+
+`WINMAC_KEYMAP=legacy` brings back the older keyboard layout. Xbox and PlayStation pads work through SDL in Wine: see [docs/macos.md](docs/macos.md).
+
+---
+
+## Repository layout
+
+| Path | What it is |
+|---|---|
+| `apps/winmac` | The `winmac.exe` program: commands and the run loop |
+| `crates/winmac-loader` | Maps and patches the title's image and starts it |
+| `crates/winmac-hle` | The console runtime: system library stand-ins, input, memory, the settings file |
+| `crates/winmac-gpu` | D3D12.X to PC D3D12, and the native Metal backend in `src/metal/` |
+| `crates/winmac-shader` | The shader recompiler (console GPU shaders to DXIL and Metal) |
+| `crates/winmac-formats` | Texture layouts and codecs |
+| `crates/winmac-game` | What is specific to the supported title build: hooks and settings fields |
+| `crates/winmac-metal-host`, `crates/winmac-metal-proto` | The macOS side of the Metal bridge and its protocol |
+| `shaders/replace` | The replacement-shader format and heap include (no replacements are shipped) |
+| `tools/macos` | Setup, the Wine build and its patches, launchers, `metal-bridge.sh`, the test runner |
+
+## Development
+
+```bash
+cargo test --workspace
+tools/macos/test-wine.sh --workspace   # GPU tests, under Wine
+```
+
+One fix per commit, and new behaviour behind a `WINMAC_*` switch. See [DEVELOPING.md](DEVELOPING.md).
+
+## Licence
+
+GPL-3.0-or-later. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

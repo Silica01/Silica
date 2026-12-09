@@ -1,0 +1,103 @@
+# Notes for AI agents
+
+You are helping someone set up and run WinMac, a compatibility layer that runs an Xbox Series title they own on
+an Apple Silicon Mac (CrossOver Wine + Rosetta + a native Metal backend). This file is what you need to do that
+well. The README and `docs/tuning.md` have the details.
+
+## What the user must provide (you cannot)
+
+- **Their own copy of the game**, dumped from their own console, in a folder **outside this repository**. Never
+  download game files, and never fetch them from anywhere but the user's own disk.
+- **Apple's Game Porting Toolkit `.dmg`**: from https://developer.apple.com/games/game-porting-toolkit/ with their
+  Apple account (a free one works), saved in `~/Downloads`. They sign in themselves; you do not handle their Apple
+  ID. `setup.sh` finds the `.dmg` there (or `GPTK_DMG=<path>`).
+- Their go-ahead for Homebrew installs, about 15 GB of disk, and an hour of building.
+
+Requirements: Apple Silicon Mac, macOS 15 or newer (frame generation needs macOS 26), Rosetta
+(`softwareupdate --install-rosetta`), the Xcode command line tools (`xcode-select --install`), Homebrew, 16 GB of
+memory or more (24 GB is the measured size).
+
+## Setup
+
+```bash
+./setup.sh
+```
+
+One command, safe to run again (finished steps are skipped). It installs Homebrew tools and Rust, builds Wine from
+CodeWeavers' CrossOver source (the long part, about an hour), adds D3DMetal from the `.dmg`, builds WinMac and
+builds the Metal bridge. Run it in the background and tell the user it takes about an hour the first time.
+
+If mounting the `.dmg` fails inside your sandbox, setup says so: ask the user to run `./setup.sh` once from their
+own Terminal, then carry on.
+
+Then point WinMac at the game: `setup.sh` copies `winmac.example.toml` to `winmac.toml`; set `game_dir` to the
+user's game folder and check it:
+
+```bash
+tools/macos/winmac.sh config
+```
+
+## Run
+
+```bash
+tools/macos/repro-native.sh "/path/to/<the game's executable>.exe"
+```
+
+That is the recommended launcher (native Metal backend, the measured defaults). A macOS path or a `Z:\...` path
+both work. To keep a log of the session in `bench-logs/<name>.log`:
+
+```bash
+WINMAC_GAME_EXE="/path/to/<the game's executable>.exe" tools/macos/play-logged.sh <name>
+```
+
+The launchers press Enter on the first screens by themselves (20, 30 and 40 s after start).
+
+## Tell the user this before the first start: shaders compile on the first run
+
+The first start translates every one of the game's shaders for Metal. **Say this to the user before you launch**:
+
+- The first run is slow: a black screen for the first minute or so, then 1 to 15 fps, for 10 minutes or more.
+- Things can be missing until their shaders are done: **water, effects and some objects may not show**, and the
+  picture may look broken in places. That is expected, not a failed setup.
+- The frame-rate counter at the top left shows `Shaders N left · M done` with an ETA.
+- **When the counter's "left" reaches 0, quit the game and start it again.** Later starts read the shader cache and
+  run at the normal speed (about 20 to 30 fps on a 24 GB M5 Pro).
+- The cache is rebuilt after an update that changes the shader translation code, so the first run after such an
+  update is slow again. Say so when you update the checkout for them.
+
+To quit: the game's own menu, or close the window. If it hangs:
+`WINEPREFIX="$PWD/target/wineprefix-play" target/wine-cx/bin/wineserver -k`
+
+## What the game runs at if the user sets nothing
+
+| What | Default |
+|---|---|
+| Backend | Native Metal (`WINMAC_GPU=metal`), Series S console profile |
+| Output size | 1280x720 with `repro-native.sh`, 1920x1080 with `play-logged.sh`; the window fits the screen |
+| Render size | The game's own (quality, 0.667 of the output a side), scaled up by MetalFX temporal |
+| Frame generation | On (macOS 26 or newer): MetalFX makes a frame between every two, with motion clean-up |
+| Frame-rate cap | The game's own (30) |
+| Lighting | Ray-traced lighting off (it needs replacement shaders, which WinMac does not ship): the game's translated shaders with the stand-in lighting |
+| Quality levels | The game's own for every setting |
+| Frame-rate counter | On |
+| Controls | PC keyboard and mouse; click the window to capture the mouse, F8 or Option+Esc releases it; Force Touch trackpad pressure is throttle and brake while driving; game pads work |
+| Memory | On Macs with 32 GB or less, Metal may hold 45 % of memory; use `WINMAC_SET=16gb` on a 16 GB Mac |
+
+## Tuning
+
+- **F10** (fn+F10) opens the settings menu over the game. Every change is saved at once to `settings.ini`, inside
+  the Wine prefix: `target/wineprefix-play/drive_c/users/crossover/AppData/Local/winmac/data/<title id>/settings.ini`.
+  You can also edit that file before a start; `docs/tuning.md` lists every key.
+- Any `WINMAC_*` variable put in front of a launcher wins over the launcher's default and over `settings.ini`.
+- More frames: `WINMAC_UPSCALER_MODE=performance`, or a lower resolution in F10 (takes effect at the next start).
+- Crashes are noted in `.../winmac/data/<title id>/crashes.log`; a `play-logged.sh` log has the rest.
+
+## If you change the code
+
+- Build: `tools/macos/winmac.sh --version` (it sets the compiler variables the build needs). After any change to
+  `tools/macos/metal-bridge.sh`, build the bridge again:
+  `sh tools/macos/metal-bridge.sh target/metal "$(brew --prefix)/bin/x86_64-w64-mingw32-gcc"`.
+- Do not run `cargo fmt` on whole crates: the tree is not rustfmt-clean and it would rewrite hundreds of files.
+  Format only the lines you touch.
+- Nothing from the game is ever committed: no executables, shaders, textures, saves or logs. `cargo xtask policy`
+  checks the tree; `bench-logs/` and `winmac.toml` are git-ignored.
