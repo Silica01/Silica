@@ -763,6 +763,8 @@ impl Metal {
             let (unmap_waits, unmap_wait_ms) = memory::take_unmap_waits();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
+            // mac: `WINMAC_METAL_HSYNC_AHEAD`'s side this window and its counts.
+            let (hsync_ahead, ahead) = crate::descriptor::told_ahead::window_ended(frames);
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
@@ -790,6 +792,13 @@ impl Metal {
                 hitches = p.hitches,
                 held_poll = queue::take_poll_runs(),
                 skipped = crate::pipeline::take_pending_skips(),
+                hsync_ahead,
+                ahead_rounds = format_args!("{:.1}", ahead[0]),
+                ahead_slots = format_args!("{:.0}", ahead[1]),
+                ahead_ms = format_args!("{:.2}", ahead[2]),
+                ahead_waits = format_args!("{:.1}", ahead[3]),
+                ahead_wait_ms = format_args!("{:.2}", ahead[4]),
+                exec_sync_ms = format_args!("{:.2}", ahead[5]),
                 "metal frame summary"
             );
             if let Some(line) = crate::exception_sites::line(frames) {

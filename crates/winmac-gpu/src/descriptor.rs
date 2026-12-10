@@ -26,6 +26,9 @@ pub(crate) mod pool;
 pub(crate) mod reports;
 #[cfg(any(windows, test))]
 pub(crate) mod slots;
+// mac: the told slots made ahead (`WINMAC_METAL_HSYNC_AHEAD`).
+#[cfg(windows)]
+pub(crate) mod told_ahead;
 // mac: views named whole in their records (`WINMAC_VIEW_INLINE`).
 mod inline;
 
@@ -394,6 +397,9 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
     let _syncing = slots::Syncing::enter();
     // mac: its time, on either path (`WINMAC_HEAP_SYNC_FAST`'s line).
     let _timed = crate::descriptor::host::sync_fast::Timed::start(ran.is_some());
+    // mac: no round ahead runs meanwhile, and what one took and did not
+    // make is told again (`told_ahead`); before the heaps' lock, as there.
+    let _ahead = if ran.is_none() && crate::metal::on() { told_ahead::hold() } else { None };
     // Held throughout: a heap is not dropped while its slots are made.
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, _, at) in heaps.iter() {
@@ -406,30 +412,7 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                 if told == reports::Told::Use {
                     let reported = reports::take(start);
                     if !reported.is_empty() {
-                        let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(reported.len());
-                        let mut reg_end = 0u64;
-                        let mut reg_ok = false;
-                        let mut slots_n = 0u64;
-                        for (first, n) in reported {
-                            let end = (first + n).min(heap.desc.count);
-                            let mut cur = first;
-                            while cur < end {
-                                let at = start + u64::from(cur) * step;
-                                if at >= reg_end {
-                                    let (rend, ok) = crate::host::source_region(at as usize);
-                                    reg_end = rend as u64;
-                                    reg_ok = ok;
-                                }
-                                let seg_end =
-                                    ((reg_end.saturating_sub(start)) / step).min(u64::from(end)) as u32;
-                                let next = seg_end.max(cur + 1).min(end);
-                                if reg_ok && seg_end > cur {
-                                    ranges.push((cur, seg_end));
-                                    slots_n += u64::from(seg_end - cur);
-                                }
-                                cur = next;
-                            }
-                        }
+                        let (ranges, slots_n) = told_ranges(reported, start, step, heap.desc.count);
                         if slots_n >= 4096 && ranges.len() >= 4 {
                             use rayon::prelude::*;
                             let workers = rayon::current_num_threads().clamp(1, 6);
@@ -623,6 +606,81 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
             reports::clear_rest(start);
         }
     }
+}
+
+/// The told slots `reported` (runs `(first, count)`) of the heap of `count`
+/// slots at `start` as ranges `[first, last)` of mapped records, and how
+/// many slots they hold.
+#[cfg(windows)]
+fn told_ranges(reported: Vec<(u32, u32)>, start: u64, step: u64, count: u32) -> (Vec<(u32, u32)>, u64) {
+    let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(reported.len());
+    let mut reg_end = 0u64;
+    let mut reg_ok = false;
+    let mut slots_n = 0u64;
+    for (first, n) in reported {
+        let end = (first + n).min(count);
+        let mut cur = first;
+        while cur < end {
+            let at = start + u64::from(cur) * step;
+            if at >= reg_end {
+                let (rend, ok) = crate::host::source_region(at as usize);
+                reg_end = rend as u64;
+                reg_ok = ok;
+            }
+            let seg_end = ((reg_end.saturating_sub(start)) / step).min(u64::from(end)) as u32;
+            let next = seg_end.max(cur + 1).min(end);
+            if reg_ok && seg_end > cur {
+                ranges.push((cur, seg_end));
+                slots_n += u64::from(seg_end - cur);
+            }
+            cur = next;
+        }
+    }
+    (ranges, slots_n)
+}
+
+/// mac: a round of [`told_ahead`] on its thread: the told slots of the
+/// Metal twins taken and made in batches of `told_ahead::BATCH`; once
+/// `stop` says a sync before an execute waits, the slots not made yet are
+/// told again (`reports::put_back`) and the round ends. Returns the slots
+/// handed to the making.
+#[cfg(windows)]
+pub(crate) fn sync_told_ahead(stop: &dyn Fn() -> bool) -> u64 {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut handed = 0u64;
+    for &(start, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        let (Some(twin), Some(step)) = (heap.metal_made(), increment(heap.desc.kind)) else {
+            continue;
+        };
+        if reports::told(start, heap.desc.count) != reports::Told::Use {
+            continue;
+        }
+        let reported = reports::take(start);
+        if reported.is_empty() {
+            continue;
+        }
+        let step = u64::from(step);
+        let (ranges, _) = told_ranges(reported, start, step, heap.desc.count);
+        for (k, &(first, last)) in ranges.iter().enumerate() {
+            let mut at = first;
+            while at < last {
+                if stop() {
+                    reports::put_back(start, at, last - at);
+                    for &(f, l) in &ranges[k + 1..] {
+                        reports::put_back(start, f, l - f);
+                    }
+                    return handed;
+                }
+                let to = last.min(at + told_ahead::BATCH);
+                twin.sync_ranges(&[(at, to)], start, step);
+                handed += u64::from(to - at);
+                at = to;
+            }
+        }
+    }
+    handed
 }
 
 /// mac: a heap sync of the slots the title's own stores told of
