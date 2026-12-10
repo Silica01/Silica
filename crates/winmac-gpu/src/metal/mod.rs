@@ -793,6 +793,9 @@ impl Metal {
                 held_poll = queue::take_poll_runs(),
                 skipped = crate::pipeline::take_pending_skips(),
                 hsync_ahead,
+                // mac: `WINMAC_METAL_UPLOAD_BESIDE`'s side this window (-1: off), the wait for it.
+                upload_beside = queue::upload_beside::window_ended(),
+                upload_wait_ms = format_args!("{:.2}", queue::take_upload_wait_ns() as f64 / 1e6 / frames),
                 ahead_rounds = format_args!("{:.1}", ahead[0]),
                 ahead_slots = format_args!("{:.0}", ahead[1]),
                 ahead_ms = format_args!("{:.2}", ahead[2]),

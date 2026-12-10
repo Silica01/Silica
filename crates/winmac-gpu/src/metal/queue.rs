@@ -547,7 +547,20 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     super::pages::drain_bitmap();
     // What the title wrote into its heaps as bytes, before the lists that
     // index them run (as the D3D12 path syncs before each submission).
+    // mac: the frame's full upload beside it on a thread of its own
+    // (`upload_beside`), and what this sync newly bound after.
+    let beside = upload_beside::now() && full_upload_due();
+    // One execute at a time hands its upload over (other queues execute too).
+    let _beside = beside.then(|| upload_beside::ONE.lock().unwrap_or_else(|e| e.into_inner()));
+    if beside {
+        upload_beside::begin();
+    }
     crate::descriptor::sync_heaps();
+    if beside {
+        let t = std::time::Instant::now();
+        upload_beside::finish();
+        UPLOAD_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     crate::descriptor::metal::refresh_shadow_typed();
     upload_viewed();
     complete();
@@ -581,6 +594,112 @@ pub(crate) fn upload_all_ns() -> u64 {
 /// The CPU time spent bringing viewed textures up to date since the last call.
 pub(crate) fn take_upload_ns() -> u64 {
     UPLOAD_NS.swap(0, Ordering::Relaxed)
+}
+
+/// mac: time an execute waited after its sync for the upload beside it (ns).
+static UPLOAD_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// mac: the time executes waited for the upload beside their sync since
+/// the last call (ns).
+pub(crate) fn take_upload_wait_ns() -> u64 {
+    UPLOAD_WAIT_NS.swap(0, Ordering::Relaxed)
+}
+
+/// mac: whether this frame's full upload ([`upload_viewed`]) is still to run.
+fn full_upload_due() -> bool {
+    state().refreshed != crate::frame::current()
+}
+
+/// mac (from mtl4 2626ca89): the frame's full upload beside the heap sync
+/// of the execute that runs it (on by default, `WINMAC_METAL_UPLOAD_BESIDE=0`
+/// off): on a thread of ours (`winmac metal upload`; one spawned per frame
+/// cost ms under Wine) while the submit thread syncs, waited for before the
+/// pump; the textures that sync newly bound are uploaded after
+/// (`refresh_untried`). `alt` in every other frame-summary window (the
+/// summary's `upload_beside`).
+///
+/// Measured in mtl4 with `alt` (2026-12-05, street, 1080p): two runs, frame
+/// -2.0 ms (11 of 15 windows lower) and -2.3 ms (13 of 14), +0.9 and +1.1
+/// fps (medians, against neighbours), GPU the same.
+pub(crate) mod upload_beside {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    static NOW: AtomicBool = AtomicBool::new(false);
+    /// The upload thread's job: 0 none, 1 asked, 2 done.
+    static JOB: Mutex<u8> = Mutex::new(0);
+    static CHANGED: Condvar = Condvar::new();
+    /// Held by the execute between [`begin`] and [`finish`].
+    pub(crate) static ONE: Mutex<()> = Mutex::new(());
+
+    /// Asks the upload thread for the frame's upload (starts it once).
+    pub(crate) fn begin() {
+        static STARTED: OnceLock<()> = OnceLock::new();
+        STARTED.get_or_init(|| {
+            let _ = std::thread::Builder::new().name("winmac metal upload".into()).spawn(|| {
+                loop {
+                    {
+                        let mut job = JOB.lock().unwrap_or_else(|e| e.into_inner());
+                        while *job != 1 {
+                            job = CHANGED.wait(job).unwrap_or_else(|e| e.into_inner());
+                        }
+                    }
+                    super::upload_viewed();
+                    *JOB.lock().unwrap_or_else(|e| e.into_inner()) = 2;
+                    CHANGED.notify_all();
+                }
+            });
+        });
+        *JOB.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        CHANGED.notify_all();
+    }
+
+    /// Waits until the upload [`begin`] asked for is done.
+    pub(crate) fn finish() {
+        let mut job = JOB.lock().unwrap_or_else(|e| e.into_inner());
+        while *job != 2 {
+            job = CHANGED.wait(job).unwrap_or_else(|e| e.into_inner());
+        }
+        *job = 0;
+    }
+
+    /// 0 off, 1 always, 2 alternating.
+    fn mode() -> u8 {
+        static MODE: OnceLock<u8> = OnceLock::new();
+        *MODE.get_or_init(|| {
+            let v = std::env::var("WINMAC_METAL_UPLOAD_BESIDE").unwrap_or_default();
+            let m = match v.trim() {
+                "0" => 0,
+                "alt" => 2,
+                _ => 1,
+            };
+            if m != 0 {
+                NOW.store(true, Relaxed);
+            }
+            if m != 0 && !v.is_empty() {
+                tracing::info!(mode = %v, "metal: WINMAC_METAL_UPLOAD_BESIDE: the frame's upload beside the heap sync");
+            }
+            m
+        })
+    }
+
+    pub(crate) fn now() -> bool {
+        mode() != 0 && NOW.load(Relaxed)
+    }
+
+    /// At the frame summary: whether the window just ended ran the upload
+    /// beside (`1`) or not (`0`), `-1` with the switch off; `alt` turns it over.
+    pub(crate) fn window_ended() -> i32 {
+        let m = mode();
+        if m == 0 {
+            return -1;
+        }
+        let was = NOW.load(Relaxed);
+        if m == 2 {
+            NOW.store(!was, Relaxed);
+        }
+        i32::from(was)
+    }
 }
 
 /// Once a frame, before the frame's first submission and outside the
@@ -898,10 +1017,17 @@ fn workers() {
                     }
                     c.owed.front().map_or(0, |(serial, _)| *serial)
                 };
-                m.wait(next, Duration::from_millis(100));
+                let signalled = m.wait(next, Duration::from_millis(100));
                 if complete() {
                     let mut s = state();
                     pump(&mut s);
+                } else if signalled >= next {
+                    // mac (from mtl4 296895ec): the GPU signalled `next`, but the
+                    // command buffer's completion handler, which moves
+                    // `completed()`, has not run yet, so the wait returns at once
+                    // until it has. Without a pause this loop ran ~2,000 waits a
+                    // frame (~38 ms a frame of one core under Rosetta); with it ~20.
+                    std::thread::sleep(Duration::from_micros(100));
                 }
             }
         });
