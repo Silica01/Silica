@@ -4916,6 +4916,10 @@ static const char *ss_name(int k)
     static char other[SS_KINDS][8];
     if (k >= 0 && k < (int)(sizeof names / sizeof *names)) return names[k];
     if (k == 42) return "drain";
+    if (k == 60) return "pass:clamp";
+    if (k == 61) return "pass:descriptor";
+    if (k == 62) return "pass:encoder";
+    if (k == 63) return "indirect:clamp";
     if (!other[k][0]) snprintf(other[k], sizeof other[k], "k%d", k);
     return other[k];
 }
@@ -4940,7 +4944,7 @@ static void ss_report(const u64 t[7], const u64 *kn, const u64 *kc, u64 words)
             tn += snprintf(tops + tn, sizeof tops - tn, " %s %.2f ms/%llu", ss_name(best), kn[best] / 1e6, kc[best]);
         }
         u64 ops = 0;
-        for (int k = 0; k < SS_KINDS; k++) ops += kc[k];
+        for (int k = 0; k < 60; k++) ops += kc[k];
         fprintf(stderr, "winmac_metal: long submit %.1f ms (%llu words, %llu commands): lock %.1f setup %.1f encode %.1f end %.1f residency %.1f commit %.1f |%s\n",
                 total / 1e6, words, ops, ph[0] / 1e6, ph[1] / 1e6, ph[2] / 1e6, ph[3] / 1e6, ph[4] / 1e6, ph[5] / 1e6, tops);
     }
@@ -5279,7 +5283,7 @@ static NTSTATUS submit(void *p)
             if (ss_t[0]) {
                 u64 t = now_ns();
                 if (ss_pk >= 0) ss_kn[ss_pk] += t - ss_pt;
-                ss_pk = kind < SS_KINDS ? (int)kind : SS_KINDS - 1;
+                ss_pk = kind < 60 ? (int)kind : 59;
                 ss_kc[ss_pk]++;
                 ss_pt = t;
             }
@@ -5310,6 +5314,7 @@ static NTSTATUS submit(void *p)
                     } else if (clamped_at && clamped_at[k]) {
                         off = clamped_at[k];
                     } else if (scratch && clamped_at) {
+                        u64 ss_c0 = ss_t[0] ? now_ns() : 0;
                         // Batch all consecutive kind-2 K_INDIRECTs up to the next barrier/non-compute command.
                         u64 n_jobs = 0;
                         for (u64 si = at, sk = k; si < a->words;) {
@@ -5374,6 +5379,7 @@ static NTSTATUS submit(void *p)
                             END_COMPUTE
                             COMPUTE
                         }
+                        if (ss_c0) { ss_kn[63] += now_ns() - ss_c0; ss_kc[63]++; }
                         off = clamped_at[k] ? clamped_at[k] : ~0ull;
                     }
                     if (off == ~0ull) break;
@@ -6031,6 +6037,7 @@ static NTSTATUS submit(void *p)
                   } }
                 END_BLIT
                 END_RENDER
+                u64 ss_p0 = ss_t[0] ? now_ns() : 0;
                 // The pass's indirect draws, clamped in one batched compute dispatch before it starts.
                 if (clamped_at && scratch) {
                     u64 n_jobs = 0;
@@ -6169,6 +6176,7 @@ static NTSTATUS submit(void *p)
                     }
                 }
                 END_COMPUTE
+                u64 ss_p1 = ss_t[0] ? now_ns() : 0;
                 MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 static const MTLLoadAction loads[3] = {MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare};
                 static const MTLStoreAction stores[2] = {MTLStoreActionStore, MTLStoreActionDontCare};
@@ -6220,11 +6228,18 @@ static NTSTATUS submit(void *p)
                 } else {
                     gt_cur = NULL;
                 }
+                u64 ss_p2 = ss_t[0] ? now_ns() : 0;
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 ENC_LABEL(render, 'R')
                 if (!render) { ok = 0; break; }
                 RESET_RENDER_CACHE();
                 [render waitForFence:fence beforeStages:ALL_RENDER];
+                if (ss_t[0]) {
+                    u64 ss_p3 = now_ns();
+                    ss_kn[60] += ss_p1 - ss_p0; ss_kc[60]++;
+                    ss_kn[61] += ss_p2 - ss_p1; ss_kc[61]++;
+                    ss_kn[62] += ss_p3 - ss_p2; ss_kc[62]++;
+                }
                 pass_w = o[48];
                 pass_h = o[49];
                 break;
