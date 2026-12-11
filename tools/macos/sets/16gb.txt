@@ -19,3 +19,8 @@ WINMAC_RAM_LOW=0.15
 WINMAC_RAM_FREE=0.20
 WINMAC_EVICT_HEAP_UAV=1
 WINMAC_SPILL_SHADERS=1
+# Wine's mach-port sync objects (our wine-cx build has msync): events and
+# waits without a wineserver round trip. A one-hour run on an M5 16 GB:
+# ~5-20 hitches a minute instead of ~95, frames ~55 ms instead of ~68
+# (2026-12-11).
+WINEMSYNC=1
