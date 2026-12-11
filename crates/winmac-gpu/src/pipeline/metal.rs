@@ -335,16 +335,16 @@ impl MetalPipeline {
         }
         let host: Vec<(&winmac_shader::emit::HostShader, Visibility)> =
             stages.iter().map(|(s, v)| Some((&s.translated()?.host, *v))).collect::<Option<_>>()?;
+        // The stages' DXIL (`host.dxil` is empty: [`super::Translated::dxil`]), in the same order.
+        let dxils: Vec<Arc<[u8]>> = stages.iter().map(|(s, _)| Some(s.translated()?.dxil())).collect::<Option<_>>()?;
         let layout = layout(&host, compute.is_some(), true);
         let stage_samplers = |v: Visibility| {
             let s = layout.root.for_stage(v).samplers;
             if s.is_empty() { 0 } else { crate::descriptor::metal::static_sampler_table(&s).unwrap_or(0) }
         };
-        let container = |shader: &winmac_shader::emit::HostShader, v: Visibility| {
-            with_root_signature(&shader.dxil, &layout.root.for_stage(v).serialize())
-        };
+        let container = |i: usize, v: Visibility| with_root_signature(&dxils[i], &layout.root.for_stage(v).serialize());
         if compute.is_some() {
-            let c = match container(host[0].0, Visibility::All) {
+            let c = match container(0, Visibility::All) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: a translated container would not take its root signature");
@@ -396,10 +396,10 @@ impl MetalPipeline {
             if stages[0].1 != Visibility::Vertex {
                 return refuse(1, "a rectangle list without a vertex shader", shaders);
             }
-            if host.get(1).is_some_and(|(ps, _)| winmac_shader::emit::needs_vertex_deltas(&ps.dxil)) {
+            if dxils.get(1).is_some_and(|ps| winmac_shader::emit::needs_vertex_deltas(ps)) {
                 return refuse(1, "non-provoking vertex values in a rectangle list", shaders);
             }
-            match winmac_shader::emit::rectangle_gs(&host[0].0.dxil) {
+            match winmac_shader::emit::rectangle_gs(&dxils[0]) {
                 Ok(gs) => Some(gs),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: no rectangle geometry shader");
@@ -413,7 +413,7 @@ impl MetalPipeline {
             Ok(t) => t,
             Err(why) => return refuse(2, why, shaders),
         };
-        let containers: Option<Vec<Vec<u8>>> = host.iter().map(|&(s, v)| container(s, v).ok()).collect();
+        let containers: Option<Vec<Vec<u8>>> = host.iter().enumerate().map(|(i, &(_, v))| container(i, v).ok()).collect();
         let Some(containers) = containers else {
             return refuse(2, "container", shaders);
         };
