@@ -131,6 +131,8 @@ pub struct Hooks {
     /// The population density getters (`winmac_hle::population`), for the
     /// crowd and traffic density options.
     pub population: Option<Population>,
+    /// The title's fence wait (`apps/winmac` `hooks::fence_wait`).
+    pub fence_wait: Option<FenceWait>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -182,6 +184,16 @@ const HOOKS: &[Hooks] = &[Hooks {
     bvh_free: Some(Function { rva: 0xBF_AFB0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] }),
     bvh_arena: Some(0x842_0808),
     bvh_alloc_fail: Some(0x840_DB20),
+    // From vodka (skuza-oss/vodka v0.5.5, larpcity #4477), for this build:
+    // pushes of r15 to rbx, then sub rsp, 58h.
+    fence_wait: Some(FenceWait {
+        wait: Function {
+            rva: 0x4FB_0AD0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58],
+            rip_relative: &[],
+        },
+        default_compare: 0x10_A330,
+    }),
     // From vodka (skuza-oss/vodka v0.5.5, larpcity #2563), for this build.
     population: Some(Population {
         // sub rsp, 48h; vmovaps [rsp+30h], xmm7.
@@ -209,6 +221,15 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
     }),
 }];
+
+/// The title's fence wait, `(fence, value, desc, mode)`, and its default
+/// comparison helper, which `desc` names for a plain "reached" test.
+#[derive(Debug, Clone, Copy)]
+pub struct FenceWait {
+    pub wait: Function,
+    /// RVA of the default comparison function.
+    pub default_compare: usize,
+}
 
 /// The title's population density getters (`winmac_hle::population`), each
 /// returning an `f32` multiplier in `xmm0` that a detour scales on return.

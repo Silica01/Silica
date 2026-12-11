@@ -379,3 +379,100 @@ pub fn population(blake3_hex: &str, base: usize) {
     winmac_hle::population::mark_hooked(crowd_ok, traffic_ok);
     winmac_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
 }
+
+// The title's fence wait (from vodka, `apps/larp/src/hooks.rs`, larpcity #4477; GPL-3.0-or-later): a value
+// already reached, or reached within a short spin, returns at once, with no event and no wineserver call.
+// Anything else takes the title's own wait, which asks our fence (`completed`, `SetEventOnCompletion`) and so
+// still lets held work run and settles unwaited submissions: vodka's WaitOnAddress wait is left out for that.
+
+static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static FENCE_DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
+/// Waits answered at once, after the spin, and by the title's own wait.
+static FENCE_FAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FENCE_SPIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FENCE_SLOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Detours the title's fence wait in the image at `base`, unless `WINMAC_FENCE_WAIT=0`. Call
+/// before the title runs.
+pub fn fence_wait(blake3_hex: &str, base: usize) {
+    if std::env::var("WINMAC_FENCE_WAIT").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "no")) {
+        return;
+    }
+    let Some(hook) = winmac_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
+        tracing::debug!("hook: none for this build (fence wait)");
+        return;
+    };
+    FENCE_DEFAULT_COMPARE.store(base + hook.default_compare, Ordering::Relaxed);
+    let f = hook.wait;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, its prologue
+    // checked by `detour`, and no title code runs yet.
+    match unsafe { winmac_loader::detour(base + f.rva, f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT_ORIG) } {
+        Ok(()) => {
+            tracing::info!("hook: title fence wait answers reached values itself (WINMAC_FENCE_WAIT=0 to leave it)");
+            let _ = std::thread::Builder::new().name("winmac fence waits".into()).spawn(report_fence_waits);
+        }
+        Err(e) => tracing::warn!("hook: title fence wait at title+{:#x} not placed: {e}", f.rva),
+    }
+}
+
+#[repr(C)]
+struct FenceDesc {
+    context: usize,
+    compare: usize,
+}
+
+/// Whether a 56-bit fence count `observed` has reached `expected`, as the title compares.
+fn fence_reached(observed: u64, expected: u64) -> bool {
+    observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
+}
+
+/// Every 5 s: the fence waits answered at once, after the spin, and by the title's own wait.
+fn report_fence_waits() {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        let [fast, spin, slow] = [&FENCE_FAST, &FENCE_SPIN, &FENCE_SLOW].map(|c| c.swap(0, Ordering::Relaxed));
+        if fast + spin + slow != 0 {
+            tracing::info!(fast, spin, slow, "hook: title fence waits in 5 s (answered at once, after the spin, by its own wait)");
+        }
+    }
+}
+
+extern "system" fn fence_wait_detour(obj: *const std::ffi::c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
+    let slow = || {
+        FENCE_SLOW.fetch_add(1, Ordering::Relaxed);
+        type Original = extern "system" fn(*const std::ffi::c_void, u64, *const FenceDesc, u8);
+        // SAFETY: `detour` saved the original, of this signature.
+        let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
+        original(obj, expected, desc, mode);
+    };
+    if obj.is_null() || desc.is_null() {
+        return slow();
+    }
+    // SAFETY: the title passes a live descriptor for this call.
+    let desc = unsafe { &*desc };
+    if desc.context != 0 || desc.compare != FENCE_DEFAULT_COMPARE.load(Ordering::Relaxed) {
+        return slow();
+    }
+    type Address = extern "system" fn(*const std::ffi::c_void) -> u64;
+    // SAFETY: the title's live fence object, its GetGPUVirtualAddress at slot 12 (0x60): ours,
+    // the address of its value.
+    let address: Address = unsafe { std::mem::transmute(*(*obj.cast::<*const usize>()).add(12)) };
+    let at = address(obj);
+    if at == 0 || at & 7 != 0 {
+        return slow();
+    }
+    // SAFETY: the fence's aligned value, live while the title waits on it.
+    let value = unsafe { &*(at as *const std::sync::atomic::AtomicU64) };
+    for spin in 0..=64 {
+        let observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            break;
+        }
+        if fence_reached(observed, expected) {
+            if spin == 0 { &FENCE_FAST } else { &FENCE_SPIN }.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        std::hint::spin_loop();
+    }
+    slow()
+}
