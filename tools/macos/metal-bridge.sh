@@ -4895,14 +4895,93 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
     os_unfair_lock_unlock(&gt_lock);
 }
 
+// WINMAC_METAL_SUBMIT_SPLIT=<ms>: where a submission's CPU time goes. Each submission is cut into waiting for the
+// submit lock, setting up, encoding (split by command kind: the time from one command to the next, so a pass's
+// encoder creation counts to its K_PASS), ending the encoders, the residency lock and commit, and committing. A line
+// for every submission of <ms> or more, and every 5 s one with the sums over all of them. Off unless set (a clock
+// read per command).
+static int ss_ms(void)
+{
+    static int ms = -1;
+    if (ms < 0) { const char *e = getenv("WINMAC_METAL_SUBMIT_SPLIT"); ms = e ? atoi(e) : 0; if (ms < 0) ms = 0; }
+    return ms;
+}
+#define SS_KINDS 64
+static const char *ss_name(int k)
+{
+    static const char *const names[] = { "k0", "dispatch", "barrier", "copy", "fill", "pass", "end_pass", "render_pipeline", "raster",
+        "viewports", "scissors", "blend_color", "stencil_ref", "args", "draw", "draw_indexed", "draw_mesh", "upload", "download",
+        "draw_geometry", "copy_texture", "indirect", "vertex_buffers", "sync_depth", "ambient", "clear_uav", "expand_rects",
+        "spatial_upscale", "temporal_upscale", "build_bottom", "build_top", "rt_view", "rt_decode", "rt_positions", "rt_copy", "rt_size" };
+    static char other[SS_KINDS][8];
+    if (k >= 0 && k < (int)(sizeof names / sizeof *names)) return names[k];
+    if (k == 42) return "drain";
+    if (!other[k][0]) snprintf(other[k], sizeof other[k], "k%d", k);
+    return other[k];
+}
+static os_unfair_lock ss_lock = OS_UNFAIR_LOCK_INIT;
+static u64 ss_sum[6], ss_sum_kn[SS_KINDS], ss_sum_kc[SS_KINDS], ss_subs, ss_long, ss_last;
+// t: the clock before the lock, after it, at the encoding loop's start and end, after the encoders ended, after the
+// residency step, after the commit.
+static void ss_report(const u64 t[7], const u64 *kn, const u64 *kc, u64 words)
+{
+    u64 ph[6];
+    for (int i = 0; i < 6; i++) ph[i] = t[i + 1] > t[i] ? t[i + 1] - t[i] : 0;
+    u64 total = t[6] - t[0];
+    char tops[512]; int tn = 0; tops[0] = 0;
+    if (total >= (u64)ss_ms() * 1000000ull) {
+        // The five kinds that took most.
+        int used[SS_KINDS] = {0};
+        for (int r = 0; r < 5; r++) {
+            int best = -1;
+            for (int k = 0; k < SS_KINDS; k++) if (!used[k] && kc[k] && (best < 0 || kn[k] > kn[best])) best = k;
+            if (best < 0) break;
+            used[best] = 1;
+            tn += snprintf(tops + tn, sizeof tops - tn, " %s %.2f ms/%llu", ss_name(best), kn[best] / 1e6, kc[best]);
+        }
+        u64 ops = 0;
+        for (int k = 0; k < SS_KINDS; k++) ops += kc[k];
+        fprintf(stderr, "winmac_metal: long submit %.1f ms (%llu words, %llu commands): lock %.1f setup %.1f encode %.1f end %.1f residency %.1f commit %.1f |%s\n",
+                total / 1e6, words, ops, ph[0] / 1e6, ph[1] / 1e6, ph[2] / 1e6, ph[3] / 1e6, ph[4] / 1e6, ph[5] / 1e6, tops);
+    }
+    os_unfair_lock_lock(&ss_lock);
+    for (int i = 0; i < 6; i++) ss_sum[i] += ph[i];
+    for (int k = 0; k < SS_KINDS; k++) { ss_sum_kn[k] += kn[k]; ss_sum_kc[k] += kc[k]; }
+    ss_subs++;
+    if (total >= (u64)ss_ms() * 1000000ull) ss_long++;
+    u64 now = t[6];
+    if (!ss_last) ss_last = now;
+    if (now - ss_last >= 5000000000ull) {
+        char line[1024]; int n = snprintf(line, sizeof line,
+            "winmac_metal: submit split (5 s, %llu submits, %llu long): lock %llu setup %llu encode %llu end %llu residency %llu commit %llu ms |",
+            ss_subs, ss_long, ss_sum[0] / 1000000, ss_sum[1] / 1000000, ss_sum[2] / 1000000, ss_sum[3] / 1000000, ss_sum[4] / 1000000, ss_sum[5] / 1000000);
+        int used[SS_KINDS] = {0};
+        for (int r = 0; r < 8; r++) {
+            int best = -1;
+            for (int k = 0; k < SS_KINDS; k++) if (!used[k] && ss_sum_kc[k] && (best < 0 || ss_sum_kn[k] > ss_sum_kn[best])) best = k;
+            if (best < 0) break;
+            used[best] = 1;
+            n += snprintf(line + n, sizeof line - n, " %s %llu ms/%llu", ss_name(best), ss_sum_kn[best] / 1000000, ss_sum_kc[best]);
+        }
+        fprintf(stderr, "%s\n", line);
+        memset(ss_sum, 0, sizeof ss_sum); memset(ss_sum_kn, 0, sizeof ss_sum_kn); memset(ss_sum_kc, 0, sizeof ss_sum_kc);
+        ss_subs = ss_long = 0; ss_last = now;
+    }
+    os_unfair_lock_unlock(&ss_lock);
+}
+
 static NTSTATUS submit(void *p)
 {
     struct submit_args *a = p;
+    u64 ss_t[7] = {0}, ss_kn[SS_KINDS], ss_kc[SS_KINDS], ss_pt = 0;
+    int ss_pk = -1;
+    if (ss_ms()) { ss_t[0] = now_ns(); memset(ss_kn, 0, sizeof ss_kn); memset(ss_kc, 0, sizeof ss_kc); }
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
         // Encoded and committed under the submit lock, in one piece: fence
         // waits are ordered as encoded (see `present`).
         pthread_mutex_lock(&submit_lock);
+        if (ss_t[0]) ss_t[1] = now_ns();
         id<MTLCommandBuffer> commands = nil;
         // WINMAC_METAL_ERROR_ENCODERS: the encoders' states kept for an error, and what is noted for a labelled one.
         NSMutableDictionary<NSString *, NSMutableString *> *enc_notes = nil;
@@ -5191,11 +5270,19 @@ static NTSTATUS submit(void *p)
         int ok = 1;
         u64 cur_begin[52], prev_begin[52];
         int have_cur = 0, adj = 0, adj_bar = 0;
+        if (ss_t[0]) ss_t[2] = now_ns();
         while (at < a->words) {
             u64 header = w[at];
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
+            if (ss_t[0]) {
+                u64 t = now_ns();
+                if (ss_pk >= 0) ss_kn[ss_pk] += t - ss_pt;
+                ss_pk = kind < SS_KINDS ? (int)kind : SS_KINDS - 1;
+                ss_kc[ss_pk]++;
+                ss_pt = t;
+            }
             if (kind != K_PASS && kind != K_END_PASS) {
                 if (adj && kind == K_BARRIER) { if (!adj_bar) atomic_fetch_add(&bp_bar, 1); adj_bar = 1; }
                 else { adj = 0; adj_bar = 0; }
@@ -6646,6 +6733,7 @@ static NTSTATUS submit(void *p)
             if (!ok) break;
             at += len;
         }
+        if (ss_t[0]) { ss_t[3] = now_ns(); if (ss_pk >= 0) ss_kn[ss_pk] += ss_t[3] - ss_pt; }
         END_COMPUTE
         END_BLIT
         END_RENDER
@@ -6674,6 +6762,7 @@ static NTSTATUS submit(void *p)
             pthread_mutex_unlock(&submit_lock);
             return 0;
         }
+        if (ss_t[0]) ss_t[4] = now_ns();
         os_unfair_lock_lock(&residency_lock);
         drain_pending_residency();
         if (residency_dirty) {
@@ -6686,6 +6775,7 @@ static NTSTATUS submit(void *p)
             commit_took(began, "submit");
         }
         os_unfair_lock_unlock(&residency_lock);
+        if (ss_t[0]) ss_t[5] = now_ns();
         u64 serial = ++last_serial;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
@@ -6753,6 +6843,7 @@ static NTSTATUS submit(void *p)
         atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns());
         [commands commit];
         pthread_mutex_unlock(&submit_lock);
+        if (ss_t[0]) { ss_t[6] = now_ns(); ss_report(ss_t, ss_kn, ss_kc, a->words); }
         a->serial = serial;
         a->ok = 1;
     }
