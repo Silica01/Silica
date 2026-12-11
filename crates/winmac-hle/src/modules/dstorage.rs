@@ -111,6 +111,26 @@ fn from_win32(error: &std::io::Error) -> HRESULT {
 
 type Factory = *const Object;
 
+/// `FILE_FLAG_NO_BUFFERING`.
+const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+
+/// Whether the title's streamed files are opened unbuffered
+/// (`WINMAC_DSTORAGE_NOCACHE=1`, off unless set): with
+/// tools/macos/patches/wineserver-nocache.patch Wine opens them with
+/// `F_NOCACHE`, so the tens of GB read while driving stay out of macOS's
+/// file cache (an idea of VIctory-4090's, for Windows' file cache). Reads
+/// need no alignment under Wine.
+fn no_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WINMAC_DSTORAGE_NOCACHE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("dstorage: streamed files opened unbuffered (WINMAC_DSTORAGE_NOCACHE=1: F_NOCACHE with the Wine patch)");
+        }
+        on
+    })
+}
+
 /// Opens `path` for reading; the file object owns the handle.
 extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out: Out) -> HRESULT {
     const GENERIC_READ: u32 = 0x8000_0000;
@@ -126,7 +146,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         FILE_SHARE_READ,
         std::ptr::null(),
         OPEN_EXISTING,
-        0,
+        if no_cache() { FILE_FLAG_NO_BUFFERING } else { 0 },
         std::ptr::null_mut(),
     );
     // SAFETY: the title passes a NUL-terminated path.

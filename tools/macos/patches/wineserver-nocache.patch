@@ -1,0 +1,21 @@
+wineserver: unbuffered files are opened with F_NOCACHE on macOS.
+
+Wine ignores FILE_NO_INTERMEDIATE_BUFFERING for ordinary reads, so a file
+opened with FILE_FLAG_NO_BUFFERING still fills the unified buffer cache.
+WinMac's storage emulation opens the title's streamed archives that way
+(WINMAC_DSTORAGE_NOCACHE=1) so that tens of GB read while driving do not
+press on a 16 GB Mac's memory. Alignment is not enforced, as before.
+
+--- a/server/fd.c	2026-12-11 15:08:37
++++ b/server/fd.c	2026-12-11 15:08:37
+@@ -1994,6 +1994,10 @@
+         }
+     }
+ 
++#ifdef F_NOCACHE
++    /* Unbuffered I/O asked for: keep the reads out of the unified buffer cache. */
++    if (options & FILE_NO_INTERMEDIATE_BUFFERING) fcntl( fd->unix_fd, F_NOCACHE, 1 );
++#endif
+     fd->nt_name = dup_nt_name( root, nt_name, &fd->nt_namelen );
+     fd->unix_name = NULL;
+     fstat( fd->unix_fd, &st );
