@@ -17,6 +17,56 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use opus_pure::OpusDecoder;
+
+/// An Opus stream's decoder: libopus 1.5.2 (`winmac_opus`, from vodka) unless
+/// `WINMAC_OPUS=pure` asks for opus-pure.
+enum Decoder {
+    Lib(winmac_opus::Decoder),
+    Pure(OpusDecoder),
+}
+
+/// Whether libopus decodes the Opus packets: on unless `WINMAC_OPUS=pure`.
+fn use_libopus() -> bool {
+    static USE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USE.get_or_init(|| {
+        let on = !matches!(std::env::var("WINMAC_OPUS").as_deref().map(str::trim), Ok("pure") | Ok("0"));
+        if on {
+            tracing::info!("audio decoder: Opus packets decoded with libopus 1.5.2 (WINMAC_OPUS=pure for opus-pure)");
+        }
+        on
+    })
+}
+
+impl Decoder {
+    fn new(rate: u32, channels: usize) -> Result<Decoder, String> {
+        if use_libopus() {
+            winmac_opus::Decoder::new(rate, channels).map(Decoder::Lib).map_err(|e| format!("libopus {}", e.0))
+        } else {
+            OpusDecoder::new(rate as i32, channels).map(Decoder::Pure).map_err(|e| format!("{e:?}"))
+        }
+    }
+
+    fn channels(&self) -> usize {
+        match self {
+            Decoder::Lib(d) => d.channels(),
+            Decoder::Pure(d) => d.channels(),
+        }
+    }
+
+    fn reset_state(&mut self) -> Result<(), String> {
+        match self {
+            Decoder::Lib(d) => d.reset_state().map_err(|e| format!("libopus {}", e.0)),
+            Decoder::Pure(d) => d.reset_state().map_err(|e| format!("{e:?}")),
+        }
+    }
+
+    fn decode(&mut self, packet: &[u8], max_frames: usize, pcm: &mut [f32]) -> Result<usize, String> {
+        match self {
+            Decoder::Lib(d) => d.decode(packet, max_frames, pcm).map_err(|e| format!("libopus {}", e.0)),
+            Decoder::Pure(d) => d.decode(packet, max_frames, pcm).map_err(|e| format!("{e:?}")),
+        }
+    }
+}
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
@@ -138,7 +188,7 @@ pub struct Connection {
 }
 
 struct SyncDecoders {
-    streams: Vec<Option<OpusDecoder>>,
+    streams: Vec<Option<Decoder>>,
     pcm: Vec<f32>,
 }
 
@@ -432,7 +482,7 @@ fn spawn_workers(
             .name(format!("winmac APU worker {idx}"))
             .spawn(move || {
                 promote_audio_thread("apu-worker");
-                let mut decoders: Vec<Option<OpusDecoder>> = (0..streams).map(|_| None).collect();
+                let mut decoders: Vec<Option<Decoder>> = (0..streams).map(|_| None).collect();
                 let mut pcm = vec![0f32; MAX_FRAMES * 2];
                 while let Ok(job) = rx.recv() {
                     let stream = job.id.stream as usize;
@@ -464,7 +514,7 @@ fn run_job(
     id: CommandId,
     payload: JobPayload,
     options: u32,
-    decoder: &mut Option<OpusDecoder>,
+    decoder: &mut Option<Decoder>,
     pcm: &mut Vec<f32>,
 ) -> ApuResult {
     let mut result = ApuResult {
@@ -489,7 +539,7 @@ fn run_job(
             } else if !(1..=2).contains(&channels) {
                 E_INVALIDARG
             } else {
-                match OpusDecoder::new(48_000, channels as usize) {
+                match Decoder::new(48_000, channels as usize) {
                     Ok(d) => {
                         *decoder = Some(d);
                         S_OK
@@ -646,7 +696,7 @@ pub extern "system" fn XApuEnqueueCommand(
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
 fn process(
-    decoder: &mut OpusDecoder,
+    decoder: &mut Decoder,
     options: u32,
     command: &Process,
     pcm: &mut Vec<f32>,

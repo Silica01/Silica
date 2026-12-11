@@ -15,6 +15,7 @@ winmac-pe.workspace = true
 winmac-formats.workspace = true
 miniz_oxide.workspace = true
 winmac-deflate.workspace = true
+winmac-opus.workspace = true
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
