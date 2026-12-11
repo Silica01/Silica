@@ -59,6 +59,12 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// Live pedestrian crowd density, as a multiplier of what the title's
+    /// population getters return (`winmac_hle::population`, from vodka).
+    CrowdDensity,
+    /// Live road and parked traffic density, as a multiplier of what the
+    /// title's population getters return (`winmac_hle::population`).
+    TrafficDensity,
 }
 
 /// mac: the controls the Controls page sets (`winmac_hle` `gameinput`): each left at
@@ -96,6 +102,7 @@ impl Target {
             Target::PresentFilter => Some("launcher's"),
             Target::FrameCounter => Some("launcher's"),
             Target::Control(_) => Some("launcher's"),
+            Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
         }
     }
 
@@ -109,7 +116,9 @@ impl Target {
             | Target::FrameGenerationClean
             | Target::PresentFilter
             | Target::FrameCounter
-            | Target::Control(_) => false,
+            | Target::Control(_)
+            | Target::CrowdDensity
+            | Target::TrafficDensity => false,
         }
     }
 }
@@ -197,6 +206,19 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+const DENSITY_SCALE: &[Choice] = &[
+    c("0%", 0.0),
+    c("10%", 0.10),
+    c("25%", 0.25),
+    c("40%", 0.40),
+    c("50%", 0.50),
+    c("65%", 0.65),
+    c("75%", 0.75),
+    c("85%", 0.85),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.50),
+];
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
@@ -310,6 +332,26 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("nearest", 0.0), c("linear", 1.0), c("metalfx", 2.0)],
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "crowd_density",
+        page: Page::Picture,
+        label: "Crowd density",
+        about: "Pedestrian spawn density, live: fewer people, less CPU work. Default: WINMAC_CROWD_DENSITY.",
+        target: Target::CrowdDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("WINMAC_CROWD_DENSITY"),
+    },
+    Setting {
+        key: "traffic_density",
+        page: Page::Picture,
+        label: "Traffic density",
+        about: "Road and parked vehicle density, live: fewer cars, less CPU work. Default: WINMAC_TRAFFIC_DENSITY.",
+        target: Target::TrafficDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("WINMAC_TRAFFIC_DENSITY"),
     },
     Setting {
         key: "frame_counter",

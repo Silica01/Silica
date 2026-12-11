@@ -409,6 +409,7 @@ pub fn run(
         winmac_hle::settings::load(winmac_hle::runtime::title().settings_file(), metal);
         crate::hooks::settings(hash.as_str(), image.base());
         crate::hooks::lod_scale(hash.as_str(), image.base());
+        crate::hooks::population(hash.as_str(), image.base());
         crate::hooks::upscaler_mode(hash.as_str(), image.base());
         // mac: the menu's resolution (the file's `resolution` row, or WINMAC_RESOLUTION, which fixes that row) is
         // the output size the loader patches in, over the launcher's WINMAC_OUTPUT.

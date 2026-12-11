@@ -182,6 +182,15 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // (`WINMAC_UPSCALER_MODE`, by its name: the lighting mode,
         // `tools/macos/play-rays.sh`, sets it).
         Target::UpscalerScale => named(),
+        // A share, as `0.4` or `40%` (vodka's `parse_scale_env`).
+        Target::CrowdDensity | Target::TrafficDensity => {
+            let t = text.trim();
+            let v = match t.strip_suffix('%') {
+                Some(pct) => pct.trim().parse::<f64>().ok().map(|p| p / 100.0),
+                None => t.parse::<f64>().ok(),
+            };
+            v.filter(|v| v.is_finite() && (0.0..=1.5).contains(v))
+        }
         // mac: the layer's own options have their variables already (the
         // launcher's, read by the bridge and the FidelityFX stand-in): the
         // file's "default" leaves each as its variable says, so none fixes
@@ -243,6 +252,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::PresentFilter => live::ask(Live::PresentFilter, number),
         Target::FrameCounter => live::ask(Live::FrameCounter, number),
         Target::Control(control) => crate::modules::gameinput::controls::set(control, value),
+        Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
+        Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -272,6 +283,8 @@ fn ours_status(target: Target) -> String {
             None => String::new(),
         },
         Target::Control(control) => crate::modules::gameinput::controls::status(control),
+        Target::CrowdDensity => crate::population::crowd_status(),
+        Target::TrafficDensity => crate::population::traffic_status(),
         Target::FrameCounter | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -542,7 +555,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerationClean
             | Target::PresentFilter
             | Target::FrameCounter
-            | Target::Control(_) => None,
+            | Target::Control(_)
+            | Target::CrowdDensity
+            | Target::TrafficDensity => None,
         }
     }
 }
@@ -568,7 +583,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerationClean
             | Target::PresentFilter
             | Target::FrameCounter
-            | Target::Control(_) => {}
+            | Target::Control(_)
+            | Target::CrowdDensity
+            | Target::TrafficDensity => {}
         }
     }
 }

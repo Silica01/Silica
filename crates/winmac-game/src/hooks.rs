@@ -128,6 +128,9 @@ pub struct Hooks {
     /// Offset in the image of `g_mem_bvh_alloc_fail_count_q`: two qwords counting the title's
     /// failed allocations of structure memory.
     pub bvh_alloc_fail: Option<usize>,
+    /// The population density getters (`winmac_hle::population`), for the
+    /// crowd and traffic density options.
+    pub population: Option<Population>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -179,7 +182,49 @@ const HOOKS: &[Hooks] = &[Hooks {
     bvh_free: Some(Function { rva: 0xBF_AFB0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] }),
     bvh_arena: Some(0x842_0808),
     bvh_alloc_fail: Some(0x840_DB20),
+    // From vodka (skuza-oss/vodka v0.5.5, larpcity #2563), for this build.
+    population: Some(Population {
+        // sub rsp, 48h; vmovaps [rsp+30h], xmm7.
+        ped_desired_scale: Function {
+            rva: 0x4_0580,
+            entry: &[0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x30],
+            rip_relative: &[],
+        },
+        // vmovss xmm0, [rip+disp32]: a leaf returning the multiplier in xmm0.
+        ped_density: Function { rva: 0x4ED_4F00, entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x09, 0xF0, 0x01], rip_relative: &[4] },
+        ped_scenario_density: Function {
+            rva: 0xE_9F40,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x3C, 0xB9, 0xCE, 0x06],
+            rip_relative: &[4],
+        },
+        vehicle_density: Function {
+            rva: 0x513_F300,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x0C, 0x8A, 0x36, 0x05],
+            rip_relative: &[4],
+        },
+        vehicle_parked_density: Function {
+            rva: 0x4F5_66A0,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
+            rip_relative: &[4],
+        },
+    }),
 }];
+
+/// The title's population density getters (`winmac_hle::population`), each
+/// returning an `f32` multiplier in `xmm0` that a detour scales on return.
+#[derive(Debug, Clone, Copy)]
+pub struct Population {
+    /// `CPedPopulation`'s desired active ped count fraction (0 to 1).
+    pub ped_desired_scale: Function,
+    /// `CPedPopulation`'s ambient ped density multiplier.
+    pub ped_density: Function,
+    /// `CPedPopulation`'s scenario ped density multiplier.
+    pub ped_scenario_density: Function,
+    /// `CVehiclePopulation`'s road vehicle density multiplier.
+    pub vehicle_density: Function,
+    /// `CVehiclePopulation`'s parked vehicle density multiplier.
+    pub vehicle_parked_density: Function,
+}
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
