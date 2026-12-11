@@ -947,6 +947,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "winmac-deflate"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "miniz_oxide",
+]
+
+[[package]]
 name = "winmac-formats"
 version = "0.1.0"
 
@@ -995,6 +1003,7 @@ dependencies = [
  "windows",
  "windows-core",
  "windows-sys",
+ "winmac-deflate",
  "winmac-formats",
  "winmac-game",
  "winmac-gpu",
@@ -1036,6 +1045,13 @@ version = "0.1.0"
 dependencies = [
  "windows",
  "windows-sys",
+]
+
+[[package]]
+name = "winmac-opus"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

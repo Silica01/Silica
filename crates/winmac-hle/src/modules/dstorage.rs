@@ -1226,12 +1226,56 @@ fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let started = std::time::Instant::now();
-    let result = miniz_oxide::inflate::decompress_slice_iter_to_slice(out, std::iter::once(source), true, false).map_err(|status| {
-        tracing::debug!(?status, "dstorage: zlib stream");
-        INVALID_DATA
-    });
+    let result = if use_libdeflate() { inflate_libdeflate(source, out) } else { inflate_miniz(source, out) };
     INFLATING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     result
+}
+
+/// Whether libdeflate inflates the zlib streams (`winmac_deflate`, from
+/// vodka; ~3x miniz_oxide): on unless `WINMAC_INFLATE=miniz`.
+fn use_libdeflate() -> bool {
+    static USE: OnceLock<bool> = OnceLock::new();
+    *USE.get_or_init(|| {
+        let on = !matches!(std::env::var("WINMAC_INFLATE").as_deref().map(str::trim), Ok("miniz") | Ok("0"));
+        if on {
+            tracing::info!("dstorage: zlib streams inflated with libdeflate 1.27 (WINMAC_INFLATE=miniz for miniz_oxide)");
+        }
+        on
+    })
+}
+
+/// [`inflate`] by libdeflate, a decompressor per thread (miniz_oxide where
+/// none could be made).
+fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    thread_local! {
+        static DECOMP: std::cell::RefCell<Option<winmac_deflate::Decompressor>> =
+            std::cell::RefCell::new(winmac_deflate::Decompressor::new());
+    }
+    DECOMP.with_borrow_mut(|slot| {
+        let Some(d) = slot.as_mut() else {
+            return inflate_miniz(source, out);
+        };
+        // An empty output still takes a stream: a byte of scratch, then
+        // nothing written may pass.
+        let out_len = out.len();
+        let mut scratch = [0u8; 1];
+        let dest = if out_len == 0 { &mut scratch[..] } else { out };
+        match d.zlib(source, dest) {
+            Ok(written) if written <= out_len => Ok(written),
+            other => {
+                tracing::debug!(?other, "dstorage: zlib stream (libdeflate)");
+                Err(INVALID_DATA)
+            }
+        }
+    })
+}
+
+/// [`inflate`] by miniz_oxide.
+fn inflate_miniz(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    miniz_oxide::inflate::decompress_slice_iter_to_slice(out, std::iter::once(source), true, false).map_err(|status| {
+        tracing::debug!(?status, "dstorage: zlib stream");
+        INVALID_DATA
+    })
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If
