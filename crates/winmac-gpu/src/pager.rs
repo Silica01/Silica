@@ -467,6 +467,23 @@ const STEP_PAGES: u32 = (STEP / PAGE) as u32;
 /// to the system ([`tick`]).
 const IDLE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// mac: how many empty steps stay committed instead of going back to the
+/// system after [`IDLE`] (`WINMAC_ARENA_KEEP` in MB, default 256, 0 for
+/// none; as vodka's `LARP_ARENA_KEEP`). Driving gave steps back and
+/// committed them again within seconds, a commit costing up to ~30 ms on
+/// the allocating thread.
+fn keep_steps() -> usize {
+    static STEPS: OnceLock<usize> = OnceLock::new();
+    *STEPS.get_or_init(|| {
+        let mb: usize = std::env::var("WINMAC_ARENA_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256);
+        let steps = mb.min(1 << 20).saturating_mul(1 << 20) / STEP;
+        if steps > 0 {
+            tracing::info!("streamed memory: up to {steps} empty steps ({mb} MB) stay committed (WINMAC_ARENA_KEEP=0 for none)");
+        }
+        steps
+    })
+}
+
 /// mac: a step of the arena: its pages handed out (or resting), whether it
 /// is committed, and since when it has had none handed out.
 #[derive(Clone, Copy, Default)]
@@ -687,14 +704,21 @@ impl State {
 
     /// mac: the steps that have stood empty since before `before` go back
     /// to the system: unwrapped, then decommitted (the allocator's lock
-    /// held, so that no hand-out commits one meanwhile). How many went.
+    /// held, so that no hand-out commits one meanwhile), the longest idle
+    /// first, but as many empty steps as [`keep_steps`] stay committed for
+    /// the next hand-outs. How many went.
     fn reap(&mut self, before: std::time::Instant) -> usize {
+        let empty = self.steps.iter().filter(|s| s.committed && s.live == 0).count();
+        let mut idle: Vec<(std::time::Instant, usize)> = (0..self.steps.len())
+            .filter_map(|step| {
+                let s = self.steps[step];
+                let since = s.idle.filter(|&since| since <= before)?;
+                (s.committed && s.live == 0).then_some((since, step))
+            })
+            .collect();
+        idle.sort_unstable();
         let mut gone = 0;
-        for step in 0..self.steps.len() {
-            let s = self.steps[step];
-            if !(s.committed && s.live == 0 && s.idle.is_some_and(|since| since <= before)) {
-                continue;
-            }
+        for &(_, step) in idle.iter().take(empty.saturating_sub(keep_steps())) {
             let (at, len) = self.step_range(step);
             if !(self.decommitter)(at, len) {
                 // Refused (said): it stays committed and is not asked again.
