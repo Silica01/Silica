@@ -5758,11 +5758,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert!(host_shader.view_marks);
         let shader = crate::pipeline::Shader::for_test(
             "compute",
-            crate::pipeline::Translated {
-                host: host_shader,
-                used: used_entries,
-                format: false,
-            },
+            crate::pipeline::Translated::new(host_shader, used_entries, false),
         );
         let hp = HostPipeline::new(&[shader], None).expect("compute host pipeline");
         assert!(hp.marks.is_some());

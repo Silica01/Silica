@@ -318,7 +318,7 @@ impl MetalPipeline {
         // Mesh outputs over Metal's 32 KiB: translated again together with
         // the pixel shader, as the D3D12 path does.
         if let Some(ms) = mesh.filter(|_| super::link_mesh_outputs())
-            && let Some(bytes) = winmac_shader::emit::mesh_outputs(&ms.translated()?.host.dxil).map(|o| o.bytes())
+            && let Some(bytes) = winmac_shader::emit::mesh_outputs(&ms.translated()?.dxil()).map(|o| o.bytes())
             && bytes > super::link_mesh_over()
             && let Some((ms, ps)) = super::translate_linked(ms, find("pixel").map(Arc::as_ref))
         {

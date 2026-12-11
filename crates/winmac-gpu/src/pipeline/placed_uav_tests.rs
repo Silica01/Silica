@@ -82,11 +82,7 @@ fn store_shader() -> Arc<Shader> {
         size: container.len(),
         container: std::sync::Mutex::new(container),
         spilled: OnceLock::new(),
-        translated: OnceLock::from(Some(Translated {
-            host,
-            used: native.used,
-            format: false,
-        })),
+        translated: OnceLock::from(Some(Translated::new(host, native.used, false))),
         options: None,
     })
 }

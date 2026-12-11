@@ -231,12 +231,153 @@ impl Shader {
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
+    /// Its translation; `host.dxil` is empty, the DXIL is [`Translated::dxil`].
     pub(crate) host: winmac_shader::emit::HostShader,
     pub(crate) used: Vec<winmac_shader::UsedResource>,
     /// Whether its console code reads or writes a buffer with a format
     /// (`buffer_*_format_*`, `tbuffer_*`): the native copy would need the
     /// typed view's texture, which the mirror does not give.
     pub(crate) format: bool,
+    /// The DXIL, given back while the shader is idle (`WINMAC_DXIL_IDLE_S`,
+    /// [`drop_idle_dxil`]) and made again from the container on disk and the
+    /// translation cache when needed.
+    dxil: Mutex<Option<Arc<[u8]>>>,
+    /// When [`Translated::dxil`] was last asked for (ms, [`dxil_now_ms`]).
+    dxil_used_ms: std::sync::atomic::AtomicU64,
+    /// What makes the DXIL again: the container's BLAKE3 (spilled to disk)
+    /// and the options it was translated with. Unset: kept for good.
+    remake: OnceLock<([u8; 32], Option<winmac_shader::emit::Options>)>,
+}
+
+#[cfg(windows)]
+impl Translated {
+    pub(crate) fn new(
+        mut host: winmac_shader::emit::HostShader,
+        used: Vec<winmac_shader::UsedResource>,
+        format: bool,
+    ) -> Translated {
+        let dxil: Arc<[u8]> = std::mem::take(&mut host.dxil).into();
+        Translated {
+            host,
+            used,
+            format,
+            dxil: Mutex::new(Some(dxil)),
+            dxil_used_ms: std::sync::atomic::AtomicU64::new(dxil_now_ms()),
+            remake: OnceLock::new(),
+        }
+    }
+
+    /// The host DXIL container: kept, or made again (from the spilled
+    /// container and the translation cache) if it was given back. Empty if
+    /// it cannot be made again (logged).
+    pub(crate) fn dxil(&self) -> Arc<[u8]> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.dxil_used_ms.store(dxil_now_ms(), Relaxed);
+        let mut slot = self.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = &*slot {
+            return d.clone();
+        }
+        let started = std::time::Instant::now();
+        let made = self.remake.get().and_then(|(full, options)| {
+            let dir = SPILL_DIR.get()?;
+            let container = crate::read_file(&spill_path(dir, full)).ok()?;
+            let (done, _) = translate(&container, *options);
+            let t = done.ok()?;
+            t.dxil.lock().unwrap_or_else(|e| e.into_inner()).take()
+        });
+        DXIL_REMADE.fetch_add(1, Relaxed);
+        DXIL_REMADE_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        let d = made.unwrap_or_else(|| {
+            tracing::warn!("a given-back shader DXIL could not be made again");
+            Arc::from(Vec::new())
+        });
+        *slot = Some(d.clone());
+        d
+    }
+
+    /// Gives the DXIL back if it can be made again and was not asked for
+    /// within `idle_ms`; its bytes, if given back.
+    fn drop_dxil_if_idle(&self, now: u64, idle_ms: u64) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.remake.get().is_none() || now.saturating_sub(self.dxil_used_ms.load(Relaxed)) < idle_ms {
+            return 0;
+        }
+        let mut slot = self.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        slot.take().map_or(0, |d| d.len())
+    }
+
+    /// Bytes of DXIL kept.
+    fn dxil_kept(&self) -> usize {
+        self.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |d| d.len())
+    }
+}
+
+/// DXIL made again ([`Translated::dxil`]), and the µs it took.
+#[cfg(windows)]
+static DXIL_REMADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static DXIL_REMADE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Milliseconds since the first call.
+#[cfg(windows)]
+fn dxil_now_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// `WINMAC_DXIL_IDLE_S=<s>`: every 30 s, the DXIL of shaders whose DXIL was
+/// not asked for in `s` seconds is given back (it is needed only to make new
+/// pipelines), on a thread of its own; logs what is kept. Default 120 (mtl4
+/// city drive: Rust heap −250 MiB, 3 made again in 5 min, 25 ms in all); 0:
+/// kept for good. Needs the containers on disk (`WINMAC_SPILL_SHADERS=1`).
+#[cfg(windows)]
+fn drop_idle_dxil() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let idle_s = std::env::var("WINMAC_DXIL_IDLE_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(120);
+        if idle_s == 0 || SPILL_DIR.get().is_none() {
+            return;
+        }
+        tracing::warn!(idle_s, "shader DXIL given back while idle");
+        let _ = std::thread::Builder::new().name("winmac dxil sweep".into()).spawn(move || loop {
+            use std::sync::atomic::Ordering::Relaxed;
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            let all: Vec<Arc<Shader>> = SHADERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|m| m.values().cloned().collect())
+                .unwrap_or_default();
+            let now = dxil_now_ms();
+            let (mut dropped, mut freed, mut kept, mut kept_n) = (0usize, 0usize, 0usize, 0usize);
+            for s in &all {
+                if let Some(Some(t)) = s.translated.get() {
+                    let f = t.drop_dxil_if_idle(now, idle_s * 1000);
+                    if f > 0 {
+                        dropped += 1;
+                        freed += f;
+                    }
+                    let k = t.dxil_kept();
+                    if k > 0 {
+                        kept += k;
+                        kept_n += 1;
+                    }
+                }
+            }
+            tracing::warn!(
+                dropped,
+                freed_mib = freed >> 20,
+                kept = kept_n,
+                kept_mib = kept >> 20,
+                remade = DXIL_REMADE.swap(0, Relaxed),
+                remade_ms = DXIL_REMADE_US.swap(0, Relaxed) / 1000,
+                "shader dxil sweep"
+            );
+        });
+    });
 }
 
 #[cfg(windows)]
@@ -264,7 +405,7 @@ impl Shader {
                     let keep = link_mesh_outputs() && done.0.as_ref().is_ok_and(|t| {
                         self.stage == "pixel"
                             || (self.stage == "mesh"
-                                && winmac_shader::emit::mesh_outputs(&t.host.dxil)
+                                && winmac_shader::emit::mesh_outputs(&t.dxil())
                                     .is_some_and(|o| o.bytes() > link_mesh_over()))
                     });
                     if !keep {
@@ -287,10 +428,16 @@ impl Shader {
                             kernel_ms,
                             "shader translated"
                         );
+                        // Its DXIL can be given back while idle, if the
+                        // container is on disk to make it again.
+                        if let Some(full) = self.spilled.get() {
+                            let _ = t.remake.set((*full, self.options));
+                            drop_idle_dxil();
+                        }
                         // D3DMetal makes such a pipeline and marks it a no-op:
                         // its draws are dropped without an error.
                         use winmac_shader::emit::{METAL_MESH_OUTPUT_BYTES, mesh_outputs};
-                        if let Some(o) = mesh_outputs(&t.host.dxil)
+                        if let Some(o) = mesh_outputs(&t.dxil())
                             .filter(|o| o.bytes() > METAL_MESH_OUTPUT_BYTES)
                             .filter(|_| crate::shader_cache::under_wine())
                         {
@@ -435,7 +582,7 @@ fn with_resources(
         );
     }
     let used = program.map(|p| p.used).unwrap_or_default();
-    Ok(Translated { host, used, format })
+    Ok(Translated::new(host, used, format))
 }
 
 /// mac (`WINMAC_SHADER_REPLACE`): the shader `s` with its
@@ -457,7 +604,7 @@ pub(crate) fn replaced(s: &Arc<Shader>) -> Option<Arc<Shader>> {
         .entry(key)
         .or_insert_with(|| {
             let (host, _) = crate::shader_replace::apply(&s.hash, s.stage, &translated.host)?;
-            Some(s.with_translation(Translated { host, used: translated.used.clone(), format: translated.format }))
+            Some(s.with_translation(Translated::new(host, translated.used.clone(), translated.format)))
         })
         .clone()
 }
@@ -616,17 +763,11 @@ pub(crate) fn translate_linked(
             let metal_bytes = outputs.map(|o| o.metal_bytes());
             let ms_used = ms.translated()?.used.clone();
             let ms_format = ms.translated()?.format;
-            let mesh = ms.with_translation(Translated {
-                host: ms_host,
-                used: ms_used,
-                format: ms_format,
-            });
+            let mesh = ms.with_translation(Translated::new(ms_host, ms_used, ms_format));
             let pixel = match (ps, ps_host) {
-                (Some(p), Some(host)) => Some(p.with_translation(Translated {
-                    host,
-                    used: p.translated()?.used.clone(),
-                    format: p.translated()?.format,
-                })),
+                (Some(p), Some(host)) => {
+                    Some(p.with_translation(Translated::new(host, p.translated()?.used.clone(), p.translated()?.format)))
+                }
                 _ => None,
             };
             tracing::info!(
