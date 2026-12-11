@@ -1106,7 +1106,7 @@ impl Decoder {
                     let end = sfb[band + 1].min(subframe_len);
                     let exp =
                         ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
-                    let quant = 10f32.powf(exp as f32 / 20.0);
+                    let quant = quant_scale(exp);
                     for (t, &c) in tmp[sfb[band]..end]
                         .iter_mut()
                         .zip(&ch.coeffs[sfb[band]..end])
@@ -1197,12 +1197,54 @@ fn window_overlap(block: &mut [f32], window: &[f32]) {
     }
 }
 
+/// A sample in [-1, 1] as 16-bit PCM: `(v * 32768).round()` clamped, bit for
+/// bit, without `roundf` (a library call per sample on the x86-64 baseline,
+/// which has no rounding instruction). In f64 the half added is exact for
+/// every f32, so truncating gives round-half-away-from-zero; NaN gives 0 and
+/// the infinities clamp, as before.
 fn to_i16(v: f32) -> i16 {
-    (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+    let x = (v * 32768.0) as f64;
+    ((x + 0.5f64.copysign(x)) as i32).clamp(-32768, 32767) as i16
+}
+
+/// `10^(exp / 20)` as `10f32.powf(exp as f32 / 20.0)` gives it, from a table
+/// for the exponents streams use (the same expression, so the same bits).
+fn quant_scale(exp: i32) -> f32 {
+    const LOW: i32 = -1024;
+    const SPAN: usize = 2048;
+    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+    match usize::try_from(exp - LOW).ok().filter(|&i| i < SPAN) {
+        Some(i) => TABLE.get_or_init(|| (0..SPAN as i32).map(|i| 10f32.powf((i + LOW) as f32 / 20.0)).collect())[i],
+        None => 10f32.powf(exp as f32 / 20.0),
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fast_rounding_and_scales_match_the_library() {
+        let old = |v: f32| (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+        let mut values = vec![0.0, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0, -1.0, 2.0, -2.0];
+        for k in -70000i32..70000 {
+            // Exact halves and their neighbours.
+            let h = (k as f32 + 0.5) / 32768.0;
+            values.extend([h, f32::from_bits(h.to_bits() + 1), f32::from_bits(h.to_bits().wrapping_sub(1))]);
+        }
+        let mut state = 0x9e3779b97f4a7c15u64;
+        for _ in 0..1_000_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            values.push(f32::from_bits(state as u32));
+        }
+        for v in values {
+            assert_eq!(super::to_i16(v), old(v), "{v:e}");
+        }
+        for exp in -3000..3000 {
+            assert_eq!(super::quant_scale(exp).to_bits(), 10f32.powf(exp as f32 / 20.0).to_bits(), "{exp}");
+        }
+    }
+
     use super::*;
 
     /// Writes `value` as `n` bits, MSB first, at bit `pos`.
