@@ -143,6 +143,8 @@ mod placement;
 mod primitive;
 // mac: a sampling profile of the process's threads (`WINMAC_PROFILE`).
 pub mod profile;
+/// mac: the Rust heap counted by size and call site (the binary's `heap-count` feature).
+pub mod heap_count;
 pub mod query;
 pub mod queue;
 // Plain std, so its tests run everywhere.

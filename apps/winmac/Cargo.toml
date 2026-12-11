@@ -31,6 +31,9 @@ diagnostics = [
     "winmac-loader/diagnostics",
     "winmac-shader/diagnostics",
 ]
+# mac: the counting allocator alone (winmac_gpu::heap_count): the Rust heap's
+# bytes, size classes and largest call sites in the log every 30 s.
+heap-count = []
 
 [lints]
 workspace = true

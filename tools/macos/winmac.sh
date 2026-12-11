@@ -55,6 +55,9 @@ for loader in "$WINE" "$(dirname "$WINE")/../lib/wine/x86_64-unix/wine"; do
 done
 if [ "${WINMAC_DIAGNOSTICS:-0}" = 1 ]; then
     cargo build --quiet --release -p winmac --features diagnostics --target "$TARGET"
+elif [ "${WINMAC_HEAP_COUNT:-0}" = 1 ]; then
+    # mac: the Rust heap by size class and call site in the log every 30 s (a memory census, winmac_gpu::heap_count).
+    cargo build --quiet --release -p winmac --features heap-count --target "$TARGET"
 else
     cargo build --quiet --release -p winmac --target "$TARGET"
 fi

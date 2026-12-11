@@ -168,8 +168,15 @@ enum Console {
 #[global_allocator]
 static ALLOC: winmac_gpu::CountingAlloc = winmac_gpu::CountingAlloc;
 
+/// mac: the Rust heap by size class and call site (a memory census).
+#[cfg(all(windows, feature = "heap-count", not(feature = "diagnostics")))]
+#[global_allocator]
+static ALLOC: winmac_gpu::heap_count::HeapCount = winmac_gpu::heap_count::HeapCount;
+
 fn main() -> Result<()> {
     winmac_core::logging::init("info");
+    #[cfg(all(windows, feature = "heap-count", not(feature = "diagnostics")))]
+    winmac_gpu::heap_count::log_every_30_s();
     // The audio recorder `run` starts for `WINMAC_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if winmac_hle::modules::audio::capture::child() {
