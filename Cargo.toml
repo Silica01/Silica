@@ -47,6 +47,9 @@ tempfile = "3.27.0"
 rayon = "1.12"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# The winmac binary's global allocator (MIT; Microsoft's mimalloc, built from C source with
+# the target's C compiler, no malloc override), as vodka uses.
+mimalloc = { version = "0.1.52", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

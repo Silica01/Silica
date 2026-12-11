@@ -58,6 +58,9 @@ if [ "${WINMAC_DIAGNOSTICS:-0}" = 1 ]; then
 elif [ "${WINMAC_HEAP_COUNT:-0}" = 1 ]; then
     # mac: the Rust heap by size class and call site in the log every 30 s (a memory census, winmac_gpu::heap_count).
     cargo build --quiet --release -p winmac --features heap-count --target "$TARGET"
+elif [ "${WINMAC_MIMALLOC:-1}" = 0 ]; then
+    # Wine's Windows heap for Rust's allocations, as before mimalloc (A/B).
+    cargo build --quiet --release -p winmac --no-default-features --target "$TARGET"
 else
     cargo build --quiet --release -p winmac --target "$TARGET"
 fi

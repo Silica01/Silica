@@ -173,6 +173,12 @@ static ALLOC: winmac_gpu::CountingAlloc = winmac_gpu::CountingAlloc;
 #[global_allocator]
 static ALLOC: winmac_gpu::heap_count::HeapCount = winmac_gpu::heap_count::HeapCount;
 
+/// The Rust heap in mimalloc (vodka's allocator) in place of Wine's Windows
+/// heap, with its locks, when no counting build asks for its own.
+#[cfg(all(windows, feature = "mimalloc", not(feature = "heap-count"), not(feature = "diagnostics")))]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> Result<()> {
     winmac_core::logging::init("info");
     #[cfg(all(windows, feature = "heap-count", not(feature = "diagnostics")))]
