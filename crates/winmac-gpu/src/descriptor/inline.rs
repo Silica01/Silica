@@ -54,12 +54,47 @@ type Shape = (bool, [u32; 14], [u32; 14]);
 /// own: nearly every placed view has a shape seen before, so it is taken
 /// shared, apart from the table's.
 struct Shapes {
-    list: Vec<Shape>,
+    list: ShapeList,
     index: std::collections::BTreeMap<Shape, u32>,
 }
 
+/// mac (from mtl4 3f6103fd): shapes in chunks of [`ShapeList::CHUNK`], so
+/// the list grows without copying the shapes it has (a doubling list copied
+/// all of them at a time, mostly swapped out, into new memory, and held a
+/// half it did not use).
+struct ShapeList {
+    chunks: Vec<Vec<Shape>>,
+    len: usize,
+}
+
+impl ShapeList {
+    const CHUNK: usize = 1 << 16;
+
+    const fn new() -> ShapeList {
+        ShapeList { chunks: Vec::new(), len: 0 }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn get(&self, at: usize) -> Option<&Shape> {
+        self.chunks.get(at / Self::CHUNK)?.get(at % Self::CHUNK)
+    }
+
+    fn push(&mut self, shape: Shape) {
+        if self.chunks.last().is_none_or(|c| c.len() == Self::CHUNK) {
+            self.chunks.push(Vec::with_capacity(Self::CHUNK));
+        }
+        if let Some(c) = self.chunks.last_mut() {
+            c.push(shape);
+        }
+        self.len += 1;
+    }
+}
+
 static SHAPE_TABLE: std::sync::RwLock<Shapes> =
-    std::sync::RwLock::new(Shapes { list: Vec::new(), index: std::collections::BTreeMap::new() });
+    std::sync::RwLock::new(Shapes { list: ShapeList::new(), index: std::collections::BTreeMap::new() });
 
 /// The kind a record's `generation` word says (0: a table entry).
 pub(super) fn kind(generation: u32) -> u32 {
@@ -104,11 +139,28 @@ fn constant_of(i: u32, generation: u32) -> View {
 }
 
 /// A placed view's shape and its address.
+///
+/// mac (from mtl4 7196962e): words no reader looks at are 0 in the shape,
+/// as they are the title's stack bytes and made nearly every shape new
+/// (2026-12-11 drive: the shape list 464 MiB and its index ~0.3 GiB after
+/// 15 min, growing ~100 MiB a minute): the resource description's words 1
+/// and 13 (padding; `resource::texture_at` clears them too), a shader
+/// resource view's word 3 (padding before its union, which starts at word
+/// 4) and a buffer view's word 9 (past the buffer member of the union, for
+/// shader resource and unordered access views alike).
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
+    let mut resource = *resource;
+    (resource[1], resource[13]) = (0, 0);
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
-    ((unordered, *resource, rest), u64::from(desc[10]) | u64::from(desc[11]) << 32)
+    if !unordered {
+        rest[3] = 0;
+    }
+    if rest[1] == 1 {
+        rest[9] = 0;
+    }
+    ((unordered, resource, rest), u64::from(desc[10]) | u64::from(desc[11]) << 32)
 }
 
 /// The number of `shape`, a new one if it is not there yet; `None` when the
@@ -221,13 +273,30 @@ mod tests {
         assert_ne!(constant_words(0x1000, 1 << 14), constant_words(0x1000, 64));
     }
 
+    /// Padding words (the title's stack bytes) do not make a new shape, and
+    /// the view comes back with them 0 and its own words kept.
+    #[test]
+    fn padding_words_make_no_new_shape() {
+        let resource = |pad: u32| [1, pad, 0, 0, 4096, 0, 1, 1 | 1 << 16, 0, 1, 0, 0, 0, pad];
+        let desc = |pad: u32| [39, 1, 0x1688, pad, 16, 0, 64, 0, 1, pad, 0x1000, 0, 0, 0, 0, 0];
+        let (a, address) = shape_of(false, &resource(0x1234), &desc(0x5678));
+        let (b, _) = shape_of(false, &resource(0x9abc), &desc(0xdef0));
+        assert_eq!(a, b);
+        assert_eq!(address, 0x1000);
+        assert_eq!(a.2[..10], [39, 1, 0x1688, 0, 16, 0, 64, 0, 1, 0]);
+        // An unordered view's word 3 is its first element's high half: kept.
+        let (u, _) = shape_of(true, &resource(0), &[0, 1, 2, 7, 10, 48, 0, 0, 0, 0, 0x1000, 0, 0, 0, 0, 0]);
+        assert_eq!(u.2[3], 7);
+    }
+
     /// Placed views are named whole only with `=all`; one shape stands for
     /// the views alike at any address below 1 TiB, unordered ones are
     /// another; memory past 1 TiB is a table entry.
     #[test]
     fn placed_views_share_a_shape() {
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee1_0000 + k as u32);
-        let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a71_0000 + k as u32);
+        // Padding words are 0 here: a shape keeps them 0.
+        let resource: [u32; 14] = std::array::from_fn(|k| if k == 1 || k == 13 { 0 } else { 0x5ee1_0000 + k as u32 });
+        let mut desc: [u32; 16] = std::array::from_fn(|k| if k == 3 { 0 } else { 0x7a71_0000 + k as u32 });
         let view = |unordered, desc: [u32; 16]| View::Placed(unordered, resource, desc);
         // (An address of title memory: the made-up word 11 had bit 62, a mip handle's.)
         (desc[10], desc[11]) = (0x4940_0000, 0xd);
@@ -254,8 +323,9 @@ mod tests {
     /// kind of its own, and reads back with its handle.
     #[test]
     fn mip_handle_views_are_named_whole() {
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee2_0000 + k as u32);
-        let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a72_0000 + k as u32);
+        // Padding words are 0 here: a shape keeps them 0.
+        let resource: [u32; 14] = std::array::from_fn(|k| if k == 1 || k == 13 { 0 } else { 0x5ee2_0000 + k as u32 });
+        let mut desc: [u32; 16] = std::array::from_fn(|k| if k == 3 { 0 } else { 0x7a72_0000 + k as u32 });
         // Generation 0x1234, index 0x56_789a.
         let handle = crate::mips::HANDLE | 0x1234 << 24 | 0x56_789a;
         (desc[10], desc[11]) = (handle as u32, (handle >> 32) as u32);
