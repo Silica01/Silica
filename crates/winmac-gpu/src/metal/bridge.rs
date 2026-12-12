@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 28;
+pub(crate) const ABI: u64 = 29;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -234,11 +234,12 @@ pub(crate) struct ViewArgs {
 pub(crate) struct InitArgs {
     pub(crate) abi: u64,
     pub(crate) ok: u64,
-    /// PE words the library writes: the last serial finished, and the count
-    /// of command buffers that ended in an error.
+    /// Out: the addresses of the words the library writes (its status page,
+    /// shared with the native host when that runs): the last serial
+    /// finished, the count of command buffers that ended in an error, and
+    /// each command buffer's GPU time added up (ns).
     pub(crate) completion: u64,
     pub(crate) errors: u64,
-    /// A PE word the library adds each command buffer's GPU time to (ns).
     pub(crate) gpu_ns: u64,
     pub(crate) max_buffer: u64,
     pub(crate) working_set: u64,
@@ -402,6 +403,9 @@ pub(crate) struct SubmitArgs {
     pub(crate) ok: u64,
     pub(crate) serial: u64,
     pub(crate) bad: u64,
+    /// The title queue types the stream's work came from, as bits (1
+    /// graphics, 2 compute, 4 copy; 0 unknown), for `WINMAC_METAL_QUEUE_TIMES`.
+    pub(crate) kind: u64,
 }
 
 #[repr(C)]
@@ -521,6 +525,37 @@ pub(crate) fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64
     // SAFETY: `ThreadQosArgs` matches `struct thread_qos_args` in `metal-bridge.sh`.
     let status = unsafe { bridge.call(Call::ThreadQos, &mut args) };
     (status == 0 && args.ok != 0, status, args.qos_rc as i64, args.rt_kr as i64)
+}
+
+/// `WINMAC_BACKGROUND_ECORES=1` (after vodka 0.6.0's background workers on efficiency cores; off unless
+/// set): the calling thread, a background worker (DirectStorage reads, pipeline making), gets
+/// `QOS_CLASS_UTILITY`, which macOS schedules on the efficiency cores first, so the title's frame threads
+/// keep the performance cores. Returns whether it was set.
+pub(crate) fn background_thread_qos() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("WINMAC_BACKGROUND_ECORES").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0");
+        if on {
+            tracing::info!("WINMAC_BACKGROUND_ECORES=1: background workers run at utility QoS (efficiency cores first)");
+        }
+        on
+    });
+    if !on {
+        return false;
+    }
+    const QOS_CLASS_UTILITY: u64 = 0x11;
+    let bridge = if let Some(&b) = SHARED.get() {
+        b
+    } else if let Ok(b) = Bridge::load() {
+        let _ = SHARED.set(b);
+        b
+    } else {
+        return false;
+    };
+    let mut args = ThreadQosArgs { qos_class: QOS_CLASS_UTILITY, ..Default::default() };
+    // SAFETY: `ThreadQosArgs` matches `struct thread_qos_args` in `metal-bridge.sh`.
+    let status = unsafe { bridge.call(Call::ThreadQos, &mut args) };
+    status == 0 && args.qos_rc == 0
 }
 
 /// `NtQueryVirtualMemory`'s class for a module's unix library (Wine's

@@ -323,6 +323,11 @@ impl<S> Held<S> {
         self.queues.iter().any(|(q, items)| *q == queue && !items.is_empty())
     }
 
+    /// Whether any queue holds work.
+    pub(crate) fn holds_any(&self) -> bool {
+        self.queues.iter().any(|(_, items)| !items.is_empty())
+    }
+
     /// Releases work held longer than `limit` at the heads of blocked
     /// queues, as if its waits held: the count of segments forced.
     // shortcut: a safety valve against waits nothing will satisfy (a write

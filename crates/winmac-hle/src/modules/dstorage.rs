@@ -533,6 +533,8 @@ impl Scheduler {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    // `WINMAC_BACKGROUND_ECORES=1`: reads and decompression on the efficiency cores first.
+    winmac_gpu::background_thread_qos();
     let mut input = Vec::new();
     let mut lanes = scheduler.lock();
     loop {

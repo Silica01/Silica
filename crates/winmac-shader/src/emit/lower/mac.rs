@@ -235,6 +235,9 @@ pub(crate) struct Mac {
     /// constant offset, is the host's frame time ([`Lower::frame_seconds`],
     /// `emit::Options::frame_seconds_at`).
     pub frame_seconds_at: Option<u32>,
+    /// A compute program's groups take turns by frame ([`Lower::half_rate`],
+    /// `emit::Options::half_rate`; 2: every group ends).
+    pub half_rate: u8,
     /// In halves, three inputs that differ between lanes are not taken as
     /// one value per console wave ([`super::halves::lane_uniform`],
     /// `emit::Options::halves_uniform_strict`).
@@ -249,6 +252,14 @@ pub(crate) struct Mac {
     /// that cannot change it, a legacy multiply without the zero tests
     /// ([`super::fast_math`], `emit::Options::fast_math`).
     pub fast_math: bool,
+    /// A compute loop whose back edges jump back untested gets its iteration limit tested in an exit
+    /// branch it has before them, instead of a way out of the program at each back edge
+    /// ([`Lower::place_limit_exits`], `emit::Options::limit_exits`; after VIctory Bogdy PR #157).
+    pub limit_exits: bool,
+    /// The console's 16-bit float adds, multiplies, fused multiply-adds, minima and maxima (and
+    /// their packed forms) as the host's own half operations where MODE rounds 16-bit results to
+    /// nearest even (`emit::Options::native_f16`; after VIctory Bogdy PR #154).
+    pub native_f16: bool,
     /// With [`Mac::whole_wave`]: a first-lane read under a narrowed EXEC
     /// is handed over at one barrier, each half's ballot and its own first
     /// lane's value together, instead of the ballot and then the lane
@@ -571,5 +582,63 @@ impl Lower<'_> {
             m = self.binary(36, m, x);
         }
         m
+    }
+}
+
+impl Lower<'_> {
+    /// Mac (`emit::Options::half_rate`, `WINMAC_HALF_RATE`): in the entry
+    /// block, a group whose `(x + y + z + frame)` is odd branches to the
+    /// program's end (`abort_block`) before any of the console's code; the
+    /// rest go on in a block of their own, which takes the first IR block's
+    /// place. The whole group leaves together, so no barrier waits for it.
+    /// Returns the block the program goes on in, or `None` when the
+    /// setting is off or the first IR block is a loop header (its count
+    /// phi is in the entry block).
+    pub(super) fn half_rate(&mut self, first_is_header: bool) -> Option<usize> {
+        if self.x.mac.half_rate == 0 || first_is_header || self.s.pixel || self.s.mesh.is_some() {
+            return None;
+        }
+        let entry = self.cur;
+        let mut sum = None;
+        for c in 0..3 {
+            let Val::I32(g) = self.compute_id("groupId.i32", 94, c) else {
+                return None;
+            };
+            sum = Some(match sum {
+                None => g,
+                Some(s) => self.s.m.bin(entry, Bin::Add, s, g),
+            });
+        }
+        let free = self
+            .x
+            .native
+            .layout
+            .iter()
+            .map(|rp| u32::from(rp.user_data) + rp.sgprs)
+            .max()
+            .unwrap_or(0);
+        let frame = self.user_at(UserData {
+            index: free + 4,
+            slot: 0,
+            root: RootType::Other(super::super::USER_FRAME_INDEX),
+            dword: 0,
+        });
+        let sum = self.s.m.bin(entry, Bin::Add, sum?, frame);
+        let one = self.s.m.i32(1);
+        let odd = self.s.m.bin(entry, Bin::And, sum, one);
+        let skip = if self.x.mac.half_rate == 2 {
+            // Every group: a test the compiler cannot fold (the frame
+            // number never reaches 2^32 - 1), so the code stays.
+            let never = self.s.m.i32(u32::MAX);
+            self.s.m.cmp(entry, pred::NE, frame, never)
+        } else {
+            self.s.m.cmp(entry, pred::EQ, odd, one)
+        };
+        let end = self.abort_block();
+        let go = self.s.m.new_block();
+        self.s.m.terminate(entry, Term::CondBr(skip, end, go));
+        self.cur = go;
+        self.level = go;
+        Some(go)
     }
 }

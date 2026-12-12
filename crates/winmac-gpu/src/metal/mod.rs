@@ -74,21 +74,42 @@ pub(crate) fn metal() -> Option<&'static Metal> {
         .as_ref()
 }
 
-/// Words the library writes: the last serial the GPU finished, and how many
-/// command buffers ended in an error.
-static COMPLETED: AtomicU64 = AtomicU64::new(0);
-static ERRORS: AtomicU64 = AtomicU64::new(0);
-/// The GPU's time running command buffers, summed (ns; the library adds).
-static GPU_NS: AtomicU64 = AtomicU64::new(0);
+/// Words the library writes, in its status page (init gives their
+/// addresses): the last serial the GPU finished, how many command buffers
+/// ended in an error, and the GPU's time running command buffers, summed
+/// (ns; the library adds).
+struct Status {
+    completed: &'static AtomicU64,
+    errors: &'static AtomicU64,
+    gpu_ns: &'static AtomicU64,
+}
+static STATUS: OnceLock<Status> = OnceLock::new();
+
+/// The status words; before init, words of nobody's that stay 0.
+fn status() -> &'static Status {
+    static NONE: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    static FALLBACK: Status = Status { completed: &NONE[0], errors: &NONE[1], gpu_ns: &NONE[2] };
+    STATUS.get().unwrap_or(&FALLBACK)
+}
+
+/// One of init's word addresses as a word, if it is one (non-zero and aligned).
+fn status_word(address: u64) -> Result<&'static AtomicU64, String> {
+    if address == 0 || address % 8 != 0 {
+        return Err(format!("the library gave no status word ({address:#x}): rebuild it"));
+    }
+    // SAFETY: the library's status page lives as long as the process and its
+    // words are only ever accessed atomically.
+    Ok(unsafe { &*(address as *const AtomicU64) })
+}
 
 fn make() -> Result<Metal, String> {
     let bridge = Bridge::load()?;
     let mut init = InitArgs {
         abi: bridge::ABI,
         ok: 0,
-        completion: COMPLETED.as_ptr() as u64,
-        errors: ERRORS.as_ptr() as u64,
-        gpu_ns: GPU_NS.as_ptr() as u64,
+        completion: 0,
+        errors: 0,
+        gpu_ns: 0,
         max_buffer: 0,
         working_set: 0,
         unified: 0,
@@ -101,6 +122,12 @@ fn make() -> Result<Metal, String> {
     if init.ok == 0 {
         return Err(bridge::text(&init.err));
     }
+    let words = Status {
+        completed: status_word(init.completion)?,
+        errors: status_word(init.errors)?,
+        gpu_ns: status_word(init.gpu_ns)?,
+    };
+    let _ = STATUS.set(words);
     // The cost of one call into the library, for the rule of one call per
     // submission, present or batch and never one per draw.
     let calls = 10_000u32;
@@ -374,7 +401,13 @@ impl Metal {
     /// [`Metal::submit`] of a stream sealed already ([`Stream::sealed`]),
     /// which nothing recorded into since.
     pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, u64> {
-        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
+        self.submit_words_kind(words, 0)
+    }
+
+    /// [`Metal::submit_words`], naming the title queue types the words came
+    /// from (`SubmitArgs::kind`).
+    pub(crate) fn submit_words_kind(&self, words: &[u64], kind: u64) -> Result<u64, u64> {
+        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, kind, ..Default::default() };
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
         let began = Instant::now();
@@ -385,12 +418,12 @@ impl Metal {
 
     /// The last serial the GPU finished (one atomic load).
     pub(crate) fn completed(&self) -> u64 {
-        COMPLETED.load(Ordering::Acquire)
+        status().completed.load(Ordering::Acquire)
     }
 
     /// Command buffers that ended in an error so far.
     pub(crate) fn errors(&self) -> u64 {
-        ERRORS.load(Ordering::Relaxed)
+        status().errors.load(Ordering::Relaxed)
     }
 
     /// Waits until the GPU has finished `serial` or `timeout` passed; the
@@ -465,6 +498,8 @@ struct Presenting {
     /// Since the last report: frames, CPU in our call, and the first frame's time.
     frames: u64,
     cpu_ns: u64,
+    /// mac: the part of `cpu_ns` spent waiting for a drawable.
+    waited_ns: u64,
     since: Option<Instant>,
     size: (u64, u64),
     /// The frame before's present, the longest frame and the frames longer
@@ -477,7 +512,7 @@ struct Presenting {
     /// At the frame before: the guard lock's waits (us), and the bridge's
     /// submit, the GPU's busy and the uploads' time (ns), all since the start.
     clocks: [u64; 4],
-    /// The GPU's busy time since the start, summed from [`GPU_NS`] (which
+    /// The GPU's busy time since the start, summed from the status page's GPU word (which
     /// the frame line resets), and what that showed at the frame before.
     gpu_all: u64,
     gpu_seen: u64,
@@ -706,6 +741,7 @@ impl Metal {
         let since = *p.since.get_or_insert(now);
         p.frames += 1;
         p.cpu_ns += args.cpu_ns;
+        p.waited_ns += args.waited_ns;
         p.fast_verify_frames += u64::from(texture::advance_verify_mode(now).unwrap_or(false));
         if let Some(last) = p.last.replace(now) {
             let took = (now - last).as_nanos() as u64;
@@ -714,7 +750,7 @@ impl Metal {
             if limit != 0 {
                 let made = crate::pipeline::metal::made();
                 let wraps = memory::counts().1;
-                let gpu = GPU_NS.load(Ordering::Relaxed);
+                let gpu = status().gpu_ns.load(Ordering::Relaxed);
                 p.gpu_all += if gpu >= p.gpu_seen { gpu - p.gpu_seen } else { gpu };
                 p.gpu_seen = gpu;
                 let clocks = [
@@ -753,7 +789,7 @@ impl Metal {
             let frames = p.frames.max(1) as f64;
             let seconds = elapsed.as_secs_f64();
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
-            let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            let gpu_ms = status().gpu_ns.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             p.gpu_seen = 0;
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
             let (bytes, wraps, ..) = memory::counts();
@@ -772,6 +808,7 @@ impl Metal {
                 gpu_ms = format_args!("{gpu_ms:.1}"),
                 upload_ms = format_args!("{upload_ms:.1}"),
                 present_ms = format_args!("{:.2}", p.cpu_ns as f64 / 1e6 / frames),
+                drawable_wait_ms = format_args!("{:.2}", p.waited_ns as f64 / 1e6 / frames),
                 drawable = format_args!("{}x{}", p.size.0, p.size.1),
                 wrapped_mib = bytes >> 20,
                 wraps,
@@ -786,6 +823,7 @@ impl Metal {
                 unmap_waits,
                 unmap_wait_ms = format_args!("{unmap_wait_ms:.0}"),
                 pipelines = ?crate::pipeline::metal::made(),
+                pipelines_waiting = crate::pipeline::making(),
                 gpu_errors = self.errors(),
                 completed = self.completed(),
                 worst_ms = format_args!("{:.0}", p.worst_ns as f64 / 1e6),
@@ -796,6 +834,9 @@ impl Metal {
                 // mac: `WINMAC_METAL_UPLOAD_BESIDE`'s side this window (-1: off), the wait for it.
                 upload_beside = queue::upload_beside::window_ended(),
                 upload_wait_ms = format_args!("{:.2}", queue::take_upload_wait_ns() as f64 / 1e6 / frames),
+                // mac: `WINMAC_METAL_UPLOAD_EARLY`'s side this window (-1: off), its CPU time a frame.
+                upload_early = queue::upload_beside::early_window_ended(),
+                upload_early_ms = format_args!("{:.2}", queue::take_upload_early_ns() as f64 / 1e6 / frames),
                 ahead_rounds = format_args!("{:.1}", ahead[0]),
                 ahead_slots = format_args!("{:.0}", ahead[1]),
                 ahead_ms = format_args!("{:.2}", ahead[2]),
@@ -927,7 +968,7 @@ impl Metal {
                     "metal spans made as buffers since the last line (calls/MiB), by when the same physical pages were last spanned"
                 );
             }
-            (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
+            (p.frames, p.cpu_ns, p.waited_ns, p.since) = (0, 0, 0, Some(now));
             (p.worst_ns, p.hitches) = (0, 0);
         }
     }

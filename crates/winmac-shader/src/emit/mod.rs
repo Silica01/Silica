@@ -322,6 +322,7 @@ mod mask_flag_tests;
 mod mask_join_tests;
 mod deltas;
 mod rect;
+pub use bitcode::opt::coalesced as halves_coalesce_stats;
 pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
 pub use rect::{rectangle_gs, right_angle};
@@ -719,6 +720,10 @@ pub const USER_DISPATCH_THREADS: u32 = 0x106;
 /// only by translations made with [`Options::frame_seconds_at`], in place
 /// of the title's dword there.
 pub const USER_FRAME_SECONDS: u32 = 0x107;
+/// `RootType::Other` code of a user-data dword the host fills with the
+/// number of the frame being made (mac): read only by translations made
+/// with [`Options::half_rate`], whose groups take turns by its parity.
+pub const USER_FRAME_INDEX: u32 = 0x10a;
 
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -951,6 +956,14 @@ pub struct Options {
     /// title's auto-exposure step (`WINMAC_EXPOSURE_REALTIME`,
     /// `notes/white-flash.md`). The shader cache keys on it. Mac.
     pub frame_seconds_at: Option<u32>,
+    /// A compute program runs half its thread groups a frame, in a
+    /// checkerboard of their ids that flips each frame (user data
+    /// [`USER_FRAME_INDEX`]); the other groups end at once and leave what
+    /// they would write as the last frame left it (`lower::Mac::half_rate`,
+    /// `WINMAC_HALF_RATE`). 0: off; 1: half; 2: every group ends at once
+    /// (a test of what the program costs without its code). Set per
+    /// program. The shader cache keys on it. Mac.
+    pub half_rate: u8,
     /// In halves, the analysis of which values are the same in every lane
     /// of a console wave (`lower::halves::lane_uniform`, what a first-lane
     /// read is kept for) no longer takes three lane-dependent inputs as
@@ -982,6 +995,10 @@ pub struct Options {
     /// decided; `emit/bitcode/opt.rs`). The
     /// shader cache keys on it. Mac.
     pub shader_clean: u32,
+    /// Mac (`WINMAC_HALVES_COALESCE=1`, from the srt54558 MacBox GDK fork):
+    /// consecutive hand-overs across the halves of a console wave share one
+    /// group barrier (`bitcode/opt/barriers.rs`). The shader cache keys on it.
+    pub halves_coalesce: bool,
     /// Exact shortcuts in the float lowering (`lower::fast_math`): a
     /// minimum or maximum of one value twice, or with a constant that is no
     /// zero after the flush, leaves out the fix-up for zeros of opposite
@@ -992,6 +1009,18 @@ pub struct Options {
     /// what they are without it, bit for bit. The
     /// shader cache keys on it. Mac.
     pub fast_math: bool,
+    /// Mac (`WINMAC_LIMIT_EXITS=1`, after VIctory Bogdy PR #157): in a compute program, a counted
+    /// loop whose back edges jump back without a test of their own leaves at the iteration limit by
+    /// an exit branch it already has (one that comes before every such back edge) and goes on after
+    /// the loop, instead of a way out of the program (and of every loop around it) at the back edge.
+    /// The shader cache keys on it.
+    pub limit_exits: bool,
+    /// Mac (`WINMAC_NATIVE_F16=1`, after VIctory Bogdy PR #154): 16-bit float adds, multiplies,
+    /// fused multiply-adds, minima and maxima (and the packed forms) as native half operations
+    /// (SM 6.2 16-bit types) where MODE rounds them to nearest even: one IEEE operation rounded
+    /// once, instead of f32 and about 25 to 55 integer operations to round back. The shader cache
+    /// keys on it.
+    pub native_f16: bool,
     /// With [`Options::halves_whole_wave`]: a first-lane read under a
     /// narrowed EXEC is handed over across the halves at one group barrier
     /// (each half's ballot of EXEC and the value of its own first lane in
@@ -1460,7 +1489,8 @@ fn emit_pruned(
 ) -> Result<HostShader, ShaderError> {
     // Mac (`Options::shader_clean`): the modules made from here on get the
     // clean-up passes.
-    let _clean = shader::CleanScope::new(options.shader_clean);
+    let coalesce = if options.halves_coalesce { bitcode::opt::BARRIERS } else { 0 };
+    let _clean = shader::CleanScope::new(options.shader_clean | coalesce);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     if keep.is_none() {
@@ -1597,12 +1627,15 @@ fn emit_form_with(
             code_table_loads: options.code_table_loads,
             cross_page_reads: options.cross_page_reads,
             frame_seconds_at: options.frame_seconds_at,
+            half_rate: options.half_rate,
             lds_rounds: options.lds_rounds,
             whole_wave: options.halves_whole_wave,
             whole_wave_no_lds: options.halves_whole_wave_no_lds,
             uniform_strict: options.halves_uniform_strict,
             halves_order: options.halves_order,
             fast_math: options.fast_math,
+            limit_exits: options.limit_exits,
+            native_f16: options.native_f16,
             fast_first: options.halves_fast_first,
             exec_half_ballot: options.halves_exec_ballot,
             fast_flush: options.fast_flush,

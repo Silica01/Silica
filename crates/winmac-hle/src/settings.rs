@@ -24,6 +24,7 @@
 mod file;
 mod menu;
 pub mod scale;
+mod sweep;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -421,6 +422,7 @@ pub fn load(path: PathBuf, drawn: bool) {
         live: false,
         applied: false,
     });
+    sweep::start();
 }
 
 /// The title's settings manager is hooked: its apply always, its update's

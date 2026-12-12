@@ -80,7 +80,21 @@ const NAME: &CStr = c"WinMac MetalFX";
 const PROVIDER: u64 = u64::from_le_bytes(*b"VictScal");
 
 fn ratio(quality: u32) -> Option<f32> {
-    [1.0, 1.5, 1.7, 2.0, 3.0].get(quality as usize).copied()
+    // `WINMAC_FFX_BALANCED_RATIO=<r>` (1.5 to 2.0; unset, FidelityFX's 1.7): the output over the render size in
+    // the balanced mode, e.g. 1.8 renders 1066x600 for 1080p instead of 1129x635.
+    static BALANCED: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    let balanced = *BALANCED.get_or_init(|| {
+        let r = std::env::var("WINMAC_FFX_BALANCED_RATIO")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|r| (1.5..=2.0).contains(r))
+            .unwrap_or(1.7);
+        if r != 1.7 {
+            tracing::info!(ratio = r, "WINMAC_FFX_BALANCED_RATIO: the balanced upscaler mode renders at 1/{r} of the output");
+        }
+        r
+    });
+    [1.0, 1.5, balanced, 2.0, 3.0].get(quality as usize).copied()
 }
 
 fn halton(mut index: i32, base: i32) -> f32 {

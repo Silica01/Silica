@@ -549,6 +549,12 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// [`Mac::limit_exits`]: by IR block, the loops whose iteration limit its exit branch also
+    /// tests (header, and the block outside the loop it leaves to).
+    limit_exits: HashMap<usize, Vec<(usize, usize)>>,
+    /// The back edges (IR blocks) without a test of their own whose loop's limit an exit branch
+    /// tests (`limit_exits`): they only go back.
+    free_latches: HashSet<usize>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// The 16/64-bit round mode (MODE bits 3:2) each block starts with, and
@@ -1179,6 +1185,8 @@ impl<'a> Lower<'a> {
             memory_null: None,
             pages: Default::default(),
             counters: HashMap::new(),
+            limit_exits: HashMap::new(),
+            free_latches: HashSet::new(),
             abort: None,
             round16: round16(p),
             mode16: Some(0),
@@ -1846,6 +1854,9 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        if self.x.mac.limit_exits && self.s.threads.is_some() && self.s.mesh.is_none() && !self.s.pixel {
+            self.place_limit_exits(&order);
+        }
         self.cur = self.s.entry;
         self.level = self.s.entry;
         if let Some(why) = self.halves_refused {
@@ -1861,6 +1872,10 @@ impl<'a> Lower<'a> {
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
+        }
+        // Mac (`Options::half_rate`): half the groups end here.
+        if let Some(go) = self.half_rate(self.counters.contains_key(&order[0])) {
+            self.block[order[0]] = Some(go);
         }
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
@@ -8158,6 +8173,49 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
+        // Mac (`Mac::native_f16`): the host's own half operations.
+        if v.omod == 0
+            && matches!(
+                name,
+                "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16" | "v_fmac_f16" | "v_max_f16"
+                    | "v_min_f16" | "v_max3_f16" | "v_min3_f16"
+            )
+            && self.native16()
+        {
+            let (a, b) = (self.half_hsrc(inst, 0)?, self.half_hsrc(inst, 1)?);
+            let h = match name {
+                "v_max_f16" => self.half_op("max", &[a, b], v.clamp),
+                "v_min_f16" => self.half_op("min", &[a, b], v.clamp),
+                "v_max3_f16" | "v_min3_f16" => {
+                    let third = self.half_hsrc(inst, 2)?;
+                    self.half_op(&name[2..6], &[a, b, third], v.clamp)
+                }
+                "v_add_f16" => self.half_op("add", &[a, b], v.clamp),
+                "v_sub_f16" => self.half_op("sub", &[a, b], v.clamp),
+                "v_subrev_f16" => self.half_op("sub", &[b, a], v.clamp),
+                "v_mul_f16" => self.half_op("mul", &[a, b], v.clamp),
+                _ => {
+                    let acc = if name == "v_fmac_f16" {
+                        // The accumulator is the destination's half that is written.
+                        let Some(Operand::Vector { reg, .. }) = v.dst else {
+                            return Err("an accumulator");
+                        };
+                        let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
+                        let x = if v.opsel >> 3 & 1 != 0 {
+                            let k16 = self.s.m.i32(16);
+                            self.s.m.bin(c, Bin::LShr, x, k16)
+                        } else {
+                            x
+                        };
+                        self.to_half(x)
+                    } else {
+                        self.half_hsrc(inst, 2)?
+                    };
+                    self.half_op("fma", &[a, b, acc], v.clamp)
+                }
+            };
+            return self.write_half(inst, h, guard);
+        }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
@@ -8406,6 +8464,96 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::And, r, m16))
     }
 
+    /// Whether 16-bit float results here are the host's own half operations
+    /// ([`Mac::native_f16`]; MODE rounds them to nearest even here).
+    fn native16(&self) -> bool {
+        self.x.mac.native_f16 && self.mode16 == Some(0)
+    }
+
+    /// The low 16 bits of `x` as a half.
+    fn to_half(&mut self, x: V) -> V {
+        let c = self.cur;
+        let i16t = self.s.m.int(16);
+        let half = self.s.m.half();
+        self.s.flags |= flags::NATIVE_16;
+        let t = self.s.m.cast(c, Cast::Trunc, x, i16t);
+        self.s.m.cast(c, Cast::Bitcast, t, half)
+    }
+
+    /// A half's bits in the low 16 bits of an i32 (the rest 0).
+    fn from_half(&mut self, h: V) -> V {
+        let c = self.cur;
+        let i16t = self.s.m.int(16);
+        let t = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        self.s.m.cast(c, Cast::ZExt, t, self.s.t.i32)
+    }
+
+    /// The half operation `name` (`add`, `sub`, `mul`, `fma`, `max`, `min`, `max3`, `min3`) of
+    /// halves `x`, clamped to [0, 1] with `clamp`, as the bits of its half result in an i32.
+    fn half_op(&mut self, name: &str, x: &[V], clamp: bool) -> V {
+        let c = self.cur;
+        let half = self.s.m.half();
+        let mut r = match name {
+            "add" => self.s.m.bin(c, Bin::Add, x[0], x[1]),
+            "sub" => self.s.m.bin(c, Bin::Sub, x[0], x[1]),
+            "mul" => self.s.m.bin(c, Bin::Mul, x[0], x[1]),
+            "fma" => self.s.op(c, "tertiary.f16", Attr::ReadNone, half, 46, &[x[0], x[1], x[2]]),
+            "max" | "min" => {
+                let r = self.max_min_half(name == "max", x[0], x[1]);
+                self.to_half(r)
+            }
+            _ => {
+                let max = name == "max3";
+                let t = self.max_min_half(max, x[0], x[1]);
+                let t = self.to_half(t);
+                let r = self.max_min_half(max, t, x[2]);
+                self.to_half(r)
+            }
+        };
+        if clamp {
+            r = self.s.op(c, "unary.f16", Attr::ReadNone, half, 7, &[r]);
+        }
+        self.from_half(r)
+    }
+
+    /// [`Self::max_min`] of halves, as the bits of the result: the host's FMax/FMin on halves,
+    /// -0 ordered below +0 as the hardware orders them.
+    fn max_min_half(&mut self, max: bool, a: V, b: V) -> V {
+        let c = self.cur;
+        let half = self.s.m.half();
+        let r = self.s.op(c, "binary.f16", Attr::ReadNone, half, if max { 35 } else { 36 }, &[a, b]);
+        let r = self.from_half(r);
+        let (ia, ib) = (self.from_half(a), self.from_half(b));
+        let either = self.s.m.bin(c, Bin::Or, ia, ib);
+        let magnitude = self.s.m.i32(0x7FFF);
+        let either = self.s.m.bin(c, Bin::And, either, magnitude);
+        let zero = self.s.m.i32(0);
+        let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
+        // Of two zeros, +0 unless both are -0 (max), -0 unless neither (min).
+        let op = if max { Bin::And } else { Bin::Or };
+        let sign = self.s.m.bin(c, op, ia, ib);
+        self.s.m.select(c, zeros, sign, r)
+    }
+
+    /// Source `k` of a 16-bit operation as a half, its abs and neg modifiers applied to the sign
+    /// bit as the console applies them.
+    fn half_hsrc(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let mut h = self.half_src(inst, k)?;
+        let c = self.cur;
+        if v.abs >> k & 1 != 0 {
+            let m = self.s.m.i32(0x7FFF);
+            h = self.s.m.bin(c, Bin::And, h, m);
+        }
+        if v.neg >> k & 1 != 0 {
+            let m = self.s.m.i32(0x8000);
+            h = self.s.m.bin(c, Bin::Xor, h, m);
+        }
+        Ok(self.to_half(h))
+    }
+
     /// Half `high` of source `k` of a packed (VOP3P) operation, in the low
     /// 16 bits: op_sel picks the half the low result reads, op_sel_hi the
     /// half the high result reads. Packed integer instructions see the f32
@@ -8475,7 +8623,24 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let mut halves = Vec::new();
+        // Mac (`Mac::native_f16`): the host's own half operations.
+        let native = float && matches!(op, "add_f16" | "mul_f16" | "fma_f16" | "max_f16" | "min_f16") && self.native16();
         for high in [false, true] {
+            if native {
+                let mut xs = Vec::new();
+                for k in 0..n {
+                    let mut h = self.packed_src(inst, k, high, float)?;
+                    let neg = if high { v.neg_hi } else { v.neg };
+                    if neg >> k & 1 != 0 {
+                        let m = self.s.m.i32(0x8000);
+                        h = self.s.m.bin(c, Bin::Xor, h, m);
+                    }
+                    xs.push(self.to_half(h));
+                }
+                let name = op.trim_end_matches("_f16");
+                halves.push(self.half_op(name, &xs, v.clamp));
+                continue;
+            }
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = if op == "fmac_f16" {
@@ -11033,8 +11198,13 @@ impl<'a> Lower<'a> {
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
-                let abort = self.abort_block();
-                Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                if self.free_latches.contains(&b) {
+                    // (an exit branch of the loop tests the count: `limit_exits`)
+                    Term::Br(self.block[t].expect("reachable"))
+                } else {
+                    let abort = self.abort_block();
+                    Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                }
             }
             LaneExit::Jump(t) => {
                 self.enter_loop(b, t, self.cur);
@@ -11068,6 +11238,23 @@ impl<'a> Lower<'a> {
                             }
                         }
                     };
+                // The iteration limit of the loops whose back edges have no test (`limit_exits`):
+                // a lane leaves by this exit once the count (of the iterations before this one)
+                // reaches it.
+                let cond = match self.limit_exits.get(&b).cloned() {
+                    Some(loops) => loops.into_iter().fold(cond, |cond, (h, out)| {
+                        let count = self.counters[&h].0;
+                        let limit = self.s.m.i32(super::loop_limit());
+                        if out == taken {
+                            let over = self.s.m.cmp(self.cur, pred::IUGE, count, limit);
+                            self.s.m.bin(self.cur, Bin::Or, cond, over)
+                        } else {
+                            let ok = self.s.m.cmp(self.cur, pred::IULT, count, limit);
+                            self.s.m.bin(self.cur, Bin::And, cond, ok)
+                        }
+                    }),
+                    None => cond,
+                };
                 // A back edge is taken only below the iteration limit.
                 let back =
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
@@ -11138,6 +11325,79 @@ impl<'a> Lower<'a> {
             .1
             .push((next, c));
         self.s.m.cmp(c, p, next, limit)
+    }
+
+    /// [`Mac::limit_exits`] (after VIctory Bogdy PR #157): each counted loop with a back edge
+    /// that has no test of its own (a jump back) gets as its limit's test an exit branch it has
+    /// that comes before every such back edge (dominates them), the one nearest its header:
+    /// forward on both sides, one of them outside the loop. Then the lanes the limit stops leave
+    /// the loop there, and no way out of the program leaves the loops around it. A loop without
+    /// such a branch keeps the way out ([`Self::abort_block`]). Branches the lockstep plan
+    /// lowers are not used.
+    fn place_limit_exits(&mut self, order: &[usize]) {
+        let p = self.x.p;
+        let st = self.x.st;
+        let idom = crate::ir::idoms(&p.blocks, order, &self.rpo);
+        let dominates = |a: usize, mut b: usize| loop {
+            if a == b {
+                return true;
+            }
+            let d = idom[b];
+            if d == b || d == usize::MAX {
+                return false;
+            }
+            b = d;
+        };
+        let mut headers: Vec<usize> = self.counters.keys().copied().collect();
+        headers.sort_unstable_by_key(|&h| self.rpo[h]);
+        for h in headers {
+            let latches: Vec<usize> = p.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| self.block[q].is_some() && self.rpo[h] <= self.rpo[q])
+                .collect();
+            let jumps: Vec<usize> = latches
+                .iter()
+                .copied()
+                .filter(|&q| st.exits[q] == LaneExit::Jump(h))
+                .collect();
+            if jumps.is_empty() || !jumps.iter().all(|&q| dominates(h, q)) {
+                continue;
+            }
+            // The loop: the blocks that reach a back edge without passing the header.
+            let mut inside = vec![false; p.blocks.len()];
+            inside[h] = true;
+            let mut work = latches;
+            while let Some(b) = work.pop() {
+                if !inside[b] {
+                    inside[b] = true;
+                    work.extend(p.blocks[b].preds.iter().copied().filter(|&q| self.block[q].is_some()));
+                }
+            }
+            let lockstep = self.lockstep;
+            let exit = order
+                .iter()
+                .copied()
+                .filter(|&x| inside[x] && !lockstep.is_some_and(|l| l.branches.contains_key(&x)))
+                .filter(|&x| jumps.iter().all(|&q| dominates(x, q)))
+                .find_map(|x| match st.exits[x] {
+                    LaneExit::Branch { taken, not_taken, .. }
+                        if self.rpo[x] < self.rpo[taken] && self.rpo[x] < self.rpo[not_taken] =>
+                    {
+                        match (inside[taken], inside[not_taken]) {
+                            (true, false) => Some((x, not_taken)),
+                            (false, true) => Some((x, taken)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                });
+            if let Some((x, out)) = exit {
+                self.limit_exits.entry(x).or_default().push((h, out));
+                self.free_latches.extend(jumps);
+            }
+        }
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.

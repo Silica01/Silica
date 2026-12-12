@@ -216,6 +216,11 @@ pub(crate) struct Stream {
     /// (word index of an argument address, its offset in `bytes` in units of 16 bytes).
     patches: Vec<(usize, usize)>,
     commands: usize,
+    /// Commands other than barriers and pass ends (`WINMAC_METAL_DISCARD`:
+    /// nothing wrote a discarded texture since while this is unchanged).
+    pub(crate) work: u64,
+    /// The first operand word of the open pass's `Kind::Pass` (`WINMAC_METAL_DISCARD`).
+    pass_at: Option<usize>,
     /// Title addresses its commands name. A title records a list once and
     /// may execute it frames on, after remapping pages behind those
     /// addresses: as on D3D12, an address means what is mapped there when
@@ -238,6 +243,14 @@ impl Stream {
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
         self.last_barrier = matches!(kind, Kind::Barrier);
+        if !matches!(kind, Kind::Barrier | Kind::EndPass) {
+            self.work += 1;
+        }
+        match kind {
+            Kind::Pass => self.pass_at = Some(self.words.len() + 1),
+            Kind::EndPass => self.pass_at = None,
+            _ => {}
+        }
         self.last_op = self.words.len() + 1;
         let len = operands.len() as u64 + 1;
         self.words.push(kind as u64 | len << 16);
@@ -416,6 +429,25 @@ impl Stream {
     pub(crate) fn barrier(&mut self) {
         if !self.last_barrier {
             self.push(Kind::Barrier, &[]);
+        } else if let Some(last) = self.words.last_mut() {
+            // A barrier about textures alone just before becomes one about everything.
+            *last &= !Self::BARRIER_TEXTURES;
+        }
+    }
+
+    /// Header flag of a barrier about textures alone (`metal-bridge.sh`'s
+    /// `K_BARRIER_TEXTURES`, `WINMAC_METAL_TEXTURE_BARRIERS`).
+    pub(crate) const BARRIER_TEXTURES: u64 = 1 << 32;
+
+    /// A barrier the title stated about textures alone, none a view of a
+    /// buffer: in a compute encoder the bridge orders texture memory only
+    /// (`WINMAC_METAL_TEXTURE_BARRIERS=1`). Anywhere else it is a barrier.
+    pub(crate) fn barrier_textures(&mut self) {
+        if !self.last_barrier {
+            self.push(Kind::Barrier, &[]);
+            if let Some(last) = self.words.last_mut() {
+                *last |= Self::BARRIER_TEXTURES;
+            }
         }
     }
 
@@ -547,6 +579,34 @@ impl Stream {
 
     pub(crate) fn end_pass(&mut self) {
         self.push(Kind::EndPass, &[]);
+    }
+
+    /// `WINMAC_METAL_DISCARD`: the open pass does not store colour target
+    /// `slot` (0..8), or its depth (8) and stencil (9) targets, at its end:
+    /// the title discarded their contents. Returns whether a pass was open.
+    pub(crate) fn pass_drops_store(&mut self, slot: usize) -> bool {
+        let Some(at) = self.pass_at else { return false };
+        let word = match slot {
+            0..8 => 5 * slot + 2,
+            8 => 42,
+            9 => 46,
+            _ => return false,
+        };
+        if self.words_texture(at, slot) != 0
+            && let Some(w) = self.words.get_mut(at + word)
+        {
+            *w = (*w & !0xff00) | 1 << 8;
+        }
+        true
+    }
+
+    fn words_texture(&self, at: usize, slot: usize) -> u64 {
+        let word = match slot {
+            0..8 => 5 * slot,
+            8 => 40,
+            _ => 44,
+        };
+        self.words.get(at + word).copied().unwrap_or(0)
     }
 
     pub(crate) fn render_pipeline(&mut self, pipeline: Handle, depth_stencil: Handle) {

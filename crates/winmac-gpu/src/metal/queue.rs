@@ -37,6 +37,9 @@ struct Owed {
     pins: super::memory::Pins,
     /// Staging memory of texture uploads.
     staging: Vec<super::texture::Staging>,
+    /// The title queue types whose work it carries, as bits (1 graphics,
+    /// 2 compute, 4 copy), for `WINMAC_METAL_QUEUE_TIMES`.
+    kinds: u8,
 }
 
 /// Bottom-of-pipe writes and fence signals already submitted to Metal's single
@@ -379,10 +382,12 @@ fn pump(s: &mut State) -> u32 {
     }
     let State { held, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
+    // The queue type of the work being submitted, as an `Owed::kinds` bit.
+    let cur_kinds = std::cell::Cell::new(0u8);
     let submit_chunk = |items: Vec<(Arc<Segment>, bool)>| {
         let mut batch_words: Vec<u64> = Vec::new();
         let mut keep_bytes: Vec<Vec<u128>> = Vec::new();
-        let mut o = Owed::default();
+        let mut o = Owed { kinds: cur_kinds.get(), ..Owed::default() };
         let mut any_commands = false;
         let mut pending_barrier = false;
         // Hold `BUILDING.read()` across `move_epoch` / address resolution AND
@@ -460,8 +465,21 @@ fn pump(s: &mut State) -> u32 {
         let mut non_empty = 0usize;
         let mut words = 0usize;
         let mut first = true;
+        let mut chunk_kind = 0u8;
         for (seg, barrier) in items {
             let w = seg.stream.words().len();
+            // `WINMAC_METAL_QUEUE_TIMES`: one queue type per command buffer.
+            let seg_kind = seg.kind.load(Ordering::Relaxed);
+            if queue_times() && w > 0 && non_empty > 0 && seg_kind != chunk_kind {
+                submit_chunk(std::mem::take(&mut chunk));
+                non_empty = 0;
+                words = 0;
+                first = false;
+            }
+            if w > 0 {
+                chunk_kind = seg_kind;
+                cur_kinds.set(seg_kind);
+            }
             let (max_segs, max_words) = if first { (FIRST_MAX_SEGS, FIRST_MAX_WORDS) } else { (NEXT_MAX_SEGS, NEXT_MAX_WORDS) };
             if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words) {
                 submit_chunk(std::mem::take(&mut chunk));
@@ -479,10 +497,12 @@ fn pump(s: &mut State) -> u32 {
             submit_chunk(chunk);
         }
     };
-    let mut run = |_queue: usize, segments: Vec<Arc<Segment>>| {
+    let mut run = |queue: usize, segments: Vec<Arc<Segment>>| {
+        cur_kinds.set(kind_bit(queue));
         submit_batch(segments.into_iter().map(|s| (s, false)).collect());
     };
-    let mut run_joined = |_queue: Option<usize>, segments: Vec<(Arc<Segment>, bool)>| {
+    let mut run_joined = |queue: Option<usize>, segments: Vec<(Arc<Segment>, bool)>| {
+        cur_kinds.set(queue.map_or(0, kind_bit));
         submit_batch(segments);
     };
     let leaves = |s: &Arc<Segment>, wait: &crate::hold::ValueWait| -> Option<Option<bool>> {
@@ -516,11 +536,97 @@ fn pump(s: &mut State) -> u32 {
             run: &mut run_joined,
         }),
     });
+    // mac: how long work stayed held behind its memory waits (released this pump), every 5 s.
+    if !pumped.waited.is_empty() || pumped.unknown > 0 {
+        note_held(&pumped.waited, pumped.unknown);
+    }
     let holding = !held.is_empty();
     if holding != HOLDING.swap(holding, Ordering::Relaxed) && holding && held_poll() {
         OWING.notify_one();
     }
     pumped.pieces
+}
+
+/// mac: work released after waiting on the CPU for title memory (a console
+/// wait the GPU has not met yet): counts, total and longest hold, logged every 5 s.
+fn note_held(waited: &[(usize, Duration)], unknown: u32) {
+    use std::sync::Mutex;
+    struct Held {
+        since: Option<std::time::Instant>,
+        n: u64,
+        total: Duration,
+        longest: Duration,
+        over_1ms: u64,
+        unknown: u64,
+    }
+    static HELD: Mutex<Held> =
+        Mutex::new(Held { since: None, n: 0, total: Duration::ZERO, longest: Duration::ZERO, over_1ms: 0, unknown: 0 });
+    let mut h = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    for &(_, d) in waited {
+        h.n += 1;
+        h.total += d;
+        h.longest = h.longest.max(d);
+        h.over_1ms += u64::from(d > Duration::from_millis(1));
+    }
+    h.unknown += u64::from(unknown);
+    let now = std::time::Instant::now();
+    let since = *h.since.get_or_insert(now);
+    if now - since >= Duration::from_secs(5) {
+        tracing::info!(
+            released = h.n,
+            over_1ms = h.over_1ms,
+            held_ms = format_args!("{:.1}", h.total.as_secs_f64() * 1e3),
+            longest_ms = format_args!("{:.2}", h.longest.as_secs_f64() * 1e3),
+            unknown = h.unknown,
+            "metal held work (5 s): segments held on the CPU behind memory waits until released"
+        );
+        *h = Held { since: Some(now), n: 0, total: Duration::ZERO, longest: Duration::ZERO, over_1ms: 0, unknown: 0 };
+    }
+}
+
+/// `WINMAC_METAL_QUEUE_TIMES=1`: batches of different title queue types are
+/// not merged, so the bridge can sum GPU time per type.
+fn queue_times() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WINMAC_METAL_QUEUE_TIMES").is_some_and(|v| v != "0"))
+}
+
+/// `WINMAC_METAL_QUEUE_TIMES`: the lists executed per title queue, logged
+/// every 5 s with each queue's type.
+fn note_queue(queue: usize, lists: usize) {
+    use std::sync::Mutex;
+    static SEEN: Mutex<(Vec<(usize, u32, u64, u64)>, Option<std::time::Instant>)> = Mutex::new((Vec::new(), None));
+    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (seen, since) = &mut *g;
+    match seen.iter_mut().find(|e| e.0 == queue) {
+        Some(e) => {
+            e.2 += 1;
+            e.3 += lists as u64;
+        }
+        None => seen.push((queue, crate::queue::kind(queue), 1, lists as u64)),
+    }
+    let now = std::time::Instant::now();
+    let at = *since.get_or_insert(now);
+    if now - at >= Duration::from_secs(5) {
+        let line: Vec<String> =
+            seen.iter().map(|e| format!("{:#x} type {} executes {} lists {}", e.0, e.1, e.2, e.3)).collect();
+        tracing::info!(queues = %line.join("; "), "metal queue executes (5 s)");
+        for e in seen.iter_mut() {
+            (e.2, e.3) = (0, 0);
+        }
+        *since = Some(now);
+    }
+}
+
+/// A title queue's type as an [`Owed::kinds`] bit: 1 graphics, 2 compute,
+/// 4 copy (0 when the type is not one of those).
+fn kind_bit(queue: usize) -> u8 {
+    match crate::queue::kind(queue) {
+        0 => 1,
+        2 => 2,
+        3 => 4,
+        _ => 0,
+    }
 }
 
 /// Adds `o` to what `serial` owes (after what it owes already).
@@ -564,9 +670,15 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     crate::descriptor::metal::refresh_shadow_typed();
     upload_viewed();
     complete();
+    if queue_times() {
+        note_queue(queue as usize, lists.len());
+    }
     let mut s = state();
     for &list in lists {
         for segment in crate::list::metal::segments(list) {
+            if queue_times() {
+                segment.kind.store(kind_bit(queue as usize), Ordering::Relaxed);
+            }
             let waits = segment.waits.clone();
             s.held.push(queue as usize, Item::Segment(segment, waits));
         }
@@ -626,32 +738,109 @@ pub(crate) mod upload_beside {
     use std::sync::{Condvar, Mutex, OnceLock};
 
     static NOW: AtomicBool = AtomicBool::new(false);
-    /// The upload thread's job: 0 none, 1 asked, 2 done.
+    /// The upload thread's job: 0 none, 1 asked, 2 done, 3 the early pass
+    /// asked or running ([`frame_begun`]).
     static JOB: Mutex<u8> = Mutex::new(0);
     static CHANGED: Condvar = Condvar::new();
     /// Held by the execute between [`begin`] and [`finish`].
     pub(crate) static ONE: Mutex<()> = Mutex::new(());
 
-    /// Asks the upload thread for the frame's upload (starts it once).
-    pub(crate) fn begin() {
+    /// Starts the upload thread once.
+    fn thread() {
         static STARTED: OnceLock<()> = OnceLock::new();
         STARTED.get_or_init(|| {
             let _ = std::thread::Builder::new().name("winmac metal upload".into()).spawn(|| {
                 loop {
-                    {
+                    let asked = {
                         let mut job = JOB.lock().unwrap_or_else(|e| e.into_inner());
-                        while *job != 1 {
+                        while *job != 1 && *job != 3 {
                             job = CHANGED.wait(job).unwrap_or_else(|e| e.into_inner());
                         }
+                        *job
+                    };
+                    if asked == 1 {
+                        super::upload_viewed();
+                        *JOB.lock().unwrap_or_else(|e| e.into_inner()) = 2;
+                    } else {
+                        super::upload_early();
+                        let mut job = JOB.lock().unwrap_or_else(|e| e.into_inner());
+                        if *job == 3 {
+                            *job = 0;
+                        }
                     }
-                    super::upload_viewed();
-                    *JOB.lock().unwrap_or_else(|e| e.into_inner()) = 2;
                     CHANGED.notify_all();
                 }
             });
         });
-        *JOB.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+    }
+
+    /// Asks the upload thread for the frame's upload (starts it once); an
+    /// early pass still running is let finish first.
+    pub(crate) fn begin() {
+        thread();
+        let mut job = JOB.lock().unwrap_or_else(|e| e.into_inner());
+        while *job == 3 {
+            job = CHANGED.wait(job).unwrap_or_else(|e| e.into_inner());
+        }
+        *job = 1;
+        drop(job);
         CHANGED.notify_all();
+    }
+
+    /// mac (`WINMAC_METAL_UPLOAD_EARLY`): the title began a frame (its frame
+    /// wait ended): the upload thread looks at the viewed textures now
+    /// ([`super::upload_early`]), so the execute's full upload finds most of
+    /// them done. Nothing when the thread is busy.
+    pub(crate) fn frame_begun() {
+        if !now() || !early_now() {
+            return;
+        }
+        thread();
+        let mut job = JOB.lock().unwrap_or_else(|e| e.into_inner());
+        if *job != 0 {
+            return;
+        }
+        *job = 3;
+        drop(job);
+        CHANGED.notify_all();
+    }
+
+    static EARLY_NOW: AtomicBool = AtomicBool::new(false);
+
+    /// `WINMAC_METAL_UPLOAD_EARLY`: 0 off (default), 1 always, 2 alternating.
+    fn early_mode() -> u8 {
+        static MODE: OnceLock<u8> = OnceLock::new();
+        *MODE.get_or_init(|| {
+            let v = std::env::var("WINMAC_METAL_UPLOAD_EARLY").unwrap_or_default();
+            let m = match v.trim() {
+                "1" => 1,
+                "alt" => 2,
+                _ => 0,
+            };
+            if m != 0 {
+                EARLY_NOW.store(true, Relaxed);
+                tracing::info!(mode = %v, "metal: WINMAC_METAL_UPLOAD_EARLY: viewed textures uploaded when a frame begins too");
+            }
+            m
+        })
+    }
+
+    fn early_now() -> bool {
+        early_mode() != 0 && EARLY_NOW.load(Relaxed)
+    }
+
+    /// At the frame summary: whether the window just ended ran the early
+    /// pass (`1`) or not (`0`), `-1` with the switch off; `alt` turns it over.
+    pub(crate) fn early_window_ended() -> i32 {
+        let m = early_mode();
+        if m == 0 {
+            return -1;
+        }
+        let was = EARLY_NOW.load(Relaxed);
+        if m == 2 {
+            EARLY_NOW.store(!was, Relaxed);
+        }
+        i32::from(was)
     }
 
     /// Waits until the upload [`begin`] asked for is done.
@@ -740,6 +929,36 @@ fn upload_viewed() {
     staging.extend(crate::descriptor::metal::take_late(&mut uploads));
     UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     UPLOAD_ALL_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if uploads.is_empty() {
+        return;
+    }
+    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+}
+
+/// CPU time in [`upload_early`] (ns).
+static UPLOAD_EARLY_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The CPU time spent in the early pass since the last call (ns).
+pub(crate) fn take_upload_early_ns() -> u64 {
+    UPLOAD_EARLY_NS.swap(0, Ordering::Relaxed)
+}
+
+/// mac (`WINMAC_METAL_UPLOAD_EARLY`, on the upload thread when the title
+/// begins a frame): the viewed textures written since they were last
+/// looked at, uploaded now. It checks them under a key of its own (not the
+/// frame), so the execute's full upload still looks at each texture once
+/// more and takes what the title wrote in between; this pass only moves
+/// work ahead of it. Left out while a queue holds work: uploads submitted
+/// now would run before that held work, which may read the older bytes.
+fn upload_early() {
+    if super::metal().is_none() || state().held.holds_any() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let key = u64::MAX - crate::frame::current().max(1);
+    let mut uploads = super::Stream::default();
+    let staging = super::texture::refresh_viewed(key, &mut uploads);
+    UPLOAD_EARLY_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     if uploads.is_empty() {
         return;
     }
@@ -846,8 +1065,9 @@ fn workers() {
                         const MAX_MERGED_WORDS: usize = 56_000;
                         while matches!(
                             q.front(),
-                            Some(SubmitJob::Batch { words: next, .. })
+                            Some(SubmitJob::Batch { words: next, owed: next_owed, .. })
                                 if !next.is_empty() && words.len() + next.len() <= MAX_MERGED_WORDS
+                                    && (!queue_times() || next_owed.kinds == owed.kinds)
                         ) {
                             let Some(SubmitJob::Batch { seq: next_seq, words: next_words, keep_bytes: next_keep, owed: next_owed }) =
                                 q.pop_front()
@@ -864,6 +1084,7 @@ fn workers() {
                             owed.segments.extend(next_owed.segments);
                             owed.pins.extend_from(next_owed.pins);
                             owed.staging.extend(next_owed.staging);
+                            owed.kinds |= next_owed.kinds;
                         }
                     }
                     job
@@ -891,7 +1112,7 @@ fn workers() {
                             }
                             continue;
                         }
-                        let res = m.submit_words(&words);
+                        let res = m.submit_words_kind(&words, u64::from(owed.kinds));
                         drop(keep_bytes);
                         let serial = match res {
                             Ok(serial) => {

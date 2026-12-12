@@ -428,6 +428,10 @@ impl Shader {
                             kernel_ms,
                             "shader translated"
                         );
+                        if crate::mac_switches::halves_coalesce() && !cached {
+                            let (modules, barriers) = winmac_shader::emit::halves_coalesce_stats();
+                            tracing::info!(modules, barriers, "WINMAC_HALVES_COALESCE: modules changed and group barriers left out so far");
+                        }
                         // Its DXIL can be given back while idle, if the
                         // container is on disk to make it again.
                         if let Some(full) = self.spilled.get() {

@@ -898,6 +898,51 @@ fn shader_opt_wide(value: Option<&str>) -> bool {
     bits.is_some_and(|b: u32| b & 64 != 0)
 }
 
+/// Consecutive hand-overs across the 32-lane halves of a console wave share one group barrier
+/// (`winmac_shader::emit::Options::halves_coalesce`, after the srt54558 MacBox GDK fork's
+/// `MACBOX_HALVES_COALESCE`): `WINMAC_HALVES_COALESCE=1`. Off by default. It changes the translations
+/// of wave64 programs with hand-overs, so the first run with it translates them again.
+pub(crate) fn halves_coalesce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_HALVES_COALESCE").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_HALVES_COALESCE=1: consecutive hand-overs across 32-lane halves share one group barrier");
+        }
+        on
+    })
+}
+
+/// Compute loops whose back edges jump back untested get their iteration limit tested at an exit
+/// branch they have (`winmac_shader::emit::Options::limit_exits`, after VIctory Bogdy PR #157):
+/// `WINMAC_LIMIT_EXITS=1`. Off by default. It changes the translations of such compute programs, so
+/// the first run with it translates them again.
+pub(crate) fn limit_exits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_LIMIT_EXITS").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_LIMIT_EXITS=1: compute loops test their iteration limit at an exit branch");
+        }
+        on
+    })
+}
+
+/// The console's 16-bit float arithmetic as native half operations where it rounds to nearest even
+/// (`winmac_shader::emit::Options::native_f16`, after VIctory Bogdy PR #154): `WINMAC_NATIVE_F16=1`.
+/// Off by default. It changes the translations of programs with 16-bit float math, so the first run
+/// with it translates them again.
+pub(crate) fn native_f16() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_NATIVE_F16").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_NATIVE_F16=1: 16-bit float math as native half operations");
+        }
+        on
+    })
+}
+
 /// The clean-up passes over each translated module
 /// (`winmac_shader::emit::Options::shader_clean`): `WINMAC_SHADER_CLEAN=1` turns them on, every
 /// pass unless `WINMAC_SHADER_CLEAN_PASSES` names some (a mask of

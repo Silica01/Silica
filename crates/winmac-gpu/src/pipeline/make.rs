@@ -507,6 +507,9 @@ fn work(kind: usize) {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
     }
+    if kind == 0 {
+        crate::metal::bridge::background_thread_qos();
+    }
     let (lock, work) = &QUEUES[kind];
     loop {
         let p = {

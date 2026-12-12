@@ -497,6 +497,11 @@ pub fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
     metal::bridge::promote_current_thread_qos(realtime)
 }
 
+/// `WINMAC_BACKGROUND_ECORES=1`: the calling background worker at utility QoS (efficiency cores first).
+pub fn background_thread_qos() -> bool {
+    metal::bridge::background_thread_qos()
+}
+
 #[cfg(test)]
 mod read_file_tests {
     #[test]

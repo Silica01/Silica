@@ -196,14 +196,15 @@ fn fits(output: (u32, u32), scale: f32) -> bool {
     w <= MAX_RENDER.0 && h <= MAX_RENDER.1
 }
 
-/// 0.5 to 2.0 (0.5: half the output's width and height; above 1.0 a
+/// 0.3 to 2.0 (0.5: half the output's width and height; above 1.0 a
 /// render size larger than the output). The title's own clamp is 0.2 to
-/// 1.0; above 1.0 [`OWN_SCALE_CLAMP`] is lifted with it.
+/// 1.0; above 1.0 [`OWN_SCALE_CLAMP`] is lifted with it. Below 0.5 as the
+/// VIctory fork's mtl4 branch takes it (1440p at 0.4 with MetalFX).
 pub fn parse_render_scale(spec: &str) -> Option<f32> {
     spec.trim()
         .parse::<f32>()
         .ok()
-        .filter(|s| (0.5..=2.0).contains(s))
+        .filter(|s| (0.3..=2.0).contains(s))
 }
 
 /// `<w>x<h>` for `output`: the scale whose [`render_size`] is exactly that
@@ -285,6 +286,84 @@ pub const POOL_CHECK: Site = Site {
 pub fn pool_check_code() -> Vec<u8> {
     let mut c = POOL_CHECK.bytes[..8].to_vec();
     c[6] = 0xeb;
+    c
+}
+
+/// +0x247ad45: the back buffer pool's two sizes, picked by +0x75140's
+/// answer (`mov eax, 5200000h ; mov ecx, 4000000h`, then `cmovne`). At a
+/// 2560x1440 output the pool runs out while the back buffers are made: the
+/// title's bump allocator (+0x56a2a60) traps at +0x56a2afd with 3.25 MB left
+/// and a 15 MB buffer asked. Ported from the VIctory fork's mtl4 branch
+/// (`crates/victory-loader/src/resolution.rs`); WinMac stopped there at
+/// 2560x1440 (2026-12-10).
+pub const BACK_BUFFER_POOL: Site = Site {
+    at: 0x247ad45,
+    what: "back buffer pool's size",
+    bytes: &[0xb8, 0x00, 0x00, 0x20, 0x05, 0xb9, 0x00, 0x00, 0x00, 0x04],
+};
+
+/// The back buffer pool's size for an output larger than 1920x1080 and
+/// smaller than 3840x2160: 160 MiB, twice the larger of the title's two.
+pub const BACK_BUFFER_POOL_LARGE: u32 = 160 << 20;
+
+/// Whether an output of `output` needs [`BACK_BUFFER_POOL_LARGE`]: above
+/// 1920x1080, but not 3840x2160, the size the pool is made for.
+pub fn needs_large_back_buffer_pool(output: (u32, u32)) -> bool {
+    output.0 as u64 * output.1 as u64 > 1920 * 1080 && output != (3840, 2160)
+}
+
+/// The title's pool sizes for Series S (+0x6186258: 1162, -, 1277, -, 194,
+/// 258 MiB; Series X's follow at +0x61862a8 with 2199 MiB for the third),
+/// what +0x141e1d070's loop reserves. The third pool (`XMemVirtualAlloc`
+/// 0x283/0x2404, allocator at +0x71c2808) runs out at a 1920x1080 render
+/// (1 MB asks, `int3` at +0x2219650). Data, not code. Ported from the
+/// VIctory fork's mtl4 branch; WinMac stopped there at a 2560x1440 output
+/// with a 1280x720 render (2026-12-10).
+pub const POOL_GRAPHICS: Site = Site {
+    at: 0x6186268,
+    what: "the title's third pool's size (Series S)",
+    bytes: &[0x00, 0x00, 0xd0, 0x4f, 0x00, 0x00, 0x00, 0x00], // 1277 MiB
+};
+
+/// The third pool's size when [`needs_large_pool`]: 2048 MiB (Series X's
+/// is 2199). The sections commit lazily, so pages the title never uses cost
+/// nothing.
+pub const POOL_GRAPHICS_LARGE: u64 = 2048 << 20;
+
+/// +0x1d488a0: a budget in 64 KiB pages, `mov eax, 1290h` on Series S
+/// (297 MiB; 0x2c60, 710 MiB, on Series X), stored at +0x75eaeb8 and handed
+/// to +0x5eb2780. +0x2473e20 traps (`int3` at +0x2473e88) when a size it
+/// works out passes it: 432 MiB at a 1920x1080 render.
+pub const BUDGET_PAGES: Site = Site {
+    at: 0x1d488ac,
+    what: "the title's Series S budget in 64 KiB pages",
+    bytes: &[0xb8, 0x90, 0x12, 0x00, 0x00], // mov eax, 1290h
+};
+
+/// The budget when [`needs_large_pool`]: 512 MiB.
+pub const BUDGET_PAGES_LARGE: u32 = 0x2000;
+
+/// What goes at [`BUDGET_PAGES`]: `mov eax, pages`.
+pub fn budget_pages_code(pages: u32) -> Vec<u8> {
+    let mut c = vec![0xb8];
+    c.extend(pages.to_le_bytes());
+    c
+}
+
+/// Whether a render of `render` for an output of `output` needs
+/// [`POOL_GRAPHICS_LARGE`] and [`BUDGET_PAGES_LARGE`]: a render above
+/// 1280x720 (mtl4's rule), or an output above 1920x1080 (WinMac: a 1280x720
+/// render for 2560x1440 ran the third pool out).
+pub fn needs_large_pool(render: (u32, u32), output: (u32, u32)) -> bool {
+    render.0 as u64 * render.1 as u64 > 1280 * 720 || needs_large_back_buffer_pool(output)
+}
+
+/// What goes at [`BACK_BUFFER_POOL`]: both sizes `bytes`.
+pub fn back_buffer_pool_code(bytes: u32) -> Vec<u8> {
+    let mut c = vec![0xb8];
+    c.extend(bytes.to_le_bytes());
+    c.push(0xb9);
+    c.extend(bytes.to_le_bytes());
     c
 }
 
@@ -554,6 +633,9 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         if (w, h) != (3840, 2160) {
             group.push((&POOL_CHECK, pool_check_code()));
         }
+        if needs_large_back_buffer_pool((w, h)) {
+            group.push((&BACK_BUFFER_POOL, back_buffer_pool_code(BACK_BUFFER_POOL_LARGE)));
+        }
         asked.push((group, format!("{w}x{h}")));
     }
     if let Some((w, h)) = asked_ui_size() {
@@ -589,6 +671,18 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         };
         tracing::info!("{line}");
         println!("{line}");
+    }
+    if let Some(out) = output {
+        let render = render_size(out, scale.unwrap_or(2.0 / 3.0));
+        if needs_large_pool(render, out) {
+            asked.push((
+                vec![
+                    (&POOL_GRAPHICS, POOL_GRAPHICS_LARGE.to_le_bytes().to_vec()),
+                    (&BUDGET_PAGES, budget_pages_code(BUDGET_PAGES_LARGE)),
+                ],
+                format!("{} MiB for a {}x{} render", POOL_GRAPHICS_LARGE >> 20, render.0, render.1),
+            ));
+        }
     }
     if let Some(s) = scale {
         // The scale and the largest render size follow it together; above
@@ -654,8 +748,9 @@ mod tests {
         assert_eq!(parse_output("1080p"), None);
         assert_eq!(parse_render_scale("0.67"), Some(0.67));
         assert_eq!(parse_render_scale("0.5"), Some(0.5));
+        assert_eq!(parse_render_scale("0.4"), Some(0.4));
         assert_eq!(parse_render_scale("1"), Some(1.0));
-        assert_eq!(parse_render_scale("0.4"), None);
+        assert_eq!(parse_render_scale("0.2"), None);
         assert_eq!(parse_render_scale("1.5"), Some(1.5));
         assert_eq!(parse_render_scale("2.5"), None);
     }
@@ -796,6 +891,32 @@ mod tests {
             pool_check_code(),
             [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]
         );
+    }
+
+    #[test]
+    fn the_pool_size() {
+        let was = u64::from_le_bytes(POOL_GRAPHICS.bytes.try_into().unwrap());
+        assert_eq!(was, 1277 << 20);
+        assert!(POOL_GRAPHICS_LARGE > was && POOL_GRAPHICS_LARGE <= 2199 << 20);
+        assert!(!needs_large_pool((1280, 720), (1280, 720)));
+        assert!(!needs_large_pool(render_size((1920, 1080), 2.0 / 3.0), (1920, 1080)));
+        assert!(needs_large_pool((1280, 720), (2560, 1440)));
+        assert!(needs_large_pool((1920, 1080), (1920, 1080)));
+        assert_eq!(budget_pages_code(BUDGET_PAGES_LARGE), [0xb8, 0x00, 0x20, 0x00, 0x00]);
+        assert_eq!(budget_pages_code(BUDGET_PAGES_LARGE).len(), BUDGET_PAGES.bytes.len());
+    }
+
+    #[test]
+    fn the_back_buffer_pool_grows_only_between_1080p_and_4k() {
+        assert!(!needs_large_back_buffer_pool((1920, 1080)));
+        assert!(!needs_large_back_buffer_pool((1280, 720)));
+        assert!(!needs_large_back_buffer_pool((3840, 2160)));
+        assert!(needs_large_back_buffer_pool((2560, 1440)));
+        let c = back_buffer_pool_code(BACK_BUFFER_POOL_LARGE);
+        assert_eq!(c.len(), BACK_BUFFER_POOL.bytes.len());
+        assert_eq!((c[0], c[5]), (BACK_BUFFER_POOL.bytes[0], BACK_BUFFER_POOL.bytes[5]));
+        assert_eq!(c[1..5], (160u32 << 20).to_le_bytes());
+        assert!(BACK_BUFFER_POOL_LARGE > 0x520_0000);
     }
 
     #[cfg(windows)]

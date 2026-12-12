@@ -1880,9 +1880,59 @@ static REMADE: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
 fn usage_for(desc: &ResourceDesc) -> u64 {
     let raw = pixel(desc);
     let writable = format::shader_writable(raw) || (raw == mtl::RGB9E5_FLOAT && desc.sample_count.max(1) == 1);
-    1 | 0x10
+    1 | if needs_pixel_format_view(desc, raw) { 0x10 } else { 0 }
         | if desc.flags & (RENDER_TARGET | DEPTH_FLAG) != 0 { 4 } else { 0 }
         | if desc.flags & UNORDERED != 0 && writable { 2 } else { 0 }
+}
+
+/// `WINMAC_METAL_RT_NO_PFV=1` (after the srt54558 MacBox GDK fork's `MACBOX_METAL_RT_NO_PFV`; off unless
+/// set): a plain render or depth target is made without `MTLTextureUsagePixelFormatView`, which keeps an
+/// Apple GPU's lossless compression of it on. Only single-sample, one-level, one-slice 2D targets that
+/// are not unordered access, not typeless or swizzled, without stencil, and not of a format that has an
+/// sRGB twin or is viewed through another (RGBA8/BGRA8, RGB9E5, ABGR4). A view of such a target in another
+/// format, type or swizzle is refused (`MetalTexture::view`, counted in [`NO_PFV_REFUSED`]).
+fn rt_no_pfv() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_METAL_RT_NO_PFV");
+        if on {
+            tracing::info!("WINMAC_METAL_RT_NO_PFV=1: plain render targets are made without pixel-format views");
+        }
+        on
+    })
+}
+
+/// Views refused on a texture made without pixel-format views (`WINMAC_METAL_RT_NO_PFV`).
+static NO_PFV_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// DXGI formats that are typeless or BGRX-style (views of them change type or channels).
+fn typeless_or_swizzled_dxgi(dxgi: u32) -> bool {
+    matches!(
+        dxgi,
+        1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97 | 115 | 118
+    )
+}
+
+fn needs_pixel_format_view(desc: &ResourceDesc, raw: u64) -> bool {
+    if !rt_no_pfv() {
+        return true;
+    }
+    if desc.flags & (RENDER_TARGET | DEPTH_FLAG) == 0 || desc.flags & UNORDERED != 0 {
+        return true;
+    }
+    if desc.dimension != TEXTURE_2D
+        || desc.sample_count.max(1) != 1
+        || desc.depth_or_array_size.max(1) != 1
+        || crate::resource::mip_count(desc) != 1
+        || typeless_or_swizzled_dxgi(desc.format)
+    {
+        return true;
+    }
+    format::has_stencil(raw)
+        || matches!(
+            raw,
+            mtl::RGBA8_UNORM | mtl::RGBA8_UNORM_SRGB | mtl::BGRA8_UNORM | mtl::BGRA8_UNORM_SRGB | mtl::RGB9E5_FLOAT | mtl::ABGR4_UNORM
+        )
 }
 
 /// What [`make`] asks Metal for, for a title texture of `desc` with `more`
@@ -2989,6 +3039,21 @@ impl MetalTexture {
             && swizzle == 0
         {
             return Some(Object { handle: self.handle, resource_id: self.resource_id });
+        }
+        // Metal stops the process on a view of another format, type or swizzle of a texture made without
+        // pixel-format views (`WINMAC_METAL_RT_NO_PFV`).
+        if self.usage & 0x10 == 0 && (format != self.format || kind != self.kind || swizzle != 0) {
+            if NO_PFV_REFUSED.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    self_format = self.format,
+                    view_format = format,
+                    self_kind = self.kind,
+                    view_kind = kind,
+                    swizzle,
+                    "metal: a view refused on a target made without pixel-format views (WINMAC_METAL_RT_NO_PFV)"
+                );
+            }
+            return None;
         }
         if let Some(v) = self.views.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Some(*v);

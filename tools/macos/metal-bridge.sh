@@ -21,9 +21,12 @@ mkdir -p "$out/x86_64-unix" "$out/x86_64-windows"
 so="$out/x86_64-unix/winmac_metal.so"
 dll="$out/x86_64-windows/winmac_metal.dll"
 
-/usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
-    -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so" \
-    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit <<'OBJC'
+# The source goes to a file: it is built twice, as this library and into the
+# native host (WINMAC_METAL_HOST=1, below).
+src_dir="$out/src"
+mkdir -p "$src_dir"
+src="$src_dir/winmac_metal.m"
+cat > "$src" <<'OBJC'
 // The unix side of WinMac's Metal backend. Wine calls these entries from
 // winmac.exe through ntdll's __wine_unix_call with one argument pointer, on
 // the calling thread's unix stack (1 MiB). Every argument struct holds only
@@ -58,12 +61,17 @@ dll="$out/x86_64-windows/winmac_metal.dll"
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
+#include <os/os_sync_wait_on_address.h>
+#include <servers/bootstrap.h>
+#include <spawn.h>
+#include <sys/mman.h>
 
 typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 28
+#define ABI 29
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -72,6 +80,43 @@ static id<MTLSharedEvent> event;
 // encoder waits for this fence when it starts and updates it when it ends,
 // which keeps all work on the queue in order (to be relaxed later).
 static id<MTLFence> fence;
+// WINMAC_METAL_TBDR=1 (after macncheese's TBDR pipelining): a render pass updates this fence in
+// place of `fence`, and the next render pass, with no barrier of the title's between them, waits
+// for it only before its fragment stage, so its vertex work overlaps the pass before. Any other
+// encoder waits for it fully, and a submission folds it back into `fence` before it ends.
+static id<MTLFence> rfence;
+// WINMAC_METAL_PRESENT_DETACH=1 (off unless set): what draws into a drawable (the present and the frame made in
+// between) updates `pfence`, not `fence`, so the next frame's work does not wait for it, and through it for the
+// display to give the drawable back. What those passes read of the title's (its output plane, the UI overlay) is
+// copied first into textures of the bridge's own, which the next copy overwrites only after `pfence`.
+static id<MTLFence> pfence;
+static id<MTLTexture> pd_overlay, pd_plane;
+// WINMAC_METAL_PRESENT_QUEUE=1 (with PRESENT_DETACH): the drawable passes go on a queue of their own, so a
+// command buffer that waits there for the display does not hold up the next frame's on `queue`. `pevent` says
+// the copies for them are done (on `queue`), `pdone` that they read them (on `pqueue`).
+static id<MTLCommandQueue> pqueue;
+static id<MTLSharedEvent> pevent, pdone;
+static u64 pseq, pdone_seq;
+static int present_queue_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_METAL_PRESENT_QUEUE");
+        on = e && strcmp(e, "0") != 0;
+        if (on) fprintf(stderr, "winmac_metal: WINMAC_METAL_PRESENT_QUEUE=1: drawable passes on a queue of their own\n");
+    }
+    return on;
+}
+static int present_detach(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_METAL_PRESENT_DETACH");
+        on = e && strcmp(e, "0") != 0;
+        if (on) fprintf(stderr, "winmac_metal: WINMAC_METAL_PRESENT_DETACH=1: the next frame does not wait for the drawable passes\n");
+    }
+    return on;
+}
 // WINMAC_METALFX_FG: MetalFX frame interpolation is on and this Mac has it.
 static int mfx_fg_enabled;
 static id<MTLResidencySet> residency;
@@ -206,6 +251,51 @@ static double tl_now(void)
     if (!base.denom) mach_timebase_info(&base);
     return (double)mach_absolute_time() * base.numer / base.denom / 1e9;
 }
+static u64 now_ns(void);
+// WINMAC_METAL_PASS_STATS=1: what the title's render passes move through memory, summed and printed every 5 s
+// per presented frame: bytes loaded (load action Load) and stored (Store) by colour and depth/stencil attachments,
+// clears, the bytes a pass loads that the pass right before it stored with no compute or blit encoder between
+// (two passes the GPU could keep in tile memory as one), and passes with no draw. Sizes are estimated from each
+// texture's allocation. Off by default.
+static int pa_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("WINMAC_METAL_PASS_STATS"); on = e && strcmp(e, "0") != 0; }
+    return on;
+}
+static u64 pa_other_enc, pa_presents;
+static u64 pa_passes, pa_empty, pa_col_load, pa_col_store, pa_col_clear, pa_ds_load, pa_ds_store, pa_ds_clear, pa_roundtrip, pa_roundtrip_n;
+static u64 pa_draws_in_pass, pa_cur_load, pa_cur_store; static int pa_cur_clears, pa_cur_loads;
+static u64 pa_empty_clear, pa_empty_load, pa_empty_other, pa_empty_bytes, pa_empty_load_bytes;
+static void *pa_prev_store[10]; static int pa_prev_n; static u64 pa_prev_enc = ~0ull;
+static u64 pa_since;
+static u64 pa_bytes(id<MTLTexture> t, NSUInteger level)
+{
+    if (!t) return 0;
+    u64 layers = (u64)t.arrayLength * (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1) * (u64)t.depth;
+    if (!layers) layers = 1;
+    double b = (double)t.allocatedSize / (double)layers;
+    if (t.mipmapLevelCount > 1) b *= 0.75;
+    for (NSUInteger i = 0; i < level; i++) b /= 4;
+    return (u64)b;
+}
+static void pa_report(void)
+{
+    u64 now = now_ns();
+    if (!pa_since) { pa_since = now; return; }
+    if (now - pa_since < 5000000000ull) return;
+    double f = pa_presents ? (double)pa_presents : 1, mb = 1048576.0;
+    fprintf(stderr, "winmac_metal: pass stats (5 s, per frame): %.0f passes (%.0f empty) | colour load %.0f MB store %.0f MB clears %.1f | depth/stencil load %.0f MB store %.0f MB clears %.1f | store->load next pass %.0f MB in %.1f pairs | frames %llu\n",
+            pa_passes / f, pa_empty / f, pa_col_load / f / mb, pa_col_store / f / mb, pa_col_clear / f, pa_ds_load / f / mb, pa_ds_store / f / mb, pa_ds_clear / f,
+            pa_roundtrip / f / mb, pa_roundtrip_n / f, pa_presents);
+    fprintf(stderr, "winmac_metal: pass stats empty (per frame): %.1f clear only, %.1f load only (%.0f MB loaded+stored), %.1f other; all empty %.0f MB\n",
+            pa_empty_clear / f, pa_empty_load / f, pa_empty_load_bytes / f / mb, pa_empty_other / f, pa_empty_bytes / f / mb);
+    pa_empty_clear = pa_empty_load = pa_empty_other = pa_empty_bytes = pa_empty_load_bytes = 0;
+    pa_passes = pa_empty = pa_col_load = pa_col_store = pa_col_clear = pa_ds_load = pa_ds_store = pa_ds_clear = pa_roundtrip = pa_roundtrip_n = pa_presents = 0;
+    pa_since = now;
+}
+static int qt_on(void);
+static void qt_note(u64 slot, double gs, double ge);
 static int tl_on(void)
 {
     static int on = -1;
@@ -230,6 +320,24 @@ static void tl_dump(void)
 static _Atomic u64 *error_word;
 // Nanoseconds the GPU spent running command buffers, summed.
 static _Atomic u64 *gpu_word;
+// The words above live in a page of this library's (init gives the PE side
+// their addresses), shared with the native host when it runs: its completion
+// handlers write them there. ring_done_word: the bytes of the submit ring the
+// host is done with (host_submit), ever. With the page shared, wait_serial
+// waits on the completion word (os_sync_wait_on_address, shared) and the
+// completion handler wakes it.
+#define STATUS_PAGE_BYTES 0x4000ull
+static _Atomic u64 *status_page;
+static _Atomic u64 *ring_done_word;
+static int status_shared;
+static void status_words(void *page)
+{
+    status_page = page;
+    completion_word = &status_page[0];
+    error_word = &status_page[8];
+    gpu_word = &status_page[16];
+    ring_done_word = &status_page[24];
+}
 
 static u64 now_ns(void)
 {
@@ -239,9 +347,45 @@ static u64 now_ns(void)
 }
 
 #define SAY(field, ...) snprintf(field, sizeof(field), __VA_ARGS__)
-#define OBJ(handle) ((__bridge id)(void *)(uintptr_t)(handle))
-
+// Handles the native host made carry HOST_TAG (WINMAC_METAL_HOST=1): the
+// library routes calls on them to the host, and a host object reaching code
+// that runs in the library reads as nil there instead of a stray pointer.
+// Bit 59: no pointer has it, and the Rust side's own tags are bits 61-63.
+#define HOST_TAG (1ull << 59)
+#define IS_HOST_HANDLE(handle) (((u64)(handle) & HOST_TAG) != 0)
+#ifdef WINMAC_HOST_BUILD
+// Here an untagged handle is the library's, so nil.
+static inline void *obj_ptr(u64 h) { return (void *)(uintptr_t)(IS_HOST_HANDLE(h) ? h & ~HOST_TAG : 0); }
+static u64 hand_out(id object)
+{
+    u64 h = (u64)(uintptr_t)(__bridge_retained void *)object;
+    return h ? h | HOST_TAG : 0;
+}
+// A forwarded call's PE range (wrap's memory, texture_region's and panel's
+// bytes, structure's descriptions), mapped here by winmac_host_run: where
+// the entry reads it instead of the PE address. An entry that keeps the
+// mapping past the call (wrap) sets host_in_kept. make_buffer leaves the
+// memory entry of its buffer in host_out for the library to map. Per lane
+// thread: the lanes run calls at the same time.
+static _Thread_local void *host_in;
+static _Thread_local u64 host_in_base, host_in_size;
+static _Thread_local int host_in_kept;
+static _Thread_local mach_port_t host_out;
+static _Thread_local u64 host_out_size;
+static void *host_submit_at;  // the library's submit ring, mapped (HOST_SUBMIT_RANGE)
+#define HOST_IN(pe) (host_in ? host_in : (void *)(uintptr_t)(pe))
+// A pointer the library sent as an offset into the call's range.
+#define HOST_AT(pe) (host_in ? (u64)(uintptr_t)host_in + (pe) : (u64)(pe))
+// A pointer word in a submitted stream (0 stays NULL).
+#define HOST_PTR(pe) ((pe) ? (const void *)(uintptr_t)HOST_AT(pe) : NULL)
+#else
+static inline void *obj_ptr(u64 h) { return (void *)(uintptr_t)(IS_HOST_HANDLE(h) ? 0 : h); }
 static u64 hand_out(id object) { return (u64)(uintptr_t)(__bridge_retained void *)object; }
+#define HOST_IN(pe) ((void *)(uintptr_t)(pe))
+#define HOST_AT(pe) ((u64)(pe))
+#define HOST_PTR(pe) ((const void *)(uintptr_t)(pe))
+#endif
+#define OBJ(handle) ((__bridge id)obj_ptr((u64)(handle)))
 
 // Bytes held outside the heap pools, by kind: wrapped title memory, standalone
 // buffers and standalone textures. Printed by say_memory.
@@ -506,7 +650,11 @@ static void make_resident(id<MTLAllocation> allocation)
 }
 
 // 0: the device, its queue, the completion event and the residency set,
-// made once. `completion` and `errors` are PE words this library writes.
+// made once. `completion`, `errors` and `gpu_ns` come back: the addresses of
+// the words this library writes (its status page).
+static void host_begin(void);
+struct init_args;
+static void host_init(const struct init_args *ours);
 struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char name[64]; char err[128]; };
 static NTSTATUS init(void *p)
 {
@@ -527,9 +675,15 @@ static NTSTATUS init(void *p)
         }
         if (!device) {
             device = MTLCreateSystemDefaultDevice();
+            // Metal's compiler service runs only a few compilations at once
+            // unless asked (from the mtl4 fork / larp-macos).
+            // WINMAC_METAL_COMPILE_FEW=1 leaves it.
+            if (!getenv("WINMAC_METAL_COMPILE_FEW")) device.shouldMaximizeConcurrentCompilation = YES;
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
             fence = [device newFence];
+            rfence = [device newFence];
+            pfence = [device newFence];
             MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
             rd.label = @"winmac";
             rd.initialCapacity = 4096;
@@ -538,6 +692,13 @@ static NTSTATUS init(void *p)
             if (residency) {
                 [residency requestResidency];
                 if (!detach_on()) [queue addResidencySet:residency];
+                if (present_detach() && present_queue_on()) {
+                    pqueue = [device newCommandQueueWithMaxCommandBufferCount:64];
+                    pevent = [device newSharedEvent];
+                    pdone = [device newSharedEvent];
+                    if (pqueue && !detach_on()) [pqueue addResidencySet:residency];
+                    if (!pqueue || !pevent || !pdone) pqueue = nil;
+                }
                 if (keep_ms() > 1) { pthread_t th; if (!pthread_create(&th, NULL, keep_worker, NULL)) pthread_detach(th); }
             }
             init_cache();
@@ -546,14 +707,24 @@ static NTSTATUS init(void *p)
             SAY(a->err, "no Metal device, queue, event or residency set");
             return 0;
         }
-        completion_word = (_Atomic u64 *)(uintptr_t)a->completion;
-        error_word = (_Atomic u64 *)(uintptr_t)a->errors;
-        gpu_word = (_Atomic u64 *)(uintptr_t)a->gpu_ns;
+        if (!status_page) {
+            void *page = mmap(NULL, STATUS_PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+            if (page == MAP_FAILED) {
+                SAY(a->err, "no status page");
+                return 0;
+            }
+            status_words(page);
+        }
+        a->completion = (u64)(uintptr_t)completion_word;
+        a->errors = (u64)(uintptr_t)error_word;
+        a->gpu_ns = (u64)(uintptr_t)gpu_word;
         a->max_buffer = device.maxBufferLength;
         a->working_set = device.recommendedMaxWorkingSetSize;
         a->unified = device.hasUnifiedMemory;
         a->max_samplers = device.maxArgumentBufferSamplerCount;
         strncpy(a->name, device.name.UTF8String, sizeof(a->name) - 1);
+        host_begin();
+        host_init(a);
         a->ok = 1;
     }
     return 0;
@@ -606,6 +777,10 @@ static CGFloat window_scale(void)
 // it differs (the window was resized, or moved to a screen of another scale).
 static CGSize fit_layer(void)
 {
+#ifdef WINMAC_HOST_BUILD
+    // The host's layer: HOST_RESIZE fits it to the library's.
+    return layer.drawableSize;
+#endif
     __block CGSize size;
     macdrv->on_main_thread(^{
         // Frame interpolation holds two drawables at a time.
@@ -888,6 +1063,284 @@ static void install_mouse_monitor_main(void)
     }];
 }
 
+// The native host (WINMAC_METAL_HOST=1, ported from the mtl4 fork's
+// docs/metal-host.md): an arm64 process, built beside this library as
+// arm64-host/winmac_metal_host, that runs the bridge's entries outside
+// Rosetta, Apple's GPU driver with them. This source is built into it as
+// well (WINMAC_HOST_BUILD). host_call copies an entry's arguments into a
+// shared call page and the host runs the same function on them; entries
+// that make objects go there, entries on an object go where it lives
+// (host_routes, HOST_TAG). The host owns a CAMetalLayer in a CAContext,
+// shown in the window through a CALayerHost on our layer, and presents
+// into it. Keep the protocol in step with the host's source below.
+enum { HOST_HELLO = 1, HOST_ATTACH, HOST_RESIZE, HOST_SURFACE, HOST_PRESENT, HOST_RELEASED, HOST_CALLS, HOST_CALL, HOST_STATUS, HOST_REPLY, HOST_ENTRY_BACK, HOST_SUBMIT_RANGE, HOST_SUBMIT_QUEUED };
+struct host_msg {
+    mach_msg_header_t h;
+    mach_msg_body_t body;
+    mach_msg_port_descriptor_t port;
+    uint32_t op;
+    u64 a, b, c, d;
+};
+struct host_rmsg { struct host_msg m; mach_msg_max_trailer_t t; };
+static mach_port_t host_me, host_port;
+static u64 host_w, host_h;
+static int host_up;  // the host runs
+
+// The call pages, shared with the host (HOST_CALLS): one per lane, one call
+// at a time on each. The library writes the arguments, raises `req` and
+// sends HOST_CALL with the lane; the host runs the entry on that lane's
+// queue, writes back `status` and the arguments, sets `done` to `req` and
+// wakes the library (os_sync_wait_on_address, shared). Lane 0 is submit's
+// and present's, so object calls don't wait behind an encode.
+// Lane 0 encodes; the others build pipelines and make objects at once (the
+// host takes up to 8).
+#define HOST_LANES 8
+#define HOST_CALLS_BYTES 0x10000ull
+#define HOST_CALL_ARGS (HOST_CALLS_BYTES - 64)
+struct host_calls {
+    _Atomic u64 req, done;
+    u64 entry, bytes, status, want_port, pad[2];
+    unsigned char args[HOST_CALL_ARGS];
+};
+_Static_assert(sizeof(struct host_calls) == HOST_CALLS_BYTES, "the call page is one 64 KiB block");
+static struct host_calls *host_calls;  // HOST_LANES pages
+static pthread_mutex_t host_call_lock[HOST_LANES] = {
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER};
+// Where the host sends a call's memory entry back (HOST_ENTRY_BACK;
+// make_buffer), one port per lane.
+static mach_port_t host_reply[HOST_LANES];
+// The submit ring (HOST_SUBMIT_RANGE), shared once: each submit that fits
+// copies its arguments, words and bytes into it, gets its serial here and
+// returns; the host encodes them in order on lane 0 (HOST_SUBMIT_QUEUED)
+// and raises the ring's done word (status page) behind each. `ring_head`:
+// the bytes ever given out, under host_submit_lock.
+#define HOST_SUBMIT_BYTES (32ull << 20)
+#define RING_ARGS 64  // a record: its submit_args, then the range host_submit fills
+static char *host_submit_range;
+static u64 ring_head, host_serial;
+static pthread_mutex_t host_submit_lock = PTHREAD_MUTEX_INITIALIZER;
+static int host_call(uint32_t entry, void *p, NTSTATUS *status);
+
+// WINMAC_METAL_HOST=1 (2 too, as in the mtl4 fork): the host runs the
+// Metal entries and shows the frames.
+static int host_wanted(void)
+{
+#ifdef WINMAC_HOST_BUILD
+    return 0;  // the host itself forwards nothing
+#endif
+    const char *e = getenv("WINMAC_METAL_HOST");
+    return e && (strcmp(e, "1") == 0 || strcmp(e, "2") == 0);
+}
+static int host_all;  // the host is up and runs the entries (host_routes)
+#ifndef WINMAC_HOST_BUILD
+static int ir_keep_blobs;  // convert_as keeps each program's blob for the host
+#endif
+static int host_dead; // the host stopped answering
+
+static kern_return_t host_send(uint32_t op, mach_port_t port, u64 a, u64 b, u64 c, u64 d)
+{
+    struct host_msg m = {0};
+    m.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0) | MACH_MSGH_BITS_COMPLEX;
+    m.h.msgh_size = sizeof m;
+    m.h.msgh_remote_port = host_port;
+    m.body.msgh_descriptor_count = 1;
+    m.port.name = port;
+    m.port.disposition = port ? MACH_MSG_TYPE_MOVE_SEND : MACH_MSG_TYPE_COPY_SEND;
+    m.port.type = MACH_MSG_PORT_DESCRIPTOR;
+    m.op = op;
+    m.a = a; m.b = b; m.c = c; m.d = d;
+    return mach_msg(&m.h, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof m, 0, MACH_PORT_NULL, 2000, MACH_PORT_NULL);
+}
+
+// One message from the host, waiting up to `timeout_ms` (0: only what is queued).
+static int host_recv(struct host_rmsg *r, mach_msg_timeout_t timeout_ms)
+{
+    return mach_msg(&r->m.h, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof *r, host_me, timeout_ms, MACH_PORT_NULL) ==
+           MACH_MSG_SUCCESS;
+}
+
+static void host_queue_limit(mach_port_t port)
+{
+    mach_port_limits_t limits = {.mpl_qlimit = MACH_PORT_QLIMIT_LARGE};
+    mach_port_set_attributes(mach_task_self(), port, MACH_PORT_LIMITS_INFO, (mach_port_info_t)&limits,
+                             MACH_PORT_LIMITS_INFO_COUNT);
+}
+
+// Starts the host and takes its port. 0 when it could not.
+static int host_spawn(void)
+{
+    Dl_info info;
+    if (!dladdr((void *)host_spawn, &info) || !info.dli_fname) return 0;
+    char path[1024];
+    snprintf(path, sizeof path, "%s", info.dli_fname);
+    char *slash = strrchr(path, '/');
+    if (!slash) return 0;
+    *slash = 0;
+    strncat(path, "/../arm64-host/winmac_metal_host", sizeof path - strlen(path) - 1);
+    char name[128];
+    snprintf(name, sizeof name, "org.winmac.metal-host.%d", getpid());
+    kern_return_t kr = bootstrap_check_in(bootstrap_port, name, &host_me);
+    if (kr) {
+        fprintf(stderr, "winmac_metal: host: bootstrap_check_in: %s\n", mach_error_string(kr));
+        return 0;
+    }
+    host_queue_limit(host_me);
+    pid_t pid;
+    char *argv[] = {path, name, NULL};
+    // Only WINMAC_* (its caches, stats and sizes): an inherited DYLD_* or
+    // WINE* has no business there.
+    // fork: the launcher sets more than 63 of them; the cap dropped the rest
+    // without a word (which ones depends on the order of the environment).
+    extern char **environ;
+    char *envp[512];
+    int envn = 0;
+    for (char **v = environ; *v && envn < 511; v++)
+        if (!strncmp(*v, "WINMAC_", 8)) envp[envn++] = *v;
+    envp[envn] = NULL;
+    int err = posix_spawn(&pid, path, NULL, NULL, argv, envp);
+    if (err) {
+        fprintf(stderr, "winmac_metal: host: cannot start %s: %s\n", path, strerror(err));
+        return 0;
+    }
+    struct host_rmsg r;
+    if (!host_recv(&r, 10000) || r.m.op != HOST_HELLO) {
+        fprintf(stderr, "winmac_metal: host: no hello from pid %d\n", pid);
+        return 0;
+    }
+    host_port = r.m.port.name;
+    fprintf(stderr, "winmac_metal: host pid %d up\n", pid);
+    return 1;
+}
+
+// Shares the call page with the host and forwards the entries that move
+// already; then times a few forwarded nops. 0 when the page is not shared.
+static int host_calls_start(void)
+{
+    const u64 pages = HOST_LANES * HOST_CALLS_BYTES;
+    void *page = mmap(NULL, pages, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (page == MAP_FAILED) return 0;
+    mach_port_t entry = MACH_PORT_NULL;
+    memory_object_size_t size = pages;
+    kern_return_t kr = mach_make_memory_entry_64(mach_task_self(), &size, (memory_object_offset_t)(uintptr_t)page,
+                                                 VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_VM_SHARE, &entry,
+                                                 MACH_PORT_NULL);
+    struct host_rmsg r;
+    if (kr || size != pages || host_send(HOST_CALLS, entry, pages, 0, 0, 0) ||
+        !host_recv(&r, 10000) || r.m.op != HOST_CALLS || !r.m.a) {
+        fprintf(stderr, "winmac_metal: host: call page not shared (%s)\n", kr ? mach_error_string(kr) : "no answer");
+        munmap(page, pages);
+        return 0;
+    }
+    host_calls = page;
+    for (int l = 0; l < HOST_LANES; l++) {
+        mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &host_reply[l]);
+        mach_port_insert_right(mach_task_self(), host_reply[l], host_reply[l], MACH_MSG_TYPE_MAKE_SEND);
+        if (host_send(HOST_REPLY, host_reply[l], l, 0, 0, 0))
+            fprintf(stderr, "winmac_metal: host: reply port not sent\n");
+    }
+    void *range = mmap(NULL, HOST_SUBMIT_BYTES, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (range != MAP_FAILED) {
+        size = HOST_SUBMIT_BYTES;
+        entry = MACH_PORT_NULL;
+        kr = mach_make_memory_entry_64(mach_task_self(), &size, (memory_object_offset_t)(uintptr_t)range,
+                                       VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_VM_SHARE, &entry, MACH_PORT_NULL);
+        if (!kr && size == HOST_SUBMIT_BYTES && !host_send(HOST_SUBMIT_RANGE, entry, size, 0, 0, 0) &&
+            host_recv(&r, 10000) && r.m.op == HOST_SUBMIT_RANGE && r.m.a)
+            host_submit_range = range;
+        else {
+            fprintf(stderr, "winmac_metal: host: submit range not shared; each submit shares its own\n");
+            munmap(range, HOST_SUBMIT_BYTES);
+        }
+    }
+    // The status page too; from then on wait_serial waits on its word.
+    size = STATUS_PAGE_BYTES;
+    entry = MACH_PORT_NULL;
+    kr = mach_make_memory_entry_64(mach_task_self(), &size, (memory_object_offset_t)(uintptr_t)status_page,
+                                   VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_VM_SHARE, &entry, MACH_PORT_NULL);
+    if (kr || size != STATUS_PAGE_BYTES || host_send(HOST_STATUS, entry, STATUS_PAGE_BYTES, 0, 0, 0) ||
+        !host_recv(&r, 10000) || r.m.op != HOST_STATUS || !r.m.a)
+        fprintf(stderr, "winmac_metal: host: status page not shared (%s)\n", kr ? mach_error_string(kr) : "no answer");
+    else
+        status_shared = 1;
+    const int n = 2000;
+    u64 t0 = now_ns();
+    NTSTATUS st;
+    int ok = 1;
+    for (int i = 0; i < n && ok; i++) ok = host_call(1, NULL, &st);
+    if (ok) fprintf(stderr, "winmac_metal: host calls: %d nops, %.1f us each\n", n, (now_ns() - t0) / 1e3 / n);
+    return 1;
+}
+
+// With WINMAC_METAL_HOST=1, once at init: start the host and share the call page.
+static void host_begin(void)
+{
+    static int tried;
+    if (tried || !host_wanted()) return;
+    tried = 1;
+    host_up = host_spawn();
+    if (host_up) host_calls_start();
+    else fprintf(stderr, "winmac_metal: host not started\n");
+}
+
+// WINMAC_METAL_HOST=2: the host's own init (its device, queue, residency;
+// the status page it already has). Ours ran first and stays what the PE
+// side sees; until every entry has moved, both sides make objects.
+static void host_init(const struct init_args *ours)
+{
+    if (!host_up || !host_calls) return;
+    struct init_args a = {.abi = ours->abi};
+    NTSTATUS st;
+    if (!host_call(0, &a, &st) || !a.ok) {
+        fprintf(stderr, "winmac_metal: host: init failed (%s); entries stay here\n", a.err[0] ? a.err : "no answer");
+        return;
+    }
+    if (!status_shared) {
+        fprintf(stderr, "winmac_metal: host: no shared status page; entries stay here\n");
+        return;
+    }
+    host_all = 1;
+#ifndef WINMAC_HOST_BUILD
+    ir_keep_blobs = 1;
+#endif
+    fprintf(stderr, "winmac_metal: the native host runs the Metal entries (WINMAC_METAL_HOST=1)\n");
+}
+
+// Attaches the host's layer to ours (a CALayerHost showing its context). 0 when it could not.
+static int host_attach(CGSize size)
+{
+    struct host_rmsg r;
+    __block CGFloat scale = 1;
+    macdrv->on_main_thread(^{
+        scale = layer.contentsScale;
+    });
+    if (host_send(HOST_ATTACH, 0, (u64)size.width, (u64)size.height, (u64)(scale * 1000), 0) ||
+        !host_recv(&r, 10000) || r.m.op != HOST_ATTACH || !r.m.a) {
+        fprintf(stderr, "winmac_metal: host: no layer\n");
+        return 0;
+    }
+    uint32_t context = (uint32_t)r.m.a;
+    __block int attached = 0;
+    macdrv->on_main_thread(^{
+        CALayer *remote = [NSClassFromString(@"CALayerHost") new];
+        if (!remote) return;
+        [remote setValue:@(context) forKey:@"contextId"];
+        remote.anchorPoint = CGPointMake(0, 0);
+        remote.frame = layer.bounds;
+        remote.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+        [layer addSublayer:remote];
+        attached = 1;
+    });
+    if (!attached) {
+        fprintf(stderr, "winmac_metal: host: no CALayerHost\n");
+        return 0;
+    }
+    host_w = (u64)size.width;
+    host_h = (u64)size.height;
+    fprintf(stderr, "winmac_metal: host shows the frames (context %u, %llux%llu)\n", context, host_w, host_h);
+    return 1;
+}
+
 // 2: a Metal layer on window `hwnd`'s client area, through winemac.
 struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
 static NTSTATUS make_layer(void *p)
@@ -927,6 +1380,12 @@ static NTSTATUS make_layer(void *p)
             });
         }
         CGSize size = fit_layer();
+        static int host_tried;
+        if (!host_tried && host_all) {
+            host_tried = 1;
+            if (!host_attach(size))
+                fprintf(stderr, "winmac_metal: host not attached: its frames will not be seen\n");
+        }
         a->width = size.width;
         a->height = size.height;
         a->ok = 1;
@@ -1431,6 +1890,22 @@ static int present_filter(void)
     }
     return present_filter_mode;
 }
+// A private texture like `src` in `*slot` (made again when its size, format or shape changes).
+static id<MTLTexture> pd_copy_tex(id<MTLTexture> src, id<MTLTexture> __strong *slot)
+{
+    id<MTLTexture> t = *slot;
+    if (t && t.width == src.width && t.height == src.height && t.pixelFormat == src.pixelFormat && t.mipmapLevelCount == src.mipmapLevelCount
+        && t.arrayLength == src.arrayLength && t.textureType == src.textureType && t.sampleCount == src.sampleCount && t.depth == src.depth)
+        return t;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+    d.textureType = src.textureType; d.pixelFormat = src.pixelFormat; d.width = src.width; d.height = src.height; d.depth = src.depth;
+    d.mipmapLevelCount = src.mipmapLevelCount; d.arrayLength = src.arrayLength; d.sampleCount = src.sampleCount;
+    d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead;
+    t = [device newTextureWithDescriptor:d];
+    if (t) [residency addAllocation:t], residency_dirty = 1;
+    *slot = t;
+    return t;
+}
 static id<MTLFXSpatialScaler> fx_scaler;
 static id<MTLTexture> fx_in, fx_out;
 static NSUInteger fx_iw, fx_ih, fx_ow, fx_oh;
@@ -1824,7 +2299,7 @@ static NTSTATUS panel(void *p)
             id<MTLTexture> t = [device newTextureWithDescriptor:d];
             if (!t) return 0;
             [t replaceRegion:MTLRegionMake2D(0, 0, a->width, a->height) mipmapLevel:0
-                   withBytes:(const void *)(uintptr_t)a->pixels bytesPerRow:a->pitch];
+                   withBytes:HOST_IN(a->pixels) bytesPerRow:a->pitch];
             if (!panel_tex[a->slot]) panels_shown++;
             panel_tex[a->slot] = t;
             panel_place[a->slot] = a->place;
@@ -2143,6 +2618,7 @@ static NTSTATUS present(void *p)
         if (tl_phead && nowt - tl_pres[(tl_phead - 1) % 32] > 0.045 && nowt - tl_slow_at > 6.0 && nowt - tl_last_dump > 2.0) { tl_slow = 1; tl_slow_at = nowt; }
         tl_pres[tl_phead++ % 32] = nowt; os_unfair_lock_unlock(&tl_lock); }
     struct present_args *a = p;
+    if (pa_on()) pa_presents++;
     atomic_store_explicit(&hud_pipes_left, a->pipes_left, memory_order_relaxed);
     atomic_store_explicit(&hud_pipes_done, a->pipes_done, memory_order_relaxed);
     @autoreleasepool {
@@ -2183,6 +2659,34 @@ static NTSTATUS present(void *p)
         id<MTLTexture> src = a->texture ? OBJ(a->texture) : nil;
         int filter = pipeline ? present_filter() : 0;
         id<MTLTexture> present_src = src;
+        // WINMAC_METAL_PRESENT_DETACH: the title's output and UI overlay copied, so the drawable passes read only ours.
+        int detach = present_detach() && pfence && filter != 2;
+        id<MTLTexture> ov_tex = a->overlay ? OBJ(a->overlay) : nil;
+        if (detach && (ov_tex || src)) {
+            id<MTLTexture> ovc = ov_tex ? pd_copy_tex(ov_tex, &pd_overlay) : nil;
+            id<MTLTexture> plc = src ? pd_copy_tex(src, &pd_plane) : nil;
+            if ((ov_tex && !ovc) || (src && !plc)) {
+                detach = 0;
+            } else {
+                os_unfair_lock_lock(&residency_lock);
+                drain_pending_residency();
+                if (residency_dirty) { [residency commit]; if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
+                os_unfair_lock_unlock(&residency_lock);
+                id<MTLCommandBuffer> pc = [queue commandBuffer];
+                if (pqueue) [pc encodeWaitForEvent:pdone value:pdone_seq];
+                id<MTLBlitCommandEncoder> pb = [pc blitCommandEncoder];
+                [pb waitForFence:fence];
+                [pb waitForFence:pfence];
+                if (ovc) { [pb copyFromTexture:ov_tex toTexture:ovc]; ov_tex = ovc; }
+                if (plc) { [pb copyFromTexture:src toTexture:plc]; present_src = plc; }
+                [pb updateFence:fence];
+                [pb endEncoding];
+                if (pqueue) [pc encodeSignalEvent:pevent value:++pseq];
+                [pc commit];
+            }
+        }
+        // On the present queue: only the copies are read (the FG history and seed live there alone).
+        int pq = detach && pqueue != nil;
         int fg_seeded_this_frame = 0;
         int fg_paced_real = 0;
         double fg_pace_dt = 0.0;
@@ -2267,14 +2771,17 @@ static NTSTATUS present(void *p)
                                 float far_p = (clean && isfinite(fg_snap_far) && fg_snap_far > near_p) ? fg_snap_far : 1000.0f;
                                 float fov_d = (clean && isfinite(fg_snap_fov) && fg_snap_fov > 0.0f && fg_snap_fov < 180.0f) ? fg_snap_fov : 60.0f;
 
-                                id<MTLCommandBuffer> cb_interp = [queue commandBuffer];
+                                id<MTLCommandBuffer> cb_interp = pq ? [pqueue commandBuffer] : [queue commandBuffer];
+                                if (pq) [cb_interp encodeWaitForEvent:pevent value:pseq];
+                                // WINMAC_METAL_PRESENT_QUEUE: on the present queue, its own fence orders its passes.
+                                id<MTLFence> qfence = pq ? pfence : fence;
                                 id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
-                                [fg_blit waitForFence:fence];
-                                [fg_blit copyFromTexture:src sourceSlice:0 sourceLevel:0
+                                [fg_blit waitForFence:qfence];
+                                [fg_blit copyFromTexture:(pq ? present_src : src) sourceSlice:0 sourceLevel:0
                                             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(out_w, out_h, 1)
                                                toTexture:cur_c destinationSlice:0 destinationLevel:0
                                        destinationOrigin:MTLOriginMake(0, 0, 0)];
-                                [fg_blit updateFence:fence];
+                                [fg_blit updateFence:qfence];
                                 [fg_blit endEncoding];
 
                                 fg.colorTexture = cur_c;
@@ -2297,7 +2804,7 @@ static NTSTATUS present(void *p)
                                 fg.aspectRatio = (float)out_w / (float)out_h;
                                 fg.shouldResetHistory = (fg_need_reset || fg_snap_reset) ? YES : NO;
                                 fg.depthReversed = fg_snap_depth_rev ? YES : NO;
-                                fg.fence = fence;
+                                fg.fence = qfence;
                                 [fg encodeToCommandBuffer:cb_interp];
                                 fg.colorTexture = nil;
                                 fg.prevColorTexture = nil;
@@ -2323,13 +2830,13 @@ static NTSTATUS present(void *p)
                                 ipass.colorAttachments[0].storeAction = MTLStoreActionStore;
                                 ipass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
                                 id<MTLRenderCommandEncoder> ienc = [cb_interp renderCommandEncoderWithDescriptor:ipass];
-                                [ienc waitForFence:fence beforeStages:MTLRenderStageFragment];
+                                [ienc waitForFence:qfence beforeStages:MTLRenderStageFragment];
                                 [ienc setRenderPipelineState:(filter == 1 && present_linear_pipeline) ? present_linear_pipeline : pipeline];
                                 [ienc setFragmentTexture:out_c atIndex:0];
                                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                                 if (a->overlay && overlay_pipeline) {
                                     [ienc setRenderPipelineState:overlay_pipeline];
-                                    [ienc setFragmentTexture:OBJ(a->overlay) atIndex:0];
+                                    [ienc setFragmentTexture:ov_tex atIndex:0];
                                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                                 }
                                 // The frame-rate overlay as the last real frame had it (its samples are the real frames').
@@ -2340,12 +2847,13 @@ static NTSTATUS present(void *p)
                                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
                                 }
                                 draw_panels(ienc, itarget);
-                                [ienc updateFence:fence afterStages:MTLRenderStageFragment];
+                                [ienc updateFence:(detach ? pfence : fence) afterStages:MTLRenderStageFragment];
                                 [ienc endEncoding];
 
                                 [fg_retain addObject:fg];
                                 [cb_interp addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                     (void)fg_retain;
+                                    if (qt_on() && done.status == MTLCommandBufferStatusCompleted) qt_note(9, done.GPUStartTime, done.GPUEndTime);
                                     if (done.status == MTLCommandBufferStatusError) {
                                         if (error_word) atomic_fetch_add(error_word, 1);
                                         static _Atomic u64 fgsaid;
@@ -2396,7 +2904,9 @@ static NTSTATUS present(void *p)
                 drawable_interp = nil;
             }
         }
-        id<MTLCommandBuffer> commands = [queue commandBuffer];
+        id<MTLCommandBuffer> commands = pq ? [pqueue commandBuffer] : [queue commandBuffer];
+        if (pq) [commands encodeWaitForEvent:pevent value:pseq];
+        id<MTLFence> pqf = pq ? pfence : fence;
         // The first frame of a history: the presented picture is kept as the frame before the next.
         if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
             os_unfair_lock_lock(&residency_lock);
@@ -2404,13 +2914,13 @@ static NTSTATUS present(void *p)
             if (residency_dirty) { [residency commit]; if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
             os_unfair_lock_unlock(&residency_lock);
             id<MTLBlitCommandEncoder> sblit = [commands blitCommandEncoder];
-            [sblit waitForFence:fence];
+            [sblit waitForFence:pqf];
             [sblit copyFromTexture:present_src sourceSlice:0 sourceLevel:0
                       sourceOrigin:MTLOriginMake(0, 0, 0)
                         sourceSize:MTLSizeMake(present_src.width, present_src.height, 1)
                          toTexture:fg_seed_dst destinationSlice:0 destinationLevel:0
                  destinationOrigin:MTLOriginMake(0, 0, 0)];
-            [sblit updateFence:fence];
+            [sblit updateFence:pqf];
             [sblit endEncoding];
         }
         id<MTLTexture> plane = pipeline ? present_src : nil;
@@ -2428,14 +2938,14 @@ static NTSTATUS present(void *p)
         id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
         // After every encoder submitted before it, and before the next frame
         // overwrites the presented texture (all untracked).
-        [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
+        [encoder waitForFence:pqf beforeStages:MTLRenderStageFragment];
         if (pipeline) {
             [encoder setRenderPipelineState:(filter == 1 && present_linear_pipeline && !scaled) ? present_linear_pipeline : pipeline];
             [encoder setFragmentTexture:scaled ?: plane atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             if (a->overlay && overlay_pipeline) {
                 [encoder setRenderPipelineState:overlay_pipeline];
-                [encoder setFragmentTexture:OBJ(a->overlay) atIndex:0];
+                [encoder setFragmentTexture:ov_tex atIndex:0];
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             }
         }
@@ -2449,11 +2959,12 @@ static NTSTATUS present(void *p)
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
         }
         draw_panels(encoder, target);
-        [encoder updateFence:fence afterStages:MTLRenderStageFragment];
+        [encoder updateFence:(detach ? pfence : fence) afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
         int lv_frame = frame_levels_on() && pipeline && plane;
         if (lv_frame) frame_levels(commands, plane);
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (qt_on() && done.status == MTLCommandBufferStatusCompleted) qt_note(10, done.GPUStartTime, done.GPUEndTime);
             if (done.status == MTLCommandBufferStatusError) {
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)
@@ -2462,6 +2973,7 @@ static NTSTATUS present(void *p)
             }
         }];
         // With a frame made in between, the real one follows it by half a frame's time.
+        if (pq) [commands encodeSignalEvent:pdone value:++pdone_seq];
         if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
         else [commands presentDrawable:drawable];
         [commands commit];
@@ -2535,6 +3047,27 @@ static NTSTATUS wrap(void *p)
     if (split_on < 0) split_on = getenv("WINMAC_METAL_CPU_TIMES") != NULL;
     u64 wt0 = split_on ? now_ns() : 0, wt1 = 0, wt2 = 0;
     @autoreleasepool {
+#ifdef WINMAC_HOST_BUILD
+        // The library lifted the pages and shared them; this call's mapping
+        // of them lives as long as the buffer.
+        if (!host_in) return 0;
+        if ((uintptr_t)host_in & 0x3fffull) {
+            static _Atomic u64 odd;
+            if (atomic_fetch_add(&odd, 1) < 8)
+                fprintf(stderr, "winmac_metal: host: wrap va=0x%llx len=%llu not on a 16 KiB page: refused\n", a->va, a->len);
+            return 0;
+        }
+        mach_vm_address_t host_base = host_in_base;
+        mach_vm_size_t host_size = host_in_size;
+        id<MTLBuffer> b = [device newBufferWithBytesNoCopy:host_in length:a->len
+                                                    options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
+                                                deallocator:^(void *pointer, NSUInteger length) {
+                                                    (void)pointer; (void)length;
+                                                    mach_vm_deallocate(mach_task_self(), host_base, host_size);
+                                                }];
+        if (b) host_in_kept = 1;
+        if (split_on) wt1 = now_ns();
+#else
         lift_readonly(a->va, a->len);
         if (split_on) wt1 = now_ns();
         id<MTLBuffer> b = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)a->va length:a->len
@@ -2558,6 +3091,7 @@ static NTSTATUS wrap(void *p)
             }
             if (!b && lifted == 0) break;
         }
+#endif
         if (split_on) wt2 = now_ns();
         if (!b) {
             static _Atomic u64 refused;
@@ -2618,7 +3152,7 @@ static NTSTATUS release_handle(void *p)
     struct release_args *a = p;
     conc_drop(a->handle);
     @autoreleasepool {
-        id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
+        id object = (__bridge_transfer id)obj_ptr(a->handle);
         // Heap-backed resources stay resident via their owning MTLHeap and are
         // never added to or removed from the residency set individually.
         int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
@@ -2749,6 +3283,40 @@ static int load_converter(char *err, size_t errlen)
 // samples to the converter); off until measured. WINMAC_METAL_IR_FLAGS (a
 // number, 0x... allowed) replaces the whole set, for diagnostics. The IR cache
 // keys on the flags (ir_cache_key).
+// WINMAC_METAL_IMMUTABLE_ARGS (after macncheese's MACBOX_METAL_SHADER_V1/V2; unset is 0): the
+// root arguments at buffer 2 are marked immutable in converted pipelines, so Metal's compiler may
+// keep them in registers. They are copied per command into disjoint slices of the submission's
+// argument buffer (or setBytes) and never written by the GPU; the heaps at 0 and 1 stay mutable.
+// `1`: compute pipelines; `2`: render pipelines too.
+static int immutable_args(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char *v = getenv("WINMAC_METAL_IMMUTABLE_ARGS");
+        mode = (v && v[0]) ? atoi(v) : 0;
+        if (mode) fprintf(stderr, "winmac_metal: root arguments immutable in %s pipelines (WINMAC_METAL_IMMUTABLE_ARGS=%d)\n",
+                          mode >= 2 ? "compute and render" : "compute", mode);
+    }
+    return mode;
+}
+
+// WINMAC_METAL_FAST_IR (after macncheese's MACBOX_METAL_FAST_IR; unset is 0): `1` converts
+// without bounds checks (1), sample NaN to zero (32) and loop yield; `2` also without positions
+// inf to NaN (2), position invariance (16), 0x100, globally coherent views and FP64 emulation.
+// Less code in every shader, but an access out of range is the GPU's to run. The IR cache keys on it.
+static int fast_ir_mode(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char *v = getenv("WINMAC_METAL_FAST_IR");
+        mode = (v && v[0]) ? atoi(v) : 0;
+        if (mode < 0) mode = 0;
+        if (mode > 2) mode = 2;
+        if (mode) fprintf(stderr, "winmac_metal: shaders converted with fewer checks (WINMAC_METAL_FAST_IR=%d)\n", mode);
+    }
+    return mode;
+}
+
 static uint64_t ir_compat_flags(void)
 {
     static int native_samples = -1;
@@ -2764,6 +3332,9 @@ static uint64_t ir_compat_flags(void)
     // black world (zeroed deferred lighting) on an M3 Max.
     if (family < 1010) flags |= 8 | 32;
     if (native_samples) flags |= 32;
+    int fast = fast_ir_mode();
+    if (fast >= 1) flags &= ~(uint64_t)(1 | 32);
+    if (fast >= 2) flags &= ~(uint64_t)(2 | 16 | 0x100);
     return flags;
 }
 
@@ -2773,13 +3344,14 @@ static uint64_t ir_compat_flags(void)
 static void configure(IRCompiler *compiler)
 {
     int family = gpu_family;
-    int yield = (family == 1009 || family == 1010);
+    int fast = fast_ir_mode();
+    int yield = fast == 0 && (family == 1009 || family == 1010);
     uint64_t flags = ir_compat_flags();
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
-    if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, 1);
-    if (ir.FP64Emulation) ir.FP64Emulation(compiler, 1);
+    if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, fast >= 2 ? 0 : 1);
+    if (ir.FP64Emulation) ir.FP64Emulation(compiler, fast >= 2 ? 0 : 1);
     if (ir.FloatToUnorm) ir.FloatToUnorm(compiler, 1);
     if (ir.PayloadReadWA) ir.PayloadReadWA(compiler, 1);
     if (ir.ShaderDetection) ir.ShaderDetection(compiler, family >= 1008);
@@ -2827,6 +3399,9 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     uint64_t flags = ir_compat_flags();
     uint32_t hdr[5] = {(uint32_t)mode, (uint32_t)dual, (uint32_t)gpu_family, (uint32_t)flags, (uint32_t)(flags >> 32)};
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
+    // Loop yield, coherence and FP64 are not flags: the mode too, where set (unset keeps the old keys).
+    uint32_t fast = (uint32_t)fast_ir_mode();
+    if (fast) CC_SHA256_Update(&ctx, &fast, sizeof fast);
     CC_SHA256_Update(&ctx, (const void *)(uintptr_t)dxil, (CC_LONG)len);
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_Final(digest, &ctx);
@@ -2842,6 +3417,21 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
 
 static void on_big_stack(void (^body)(void));
 
+#ifndef WINMAC_HOST_BUILD
+// For the native host (host_forward): each converted program's VMIR blob
+// (the IR cache file's bytes: entry name, reflection, metallib), by cache
+// key, kept from the start when the host runs the entries (ir_keep_blobs).
+static NSMutableDictionary<NSString *, NSData *> *ir_blobs;
+static void ir_keep_blob(NSString *key, NSData *blob)
+{
+    if (!ir_keep_blobs || !blob) return;
+    os_unfair_lock_lock(&ir_cache_lock);
+    if (!ir_blobs) ir_blobs = [NSMutableDictionary new];
+    ir_blobs[key] = blob;
+    os_unfair_lock_unlock(&ir_cache_lock);
+}
+#endif
+
 // Converts one DXIL container (carrying its root signature) to a Metal
 // function; with `json`, the converter's reflection as text. The emulated
 // programs are specialized with the vertex program's output size,
@@ -2852,9 +3442,46 @@ static void on_big_stack(void (^body)(void));
 static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_output, int dual, char *err, size_t errlen, NSString **json)
 {
     static const uint32_t IR_MAGIC = 0x564D4952u; // "VMIR"
-    NSString *key = ir_cache_key(dxil, len, mode, dual);
     id<MTLLibrary> library = nil;
     NSString *entry = nil, *reflected = nil;
+#ifdef WINMAC_HOST_BUILD
+    // The native host: `dxil` is a VMIR blob the library converted (the
+    // converter is x86_64; host_forward), at an offset in the call's range.
+    {
+        const uint8_t *p = (const uint8_t *)(uintptr_t)HOST_AT(dxil);
+        uint32_t h[4];
+        if (len < 16 || (memcpy(h, p, 16), h[0] != IR_MAGIC) || (u64)16 + h[1] + h[2] + h[3] != len || !h[1] || !h[3]) {
+            snprintf(err, errlen, "the library sent no converted program");
+            return nil;
+        }
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(p, (CC_LONG)len, digest);
+        NSString *key = [[NSData dataWithBytes:digest length:sizeof digest] base64EncodedStringWithOptions:0];
+        os_unfair_lock_lock(&ir_cache_lock);
+        NSArray *cached = ir_cache[key];
+        os_unfair_lock_unlock(&ir_cache_lock);
+        if (cached) {
+            library = cached[0];
+            entry = cached[1];
+            NSString *r = cached[2];
+            reflected = r.length ? r : nil;
+        } else {
+            entry = [[NSString alloc] initWithBytes:p + 16 length:h[1] encoding:NSUTF8StringEncoding];
+            reflected = h[2] ? [[NSString alloc] initWithBytes:p + 16 + h[1] length:h[2] encoding:NSUTF8StringEncoding] : nil;
+            dispatch_data_t data = dispatch_data_create(p + 16 + h[1] + h[2], h[3], NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            NSError *lib_err = nil;
+            library = entry ? [device newLibraryWithData:data error:&lib_err] : nil;
+            if (!library) {
+                snprintf(err, errlen, "newLibraryWithData: %s", lib_err.localizedDescription.UTF8String ?: "?");
+                return nil;
+            }
+            os_unfair_lock_lock(&ir_cache_lock);
+            ir_cache[key] = @[library, entry, reflected ?: @""];
+            os_unfair_lock_unlock(&ir_cache_lock);
+        }
+    }
+#else
+    NSString *key = ir_cache_key(dxil, len, mode, dual);
 
     // 1. In-memory IR cache lookup.
     os_unfair_lock_lock(&ir_cache_lock);
@@ -2882,6 +3509,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
                 NSError *lib_err = nil;
                 id<MTLLibrary> lib = [device newLibraryWithData:data error:&lib_err];
                 if (lib && e_str) {
+                    ir_keep_blob(key, blob);
                     library = lib;
                     entry = e_str;
                     reflected = j_str;
@@ -2972,7 +3600,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
         os_unfair_lock_lock(&ir_cache_lock);
         ir_cache[key] = @[library, entry, reflected ?: @""];
         os_unfair_lock_unlock(&ir_cache_lock);
-        if (file_path) {
+        if (file_path || ir_keep_blobs) {
             NSData *e_data = [entry dataUsingEncoding:NSUTF8StringEncoding];
             NSData *j_data = reflected ? [reflected dataUsingEncoding:NSUTF8StringEncoding] : [NSData data];
             uint32_t h[4] = {IR_MAGIC, (uint32_t)e_data.length, (uint32_t)j_data.length, (uint32_t)bytes.length};
@@ -2981,6 +3609,8 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             [out_blob appendData:e_data];
             [out_blob appendData:j_data];
             [out_blob appendData:bytes];
+            ir_keep_blob(key, out_blob);
+            if (!file_path) goto converted;
             NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d.%llu", file_path, (int)getpid(), (u64)(uintptr_t)pthread_self()];
             if ([out_blob writeToFile:tmp atomically:NO]) {
                 rename(tmp.UTF8String, file_path.UTF8String);
@@ -2989,6 +3619,8 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             }
         }
     }
+converted:
+#endif
 
     if (json) *json = reflected;
     NSError *error = nil;
@@ -3015,6 +3647,28 @@ static id<MTLFunction> convert(u64 dxil, u64 len, char *err, size_t errlen, NSSt
 {
     return convert_as(dxil, len, PLAIN, NULL, 0, err, errlen, json);
 }
+
+#ifndef WINMAC_HOST_BUILD
+// For the native host (host_forward): a program's VMIR blob, converted here
+// when it has none yet (convert_as keeps it, ir_keep_blob).
+static NSData *convert_blob(u64 dxil, u64 len, int mode, int dual, char *err, size_t errlen)
+{
+    NSString *key = ir_cache_key(dxil, len, mode, dual);
+    for (int k = 0; k < 3; k++) {
+        os_unfair_lock_lock(&ir_cache_lock);
+        NSData *blob = ir_blobs[key];
+        // A library converted before the blobs were kept: convert it again.
+        if (!blob && k == 1) [ir_cache removeObjectForKey:key];
+        os_unfair_lock_unlock(&ir_cache_lock);
+        if (blob) return blob;
+        if (k == 2) break;
+        long vertex_output = 0;
+        if (!convert_as(dxil, len, mode, &vertex_output, dual, err, errlen, NULL) && err[0]) return nil;
+    }
+    snprintf(err, errlen, "no converted program for the native host");
+    return nil;
+}
+#endif
 
 // "name":[x,y,z] in a reflection's text, into `out`.
 static void three(NSString *json, const char *name, u64 *out)
@@ -3140,6 +3794,7 @@ static NTSTATUS make_pipeline(void *p)
         if (use_binary_archive()) {
             MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
             cd.computeFunction = function;
+            if (immutable_args() >= 1) cd.buffers[2].mutability = MTLMutabilityImmutable;
             cd.binaryArchives = @[binary_archive];
             pthread_rwlock_rdlock(&archive_lock);
             pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
@@ -3155,6 +3810,12 @@ static NTSTATUS make_pipeline(void *p)
                     mark_archive_dirty();
                 }
             }
+        } else if (immutable_args() >= 1) {
+            MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+            cd.computeFunction = function;
+            cd.buffers[2].mutability = MTLMutabilityImmutable;
+            pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
+            RETRY_COMPILE("compute", pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error]);
         } else {
             pipeline = [device newComputePipelineStateWithFunction:function error:&error];
             RETRY_COMPILE("compute", pipeline = [device newComputePipelineStateWithFunction:function error:&error]);
@@ -3168,9 +3829,11 @@ static NTSTATUS make_pipeline(void *p)
         const char *conc_list = getenv("WINMAC_METAL_CONCURRENT_PIPES");
         if (conc_list || getenv("WINMAC_METAL_GPU_TIMES")) {
             u64 h = 1469598103934665603ull;
-            for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
+            for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)HOST_AT(a->dxil))[i]) * 1099511628211ull;
             if (getenv("WINMAC_METAL_GPU_TIMES"))
-                fprintf(stderr, "winmac_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx\n", a->handle, a->len, h);
+                fprintf(stderr, "winmac_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx max threads %lu, width %lu, static tg memory %lu\n",
+                        a->handle, a->len, h, (unsigned long)pipeline.maxTotalThreadsPerThreadgroup,
+                        (unsigned long)pipeline.threadExecutionWidth, (unsigned long)pipeline.staticThreadgroupMemoryLength);
             char hex[17];
             snprintf(hex, sizeof hex, "%016llx", h);
             if (conc_list && strcasestr(conc_list, hex) && conc_n < 64) {
@@ -3258,6 +3921,10 @@ static NTSTATUS make_graphics(void *p)
                 MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
                 d.vertexFunction = first;
                 d.fragmentFunction = fragment;
+                if (immutable_args() >= 2) {
+                    d.vertexBuffers[2].mutability = MTLMutabilityImmutable;
+                    d.fragmentBuffers[2].mutability = MTLMutabilityImmutable;
+                }
                 targets(d.colorAttachments);
                 d.depthAttachmentPixelFormat = (MTLPixelFormat)a->depth;
                 d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
@@ -3319,6 +3986,10 @@ static NTSTATUS make_graphics(void *p)
                 MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
                 d.meshFunction = first;
                 d.fragmentFunction = fragment;
+                if (immutable_args() >= 2) {
+                    d.meshBuffers[2].mutability = MTLMutabilityImmutable;
+                    d.fragmentBuffers[2].mutability = MTLMutabilityImmutable;
+                }
                 targets(d.colorAttachments);
                 d.depthAttachmentPixelFormat = (MTLPixelFormat)a->depth;
                 d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
@@ -3357,6 +4028,11 @@ static NTSTATUS make_graphics(void *p)
                 d.objectFunction = first;
                 d.meshFunction = geometry;
                 d.fragmentFunction = fragment;
+                if (immutable_args() >= 2) {
+                    d.objectBuffers[2].mutability = MTLMutabilityImmutable;
+                    d.meshBuffers[2].mutability = MTLMutabilityImmutable;
+                    d.fragmentBuffers[2].mutability = MTLMutabilityImmutable;
+                }
                 targets(d.colorAttachments);
                 d.depthAttachmentPixelFormat = (MTLPixelFormat)a->depth;
                 d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
@@ -3507,6 +4183,236 @@ enum {
     K_DRAIN = 42,    // WINMAC_DRAIN_BEFORE: commit the command buffer here; 1: and wait until the GPU has run it
  // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
+
+// Header flag on K_BARRIER (WINMAC_METAL_TEXTURE_BARRIERS, the recorder's `Stream::barrier_textures`):
+// the title's barrier is about textures alone, none of them a view of a buffer.
+static const u64 K_BARRIER_TEXTURES = 1ull << 32;
+
+// WINMAC_METAL_FUSE_BARRIERS (after macncheese's MACBOX_METAL_COMPUTE_V2): whether a compute barrier
+// at `at` is covered by the encoder's fence anyway: only barriers follow up to the stream's end or a
+// command that starts a blit encoder (ending the compute encoder, its fence, before any work).
+// Unknown or malformed commands keep the barrier.
+static int compute_barrier_covered_by_fence(const u64 *words, u64 at, u64 count)
+{
+    for (unsigned i = 0; i < 16; i++) {
+        if (at == count) return 1;
+        if (at > count) return 0;
+        u64 h = words[at], len = (h >> 16) & 0xffff;
+        if (!len || len > count - at) return 0;
+        switch (h & 0xffff) {
+        case K_BARRIER:
+            if (len != 1) return 0;
+            at += len;
+            continue;
+        case K_COPY: return len == 6;
+        case K_FILL: return len == 5;
+        case K_UPLOAD: return len == 14;
+        case K_COPY_TEXTURE: return len == 16;
+        case K_DOWNLOAD: return len == 14;
+        default: return 0;
+        }
+    }
+    return 0;
+}
+
+// WINMAC_METAL_PASS_MERGE=1 (off unless set): a render pass is kept open over its end when only barriers
+// follow and then a pass on the same targets (texture and place of every colour, depth and stencil, the same
+// size, samples and layers) that loads all of them and stores as this one does, and has no indirect draws (whose
+// records are clamped by compute before a pass starts). The barrier becomes one inside the pass.
+static int pass_merge_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_METAL_PASS_MERGE");
+        on = e && strcmp(e, "0") != 0;
+        if (on) fprintf(stderr, "winmac_metal: WINMAC_METAL_PASS_MERGE=1: passes on the same targets kept as one\n");
+    }
+    return on;
+}
+// The next command after `at` that is not a barrier: its index, or `count`.
+static u64 pass_skip_barriers(const u64 *w, u64 at, u64 count)
+{
+    while (at < count) {
+        u64 h = w[at], l = (h >> 16) & 0xffff;
+        if (!l || l > count - at) return count;
+        if ((h & 0xffff) != K_BARRIER) return at;
+        at += l;
+    }
+    return count;
+}
+static int pass_mergeable(const u64 *w, u64 at, u64 count, const u64 *cur)
+{
+    u64 i = pass_skip_barriers(w, at, count);
+    if (i >= count || (w[i] & 0xffff) != K_PASS || ((w[i] >> 16) & 0xffff) != 53) return 0;
+    const u64 *o = w + i + 1;
+    static const int slot_at[10] = {0, 5, 10, 15, 20, 25, 30, 35, 40, 44};
+    for (int q = 0; q < 10; q++) {
+        int b = slot_at[q];
+        if (o[b] != cur[b] || o[b + 1] != cur[b + 1]) return 0;
+        if (o[b] && ((o[b + 2] & 0xff) % 3 != 0 || ((o[b + 2] >> 8) & 0xff) % 2 != ((cur[b + 2] >> 8) & 0xff) % 2)) return 0;
+    }
+    for (int q = 48; q < 52; q++) if (o[q] != cur[q]) return 0;
+    for (u64 j = i + 53; j < count;) {
+        u64 h = w[j], l = (h >> 16) & 0xffff, k = h & 0xffff;
+        if (!l || l > count - j) return 0;
+        if (k == K_END_PASS || k == K_PASS) break;
+        if (k == K_INDIRECT || k == K_EXPAND_RECTS_INDIRECT) return 0;
+        j += l;
+    }
+    return 1;
+}
+// WINMAC_METAL_DEAD_STORES=1 (off unless set): an attachment the pass would store is not stored when the next
+// command after the pass's end, past barriers only, opens a pass that clears it or does not care for it (the
+// same texture and place, as many layers or more): nothing can read it in between.
+static int dead_stores_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_METAL_DEAD_STORES");
+        on = e && strcmp(e, "0") != 0;
+        if (on) fprintf(stderr, "winmac_metal: WINMAC_METAL_DEAD_STORES=1: stores the next pass clears are left out\n");
+    }
+    return on;
+}
+// For the pass whose operands are `o` (its command at `at`, `len` long): a bit per slot (0..7 colours, 8 depth,
+// 9 stencil) whose store is dead.
+static unsigned pass_dead_stores(const u64 *w, u64 at, u64 len, u64 count, const u64 *o)
+{
+    u64 j = at + len;
+    while (j < count) {
+        u64 h = w[j], l = (h >> 16) & 0xffff, k = h & 0xffff;
+        if (!l || l > count - j) return 0;
+        if (k == K_END_PASS) break;
+        if (k == K_PASS) return 0;
+        j += l;
+    }
+    if (j >= count) return 0;
+    u64 i = pass_skip_barriers(w, j + 1, count);
+    if (i >= count || (w[i] & 0xffff) != K_PASS || ((w[i] >> 16) & 0xffff) != 53) return 0;
+    const u64 *n = w + i + 1;
+    if (n[51] < o[51]) return 0;
+    static const int slot_at[10] = {0, 5, 10, 15, 20, 25, 30, 35, 40, 44};
+    unsigned dead = 0;
+    for (int q = 0; q < 10; q++) {
+        int b = slot_at[q];
+        if (!o[b] || ((o[b + 2] >> 8) & 0xff) % 2 != 0) continue;
+        for (int r = 0; r < 10; r++) {
+            int c = slot_at[r];
+            if (n[c] == o[b] && n[c + 1] == o[b + 1] && (n[c + 2] & 0xff) % 3 != 0) { dead |= 1u << q; break; }
+        }
+    }
+    return dead;
+}
+// WINMAC_METAL_COMPUTE_COPY=1 (off unless set): a buffer copy or fill that comes while a compute encoder is
+// open runs as a dispatch in it rather than ending it for a blit encoder.
+static int compute_copy_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_METAL_COMPUTE_COPY");
+        on = e && strcmp(e, "0") != 0;
+        if (on) fprintf(stderr, "winmac_metal: WINMAC_METAL_COMPUTE_COPY=1: buffer copies and fills inside compute encoders\n");
+    }
+    return on;
+}
+static const char *COPY_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "kernel void copy16(device const uint4 *s [[buffer(0)]], device uint4 *d [[buffer(1)]], constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) { if (i < n) d[i] = s[i]; }\n"
+    "kernel void copy4(device const uint *s [[buffer(0)]], device uint *d [[buffer(1)]], constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) { if (i < n) d[i] = s[i]; }\n"
+    "kernel void copy1(device const uchar *s [[buffer(0)]], device uchar *d [[buffer(1)]], constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) { if (i < n) d[i] = s[i]; }\n"
+    "kernel void fill4(device uint *d [[buffer(1)]], constant uint &n [[buffer(2)]], constant uint &v [[buffer(3)]], uint i [[thread_position_in_grid]]) { if (i < n) d[i] = v; }\n"
+    "kernel void fill1(device uchar *d [[buffer(1)]], constant uint &n [[buffer(2)]], constant uint &v [[buffer(3)]], uint i [[thread_position_in_grid]]) { if (i < n) d[i] = uchar(v); }\n";
+// 0 copy16, 1 copy4, 2 copy1, 3 fill4, 4 fill1.
+static id<MTLComputePipelineState> copy_pipeline(int which)
+{
+    static id<MTLComputePipelineState> made[5];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:COPY_SOURCE] options:nil error:&e];
+        static NSString *names[5] = {@"copy16", @"copy4", @"copy1", @"fill4", @"fill1"};
+        for (int i = 0; i < 5; i++) {
+            id<MTLFunction> f = [l newFunctionWithName:names[i]];
+            made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+            if (!made[i]) fprintf(stderr, "winmac_metal: copy kernel %d failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
+        }
+    });
+    return made[which];
+}
+static _Atomic u64 pm_merged, pm_dead, pm_ccopy;
+
+// WINMAC_METAL_BLIT_MERGE=1 (off unless set): a barrier between transfers (buffer copies and fills, uploads,
+// texture copies, downloads) leaves the blit encoder open when the transfer after it touches nothing an
+// earlier transfer of the encoder wrote, and writes nothing an earlier one read or wrote. Textures are told
+// apart by handle; every buffer counts as one (wraps of the same memory have different handles). And a buffer
+// copy or fill whose next command (past barriers and other copies) is a dispatch opens the compute encoder
+// for it, with WINMAC_METAL_COMPUTE_COPY, rather than a blit encoder of its own.
+static int blit_merge_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_METAL_BLIT_MERGE");
+        on = e && strcmp(e, "0") != 0;
+        if (on) fprintf(stderr, "winmac_metal: WINMAC_METAL_BLIT_MERGE=1: blit encoders kept open across barriers between unrelated transfers\n");
+    }
+    return on;
+}
+enum { XF_MOST = 48 };
+struct xfer_set { u64 r[XF_MOST], w[XF_MOST]; int nr, nw, bufr, bufw, poisoned; };
+// The textures the transfer at `i` reads and writes, and whether it reads or writes a buffer. 0: not a transfer.
+static int xfer_of(const u64 *w, u64 i, u64 count, u64 *rt, u64 *wt, int *br, int *bw)
+{
+    if (i >= count) return 0;
+    u64 h = w[i], l = (h >> 16) & 0xffff;
+    if (!l || l > count - i) return 0;
+    const u64 *o = w + i + 1;
+    *rt = 0; *wt = 0; *br = 0; *bw = 0;
+    switch (h & 0xffff) {
+    case K_COPY: if (l != 6) return 0; *br = 1; *bw = 1; return 1;
+    case K_FILL: if (l != 5) return 0; *bw = 1; return 1;
+    case K_UPLOAD: if (l != 14) return 0; *br = 1; *wt = o[4]; return 1;
+    case K_COPY_TEXTURE: if (l != 16) return 0; *rt = o[0]; *wt = o[9]; return 1;
+    case K_DOWNLOAD: if (l != 14) return 0; *rt = o[0]; *bw = 1; return 1;
+    default: return 0;
+    }
+}
+static void xfer_note(struct xfer_set *x, const u64 *w, u64 i, u64 count)
+{
+    u64 rt, wt; int br, bw;
+    if (!xfer_of(w, i, count, &rt, &wt, &br, &bw)) { x->poisoned = 1; return; }
+    if (rt) { if (x->nr < XF_MOST) x->r[x->nr++] = rt; else x->poisoned = 1; }
+    if (wt) { if (x->nw < XF_MOST) x->w[x->nw++] = wt; else x->poisoned = 1; }
+    x->bufr |= br; x->bufw |= bw;
+}
+static int xfer_has(const u64 *a, int n, u64 t) { for (int k = 0; k < n; k++) if (a[k] == t) return 1; return 0; }
+// Whether the barrier at `at` can be left out inside the open blit encoder whose transfers are `x`.
+static int xfer_barrier_free(const struct xfer_set *x, const u64 *w, u64 at, u64 count)
+{
+    if (x->poisoned) return 0;
+    u64 i = pass_skip_barriers(w, at, count);
+    u64 rt, wt; int br, bw;
+    if (!xfer_of(w, i, count, &rt, &wt, &br, &bw)) return 0;
+    if (br && x->bufw) return 0;
+    if (bw && (x->bufr || x->bufw)) return 0;
+    if (rt && xfer_has(x->w, x->nw, rt)) return 0;
+    if (wt && (xfer_has(x->w, x->nw, wt) || xfer_has(x->r, x->nr, wt))) return 0;
+    return 1;
+}
+// Whether the next command after the copy at `at` that is not a barrier, copy or fill is a dispatch.
+static int copy_then_dispatch(const u64 *w, u64 at, u64 count)
+{
+    for (unsigned n = 0; n < 32 && at < count; n++) {
+        u64 h = w[at], l = (h >> 16) & 0xffff, k = h & 0xffff;
+        if (!l || l > count - at) return 0;
+        if (k == K_DISPATCH) return 1;
+        if (k == K_INDIRECT) return l == 17 && w[at + 1] == 2;
+        if (k != K_BARRIER && k != K_COPY && k != K_FILL) return 0;
+        at += l;
+    }
+    return 0;
+}
+static _Atomic u64 bm_kept, bm_to_compute;
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
 // path clamps them (src/indirect-clamp.hlsl, the same rules): vertex and
@@ -4752,7 +5658,35 @@ static id<MTLComputePipelineState> rt_positions_pipeline(void)
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
-struct submit_args { u64 stream, words, ok, serial, bad; };
+struct submit_args { u64 stream, words, ok, serial, bad, kind; };
+// WINMAC_METAL_QUEUE_TIMES=1: GPU time of the submissions summed per title
+// queue type mask (`kind`: 1 graphics, 2 compute, 4 copy), printed every 5 s.
+static int qt_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("WINMAC_METAL_QUEUE_TIMES"); on = e && strcmp(e, "0") != 0; }
+    return on;
+}
+static _Atomic u64 qt_ns[12], qt_cbs[12], qt_since_ns;
+// `slot`: a title queue type mask (0-7), or 8 MetalFX temporal, 9 frame interpolation, 10 present.
+static void qt_note(u64 slot, double gs, double ge)
+{
+    if (!(ge > gs) || ge - gs > 60.0) return;
+    if (slot > 11) slot = 0;
+    atomic_fetch_add(&qt_ns[slot], (u64)((ge - gs) * 1e9));
+    atomic_fetch_add(&qt_cbs[slot], 1);
+    u64 now = now_ns(), since = atomic_load(&qt_since_ns);
+    if (!since) { atomic_compare_exchange_strong(&qt_since_ns, &since, now); return; }
+    if (now - since < 5000000000ull || !atomic_compare_exchange_strong(&qt_since_ns, &since, now)) return;
+    static const char *names[12] = { "unknown", "graphics", "compute", "graphics+compute", "copy", "graphics+copy", "compute+copy", "all",
+                                     "metalfx-temporal", "fg-interp", "present", "?" };
+    char line[512]; int n = snprintf(line, sizeof line, "winmac_metal: queue times (5 s):");
+    for (int k = 0; k < 12; k++) {
+        u64 ns = atomic_exchange(&qt_ns[k], 0), c = atomic_exchange(&qt_cbs[k], 0);
+        if (c && n < (int)sizeof line) n += snprintf(line + n, sizeof line - n, " %s %.0f ms/%llu CBs,", names[k], ns / 1e6, c);
+    }
+    fprintf(stderr, "%s\n", line);
+}
 static id<MTLCounterSet> gt_set;
 // WINMAC_METAL_GPU_TIMES=1: GPU timestamps at the start and end of every
 // compute and render encoder, summed per kind and printed every 5 s with the
@@ -4799,13 +5733,16 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
     if (gt.ns_per_tick > 0) {
         // WINMAC_METAL_GPU_TIMES=4: every encoder of a submission with its start and length on the GPU's clock, in
         // the order encoded, and what was encoded untimed ahead of it, for four submissions of 60 encoders or more
-        // (the 300th, 600th, 900th and 1,200th). For seeing whose time an interval is: the encoders run one after
+        // (one every 20 s, the first after 60 s). For seeing whose time an interval is: the encoders run one after
         // another, each starting where the one ahead ended.
-        { static int line_on = -1; static unsigned seen;
+        { static int line_on = -1; static unsigned seen; static u64 first_ns, last_line_ns;
           if (line_on < 0) { const char *e = getenv("WINMAC_METAL_GPU_TIMES"); line_on = e && atoi(e) == 4; }
           if (line_on && n >= 60) {
               unsigned k = ++seen;
-              if (k == 300 || k == 600 || k == 900 || k == 1200) {
+              u64 tnow = now_ns();
+              if (!first_ns) first_ns = tnow;
+              if (tnow - first_ns > 60000000000ull && tnow - last_line_ns > 20000000000ull) {
+                  last_line_ns = tnow;
                   uint64_t base = ~0ull;
                   double sum = 0, hi = 0;
                   for (int j = 0; j < n; j++) { uint64_t a = t[2 * j], b = t[2 * j + 1]; if (!a || a == ~0ull || b == ~0ull || b < a) continue;
@@ -4974,6 +5911,15 @@ static void ss_report(const u64 t[7], const u64 *kn, const u64 *kc, u64 words)
     os_unfair_lock_unlock(&ss_lock);
 }
 
+// Raises the completion word to `serial` and wakes its waiters.
+static void raise_completion(u64 serial)
+{
+    if (!completion_word) return;
+    u64 seen = atomic_load(completion_word);
+    while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
+    if (status_shared) os_sync_wake_by_address_all((void *)completion_word, 8, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+}
+
 static NTSTATUS submit(void *p)
 {
     struct submit_args *a = p;
@@ -4981,7 +5927,7 @@ static NTSTATUS submit(void *p)
     int ss_pk = -1;
     if (ss_ms()) { ss_t[0] = now_ns(); memset(ss_kn, 0, sizeof ss_kn); memset(ss_kc, 0, sizeof ss_kc); }
     @autoreleasepool {
-        const u64 *w = (const u64 *)(uintptr_t)a->stream;
+        const u64 *w = (const u64 *)HOST_PTR(a->stream);
         // Encoded and committed under the submit lock, in one piece: fence
         // waits are ordered as encoded (see `present`).
         pthread_mutex_lock(&submit_lock);
@@ -5068,6 +6014,24 @@ static NTSTATUS submit(void *p)
                 fprintf(stderr, "winmac_metal: single uncounted indirect dispatches run from the title's arguments (WINMAC_METAL_DIRECT_INDIRECT_COMPUTE=%d)\n", direct_ind_c);
         }
         int compute_wrote_since_enc = 0, ind_c_saw_barrier = 0;
+        static int tbdr = -1, fuse_barriers = -1, texture_barriers = -1;
+        if (tbdr < 0) {
+            const char *v = getenv("WINMAC_METAL_TBDR");
+            tbdr = v && strcmp(v, "1") == 0;
+            if (tbdr) fprintf(stderr, "winmac_metal: render passes overlap the pass before up to its fragment stage (WINMAC_METAL_TBDR=1)\n");
+            v = getenv("WINMAC_METAL_FUSE_BARRIERS");
+            fuse_barriers = v && strcmp(v, "1") == 0;
+            if (fuse_barriers) fprintf(stderr, "winmac_metal: compute barriers an encoder's fence covers are left out (WINMAC_METAL_FUSE_BARRIERS=1)\n");
+            v = getenv("WINMAC_METAL_TEXTURE_BARRIERS");
+            texture_barriers = v && strcmp(v, "1") == 0;
+            if (texture_barriers) fprintf(stderr, "winmac_metal: the title's texture-only barriers cover textures alone in compute (WINMAC_METAL_TEXTURE_BARRIERS=1)\n");
+        }
+        // WINMAC_METAL_TBDR: the last render pass updated `rfence`, not `fence`; and a barrier of the title's came since.
+        int rfence_armed = 0, render_barrier_pending = 0;
+        // WINMAC_METAL_PASS_MERGE: the pass left open at the last end is continued by the next pass command.
+        int merge_next = 0;
+        // WINMAC_METAL_BLIT_MERGE: what the open blit encoder's transfers touch.
+        struct xfer_set xf = {0};
         static id<MTLDepthStencilState> default_depth = nil;
         if (!default_depth) {
             MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
@@ -5079,10 +6043,17 @@ static NTSTATUS submit(void *p)
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
 #define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; enc_is_decode = 0; compute_dirty = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
-#define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
-#define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+#define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; xf.nr = xf.nw = xf.bufr = xf.bufw = xf.poisoned = 0; }
+#define END_RENDER if (render) { if (tbdr) { [render updateFence:rfence afterStages:ALL_RENDER]; rfence_armed = 1; } \
+            else [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+// WINMAC_METAL_TBDR: an encoder other than a render pass waits for the last pass in full (it then
+// updates `fence`, which everything after waits for); RFENCE_FOLD does it with an empty blit where
+// the submission or its command buffer ends, so whatever comes next need only wait for `fence`.
+#define RFENCE_TAKE(e) if (rfence_armed) { [(e) waitForFence:rfence]; rfence_armed = 0; render_barrier_pending = 0; }
+#define RFENCE_FOLD if (rfence_armed) { id<MTLBlitCommandEncoder> _rf = [commands blitCommandEncoder]; \
+            [_rf waitForFence:rfence]; [_rf updateFence:fence]; [_rf endEncoding]; rfence_armed = 0; render_barrier_pending = 0; }
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
-        if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; atomic_fetch_add(&enc_compute, 1); \
+        if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; atomic_fetch_add(&enc_compute, 1); pa_other_enc++; \
             if (gt_sb && gt_n < GT_MAX) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
                 cpd.dispatchType = (serial_compute == 1 && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
@@ -5096,11 +6067,11 @@ static NTSTATUS submit(void *p)
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute == 1 && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             } \
             ENC_LABEL(compute, 'C') \
-            [compute waitForFence:fence]; }
+            [compute waitForFence:fence]; RFENCE_TAKE(compute) }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
-            blit = [commands blitCommandEncoder]; atomic_fetch_add(&enc_blit, 1); \
+            blit = [commands blitCommandEncoder]; atomic_fetch_add(&enc_blit, 1); pa_other_enc++; \
             ENC_LABEL(blit, 'B') \
-            [blit waitForFence:fence]; }
+            [blit waitForFence:fence]; RFENCE_TAKE(blit) }
 #define END_ACCEL if (accel) { [accel updateFence:fence]; [accel endEncoding]; accel = nil; gt_cur = NULL; }
 // (WINMAC_METAL_GPU_TIMES: a structure encoder is timed as a compute encoder is, under the pipeline number GT_ACCEL;
 // the bridge's own kernels under GT_DECODE + pass, GT_POSITIONS and GT_VIEW: GT_OWN marks an encoder for one.)
@@ -5128,7 +6099,7 @@ static NTSTATUS submit(void *p)
                 accel = [commands accelerationStructureCommandEncoder]; \
             } \
             ENC_NOTED(accel, 'A') \
-            [accel waitForFence:fence]; }
+            [accel waitForFence:fence]; RFENCE_TAKE(accel) }
         // A build's scratch: `need` bytes of `rt_scratch` at `rt_at`; the encoder ends first where the buffer is used up.
 #define RT_SCRATCH(need) u64 rt_need = ((need) + 255) & ~255ull, rt_at = 0; \
             if (rt_scratch && rt_scratch_used + rt_need > rt_scratch.length) { END_ACCEL rt_scratch_used = 0; } \
@@ -5141,18 +6112,19 @@ static NTSTATUS submit(void *p)
         // the submission goes on in a new command buffer; the queue runs the three in order.
         NSMutableArray *cb_retain = nil;
 #define FLUSH_PRE_MFX() do { \
-            END_COMPUTE END_BLIT END_RENDER \
+            END_COMPUTE END_BLIT END_RENDER RFENCE_FOLD \
             os_unfair_lock_lock(&residency_lock); \
             drain_pending_residency(); \
             if (residency_dirty) { [residency commit]; if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; } \
             os_unfair_lock_unlock(&residency_lock); \
-            id<MTLCommandBuffer> _pre_cb = commands; \
+            id<MTLCommandBuffer> _pre_cb = commands; u64 _pre_kind = qt_on() ? a->kind + 1 : 0; \
             [_pre_cb addCompletedHandler:^(id<MTLCommandBuffer> done) { \
                 atomic_fetch_sub(&cb_inflight, 1); atomic_store(&cb_last_done_ns, now_ns()); \
                 if (done.status == MTLCommandBufferStatusError && error_word) { atomic_fetch_add(error_word, 1); report_error(done, 0, nil); } \
                 if (gpu_word && done.status == MTLCommandBufferStatusCompleted \
                     && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) \
                     atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9)); \
+                if (_pre_kind && done.status == MTLCommandBufferStatusCompleted) qt_note((_pre_kind - 1) & 7, done.GPUStartTime, done.GPUEndTime); \
             }]; \
             atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns()); \
             [_pre_cb commit]; \
@@ -5296,6 +6268,7 @@ static NTSTATUS submit(void *p)
                 gt_cur->calls++;
             switch (kind) {
             case K_INDIRECT: {
+                if (render) pa_draws_in_pass++;
                 if (len != 17) { ok = 0; break; }
                 FP_COUNT(o[0] == 2 ? o[8] : fp_rp);
                 u64 k = indirect_seen++, records = o[4];
@@ -5408,12 +6381,12 @@ static NTSTATUS submit(void *p)
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
                     if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
                         u64 toff = tlab_used;
-                        memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[11], o[12]);
+                        memcpy(tlab_ptr + toff, HOST_PTR(o[11]), o[12]);
                         tlab_used += (o[12] + 15) & ~15ull;
                         if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
                         else [compute setBufferOffset:toff atIndex:2];
                     } else {
-                        [compute setBytes:(const void *)(uintptr_t)o[11] length:o[12] atIndex:2];
+                        [compute setBytes:HOST_PTR(o[11]) length:o[12] atIndex:2];
                         cur_ctlab = 0;
                     }
                     if (direct)
@@ -5512,12 +6485,12 @@ static NTSTATUS submit(void *p)
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
                 if (tlab_ptr && o[4] && tlab_used + o[4] <= tlab_cap) {
                     u64 toff = tlab_used;
-                    memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[3], o[4]);
+                    memcpy(tlab_ptr + toff, HOST_PTR(o[3]), o[4]);
                     tlab_used += (o[4] + 15) & ~15ull;
                     if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
                     else [compute setBufferOffset:toff atIndex:2];
                 } else {
-                    [compute setBytes:(const void *)(uintptr_t)o[3] length:o[4] atIndex:2];
+                    [compute setBytes:HOST_PTR(o[3]) length:o[4] atIndex:2];
                     cur_ctlab = 0;
                 }
                 [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
@@ -5529,7 +6502,16 @@ static NTSTATUS submit(void *p)
                 // Inside a compute encoder or a render pass, a memory barrier;
                 // skip redundant barriers with no intervening work (new encoders
                 // already synchronized via `waitForFence:`).
-                if (compute && compute_dirty) {
+                if (compute && compute_dirty && fuse_barriers && len == 1
+                    && compute_barrier_covered_by_fence(w, at + len, a->words)) {
+                    // The encoder ends with its fence before anything reads: compute_dirty stays, END_COMPUTE covers it.
+                    atomic_fetch_add(&bar_skipped, 1);
+                } else if (compute && compute_dirty && texture_barriers && len == 1 && (header & K_BARRIER_TEXTURES)) {
+                    // About textures alone: buffer writes stay unordered here, so compute_dirty stays and the next
+                    // full barrier, pipeline-change barrier or fence still covers them.
+                    [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                    atomic_fetch_add(&bar_sent, 1);
+                } else if (compute && compute_dirty) {
                     // A serial encoder already runs each dispatch after the one before it, memory effects included,
                     // so WINMAC_METAL_SERIAL_NO_BARRIER=1 leaves the extra memory barrier out there (a concurrent
                     // encoder, for WINMAC_METAL_CONCURRENT_PIPES, keeps it).
@@ -5548,6 +6530,11 @@ static NTSTATUS submit(void *p)
                                        afterStages:ALL_RENDER
                                       beforeStages:ALL_RENDER];
                     render_dirty = 0;
+                }
+                if (rfence_armed) render_barrier_pending = 1;
+                if (blit && !compute && !render && blit_merge_on() && xfer_barrier_free(&xf, w, at + len, a->words)) {
+                    atomic_fetch_add(&bm_kept, 1);
+                    break;
                 }
                 END_BLIT
                 break;
@@ -5780,6 +6767,7 @@ static NTSTATUS submit(void *p)
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
                             [mfx_temporal encodeToCommandBuffer:mfx_cb];
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                if (qt_on() && done.status == MTLCommandBufferStatusCompleted) qt_note(8, done.GPUStartTime, done.GPUEndTime);
                                 atomic_fetch_sub(&cb_inflight, 1);
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
@@ -5984,7 +6972,31 @@ static NTSTATUS submit(void *p)
                 atomic_fetch_add(&cmd_copy, 1);
                 if (len != 6) { ok = 0; break; }
                 FP_COUNT(o[2] | 1);
+                if (!compute && !blit && compute_copy_on() && blit_merge_on() && o[4] && o[4] < (1ull << 32)
+                    && copy_then_dispatch(w, at + len, a->words)) {
+                    int want_conc = 0;
+                    COMPUTE
+                    atomic_fetch_add(&bm_to_compute, 1);
+                }
+                if (compute && !compute_conc && compute_copy_on() && o[4] && o[4] < (1ull << 32)) {
+                    int al = ((o[1] | o[3] | o[4]) & 15) == 0 ? 0 : ((o[1] | o[3] | o[4]) & 3) == 0 ? 1 : 2;
+                    id<MTLComputePipelineState> cp = copy_pipeline(al);
+                    if (cp) {
+                        uint32_t n = (uint32_t)(o[4] >> (al == 0 ? 4 : al == 1 ? 2 : 0));
+                        if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        [compute setComputePipelineState:cp];
+                        RESET_COMPUTE_CACHE();
+                        [compute setBuffer:OBJ(o[0]) offset:o[1] atIndex:0];
+                        [compute setBuffer:OBJ(o[2]) offset:o[3] atIndex:1];
+                        [compute setBytes:&n length:4 atIndex:2];
+                        [compute dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        compute_dirty = 1;
+                        atomic_fetch_add(&pm_ccopy, 1);
+                        break;
+                    }
+                }
                 BLIT
+                xfer_note(&xf, w, at, a->words);
                 gt_pre[0]++; gt_pre_bytes += o[4];
                 [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] toBuffer:OBJ(o[2]) destinationOffset:o[3] size:o[4]];
                 break;
@@ -5992,7 +7004,33 @@ static NTSTATUS submit(void *p)
                 atomic_fetch_add(&cmd_fill, 1);
                 if (len != 5) { ok = 0; break; }
                 FP_COUNT(o[0] | 2);
+                if (!compute && !blit && compute_copy_on() && blit_merge_on() && o[2] && o[2] < (1ull << 32)
+                    && copy_then_dispatch(w, at + len, a->words)) {
+                    int want_conc = 0;
+                    COMPUTE
+                    atomic_fetch_add(&bm_to_compute, 1);
+                }
+                if (compute && !compute_conc && compute_copy_on() && o[2] && o[2] < (1ull << 32)) {
+                    int al = ((o[1] | o[2]) & 3) == 0 ? 3 : 4;
+                    id<MTLComputePipelineState> cp = copy_pipeline(al);
+                    if (cp) {
+                        uint32_t n = (uint32_t)(al == 3 ? o[2] >> 2 : o[2]);
+                        uint32_t v = (uint32_t)(o[3] & 0xff);
+                        if (al == 3) v *= 0x01010101u;
+                        if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        [compute setComputePipelineState:cp];
+                        RESET_COMPUTE_CACHE();
+                        [compute setBuffer:OBJ(o[0]) offset:o[1] atIndex:1];
+                        [compute setBytes:&n length:4 atIndex:2];
+                        [compute setBytes:&v length:4 atIndex:3];
+                        [compute dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        compute_dirty = 1;
+                        atomic_fetch_add(&pm_ccopy, 1);
+                        break;
+                    }
+                }
                 BLIT
+                xfer_note(&xf, w, at, a->words);
                 gt_pre[1]++; gt_pre_bytes += o[2];
                 [blit fillBuffer:OBJ(o[0]) range:NSMakeRange(o[1], o[2]) value:(uint8_t)o[3]];
                 break;
@@ -6016,6 +7054,7 @@ static NTSTATUS submit(void *p)
                     memcpy(cur_begin, o, 52 * sizeof(u64)); have_cur = 1; adj = 0; adj_bar = 0;
                 }
                 if (len != 53) { ok = 0; break; }
+                if (merge_next) { merge_next = 0; if (render) break; }
                 // WINMAC_METAL_GPU_TIMES=3: what the first passes on targets 3000 texels wide or more are made of.
                 { static int big = -1; static _Atomic int said;
                   if (big < 0) { const char *e = getenv("WINMAC_METAL_GPU_TIMES"); big = e && atoi(e) >= 3; }
@@ -6180,6 +7219,8 @@ static NTSTATUS submit(void *p)
                 MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 static const MTLLoadAction loads[3] = {MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare};
                 static const MTLStoreAction stores[2] = {MTLStoreActionStore, MTLStoreActionDontCare};
+                unsigned dead = dead_stores_on() ? pass_dead_stores(w, at, len, a->words, o) : 0;
+                if (dead) atomic_fetch_add(&pm_dead, (u64)__builtin_popcount(dead));
                 for (int i = 0; i < 8; i++) {
                     const u64 *c = o + 5 * i;
                     if (!c[0]) continue;
@@ -6191,7 +7232,7 @@ static NTSTATUS submit(void *p)
                     if (ct.textureType == MTLTextureType3D) d.depthPlane = c[1] >> 16 & 0xffff;
                     else d.slice = c[1] >> 16 & 0xffff;
                     d.loadAction = loads[(c[2] & 0xff) % 3];
-                    d.storeAction = stores[(c[2] >> 8 & 0xff) % 2];
+                    d.storeAction = (dead >> i & 1) ? MTLStoreActionDontCare : stores[(c[2] >> 8 & 0xff) % 2];
                     d.clearColor = MTLClearColorMake(as_float(c[3]), as_float(c[3] >> 32), as_float(c[4]), as_float(c[4] >> 32));
                 }
                 const u64 *dp = o + 40, *st = o + 44;
@@ -6201,7 +7242,7 @@ static NTSTATUS submit(void *p)
                     da.level = dp[1] & 0xffff;
                     da.slice = dp[1] >> 16 & 0xffff;
                     da.loadAction = loads[(dp[2] & 0xff) % 3];
-                    da.storeAction = stores[(dp[2] >> 8 & 0xff) % 2];
+                    da.storeAction = (dead >> 8 & 1) ? MTLStoreActionDontCare : stores[(dp[2] >> 8 & 0xff) % 2];
                     da.clearDepth = as_float(dp[3]);
                 }
                 if (st[0]) {
@@ -6210,8 +7251,49 @@ static NTSTATUS submit(void *p)
                     sa.level = st[1] & 0xffff;
                     sa.slice = st[1] >> 16 & 0xffff;
                     sa.loadAction = loads[(st[2] & 0xff) % 3];
-                    sa.storeAction = stores[(st[2] >> 8 & 0xff) % 2];
+                    sa.storeAction = (dead >> 9 & 1) ? MTLStoreActionDontCare : stores[(st[2] >> 8 & 0xff) % 2];
                     sa.clearStencil = (uint32_t)st[3];
+                }
+                if (pa_on()) {
+                    void *loads_t[10]; int nl = 0;
+                    void *stores_t[10]; int ns = 0;
+                    u64 rt = 0; int rtn = 0;
+                    for (int i = 0; i < 10; i++) {
+                        __unsafe_unretained MTLRenderPassAttachmentDescriptor *ad =
+                            i < 8 ? (MTLRenderPassAttachmentDescriptor *)pass.colorAttachments[i] : i == 8 ? (MTLRenderPassAttachmentDescriptor *)pass.depthAttachment : (MTLRenderPassAttachmentDescriptor *)pass.stencilAttachment;
+                        if (!ad.texture) continue;
+                        if (i == 9 && pass.depthAttachment.texture == ad.texture) continue;  // one texture, counted once
+                        u64 b = pa_bytes(ad.texture, ad.level);
+                        int ds = i >= 8;
+                        if (ad.loadAction == MTLLoadActionLoad) {
+                            if (ds) pa_ds_load += b; else pa_col_load += b;
+                            loads_t[nl++] = (__bridge void *)ad.texture;
+                            if (pa_prev_enc == pa_other_enc)
+                                for (int k = 0; k < pa_prev_n; k++) if (pa_prev_store[k] == (__bridge void *)ad.texture) { rt += b; rtn = 1; }
+                        } else if (ad.loadAction == MTLLoadActionClear) {
+                            if (ds) pa_ds_clear++; else pa_col_clear++;
+                        }
+                        if (ad.storeAction == MTLStoreActionStore) {
+                            if (ds) pa_ds_store += b; else pa_col_store += b;
+                            stores_t[ns++] = (__bridge void *)ad.texture;
+                        }
+                    }
+                    (void)loads_t; (void)nl;
+                    pa_roundtrip += rt; pa_roundtrip_n += rtn;
+                    pa_cur_load = 0; pa_cur_store = 0; pa_cur_clears = 0; pa_cur_loads = 0;
+                    for (int i = 0; i < 10; i++) {
+                        __unsafe_unretained MTLRenderPassAttachmentDescriptor *ad =
+                            i < 8 ? (MTLRenderPassAttachmentDescriptor *)pass.colorAttachments[i] : i == 8 ? (MTLRenderPassAttachmentDescriptor *)pass.depthAttachment : (MTLRenderPassAttachmentDescriptor *)pass.stencilAttachment;
+                        if (!ad.texture || (i == 9 && pass.depthAttachment.texture == ad.texture)) continue;
+                        u64 b = pa_bytes(ad.texture, ad.level);
+                        if (ad.loadAction == MTLLoadActionLoad) { pa_cur_load += b; pa_cur_loads++; }
+                        if (ad.loadAction == MTLLoadActionClear) pa_cur_clears++;
+                        if (ad.storeAction == MTLStoreActionStore) pa_cur_store += b;
+                    }
+                    memcpy(pa_prev_store, stores_t, sizeof(void *) * ns); pa_prev_n = ns;
+                    pa_passes++;
+                    pa_draws_in_pass = 0;
+                    pa_report();
                 }
                 // A pass with no attachment (rasterizing for its side effects)
                 // needs its size and sample count given.
@@ -6234,6 +7316,10 @@ static NTSTATUS submit(void *p)
                 if (!render) { ok = 0; break; }
                 RESET_RENDER_CACHE();
                 [render waitForFence:fence beforeStages:ALL_RENDER];
+                if (rfence_armed) {
+                    [render waitForFence:rfence beforeStages:render_barrier_pending ? ALL_RENDER : MTLRenderStageFragment];
+                    render_barrier_pending = 0;
+                }
                 if (ss_t[0]) {
                     u64 ss_p3 = now_ns();
                     ss_kn[60] += ss_p1 - ss_p0; ss_kc[60]++;
@@ -6246,7 +7332,22 @@ static NTSTATUS submit(void *p)
             }
             case K_END_PASS:
                 if (have_cur) { memcpy(prev_begin, cur_begin, sizeof prev_begin); adj = 1; }
+                if (pa_on() && render && !pa_draws_in_pass) {
+                    pa_empty++;
+                    pa_empty_bytes += pa_cur_load + pa_cur_store;
+                    if (pa_cur_clears && !pa_cur_loads) pa_empty_clear++;
+                    else if (pa_cur_loads && !pa_cur_clears) { pa_empty_load++; pa_empty_load_bytes += pa_cur_load + pa_cur_store; }
+                    else pa_empty_other++;
+                }
+                if (render && have_cur && !tbdr && !gt_cur && pass_merge_on() && pass_mergeable(w, at + len, a->words, cur_begin)) {
+                    // The barrier that follows orders the two parts inside the pass.
+                    merge_next = 1;
+                    render_dirty = 1;
+                    atomic_fetch_add(&pm_merged, 1);
+                    break;
+                }
                 END_RENDER
+                if (pa_on()) pa_prev_enc = pa_other_enc;
                 break;
             case K_RENDER_PIPELINE:
                 if (len != 3 || !render) { ok = 0; break; }
@@ -6309,7 +7410,7 @@ static NTSTATUS submit(void *p)
                 break;
             case K_ARGS: {
                 if (len != 6 || !render) { ok = 0; break; }
-                const void *bytes = (const void *)(uintptr_t)o[1];
+                const void *bytes = HOST_PTR(o[1]);
                 int use_tlab = (tlab_ptr && o[2] && tlab_used + o[2] <= tlab_cap);
                 u64 toff = 0;
                 if (use_tlab) {
@@ -6356,6 +7457,7 @@ static NTSTATUS submit(void *p)
                 break;
             }
             case K_DRAW:
+                pa_draws_in_pass++;
                 if (len != 6 || !render) { ok = 0; break; }
                 render_dirty = 1;
                 FP_COUNT(fp_rp);
@@ -6363,6 +7465,7 @@ static NTSTATUS submit(void *p)
                 [render drawPrimitives:(MTLPrimitiveType)o[0] vertexStart:o[1] vertexCount:o[2] instanceCount:o[3] baseInstance:o[4]];
                 break;
             case K_DRAW_INDEXED:
+                pa_draws_in_pass++;
                 if (len != 9 || !render) { ok = 0; break; }
                 render_dirty = 1;
                 FP_COUNT(fp_rp);
@@ -6377,6 +7480,7 @@ static NTSTATUS submit(void *p)
                 if (len != 14) { ok = 0; break; }
                 FP_COUNT(o[4] | 3);
                 BLIT
+                xfer_note(&xf, w, at, a->words);
                 gt_pre[2]++;
                 // A combined depth-stencil texture takes its depth plane (the plane D3D12 copies as subresource plane 0).
                 [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] sourceBytesPerRow:o[2] sourceBytesPerImage:o[3]
@@ -6389,6 +7493,7 @@ static NTSTATUS submit(void *p)
                 if (len != 16) { ok = 0; break; }
                 FP_COUNT(o[9] | 4);
                 BLIT
+                xfer_note(&xf, w, at, a->words);
                 gt_pre[2]++;
                 [blit copyFromTexture:OBJ(o[0]) sourceSlice:o[1] sourceLevel:o[2] sourceOrigin:MTLOriginMake(o[3], o[4], o[5])
                            sourceSize:MTLSizeMake(o[6], o[7], o[8]) toTexture:OBJ(o[9]) destinationSlice:o[10]
@@ -6399,6 +7504,7 @@ static NTSTATUS submit(void *p)
                 if (len != 14) { ok = 0; break; }
                 FP_COUNT(o[0] | 5);
                 BLIT
+                xfer_note(&xf, w, at, a->words);
                 gt_pre[2]++;
                 [blit copyFromTexture:OBJ(o[0]) sourceSlice:o[2] sourceLevel:o[1] sourceOrigin:MTLOriginMake(o[3], o[4], o[5])
                            sourceSize:MTLSizeMake(o[6], o[7], o[8]) toBuffer:OBJ(o[9]) destinationOffset:o[10]
@@ -6414,6 +7520,7 @@ static NTSTATUS submit(void *p)
                 break;
             }
             case K_DRAW_GEOMETRY: {
+                pa_draws_in_pass++;
                 if (len != 11 || !render) { ok = 0; break; }
                 FP_COUNT(fp_rp);
                 uint32_t count = (uint32_t)o[2], instances = (uint32_t)o[3];
@@ -6438,6 +7545,7 @@ static NTSTATUS submit(void *p)
                 break;
             }
             case K_DRAW_MESH:
+                pa_draws_in_pass++;
                 if (len != 7 || !render) { ok = 0; break; }
                 FP_COUNT(fp_rp);
                 FP_ADD(fp_rp, o[0] * o[1] * o[2]);
@@ -6498,6 +7606,7 @@ static NTSTATUS submit(void *p)
                         [compute dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1)
                                 threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                         BLIT
+                        xf.poisoned = 1;
                         [blit copyFromBuffer:scratch sourceOffset:0 sourceBytesPerRow:bpr sourceBytesPerImage:bytes
                                   sourceSize:MTLSizeMake(w, h, 1)
                                    toTexture:dt destinationSlice:ds destinationLevel:dl
@@ -6509,6 +7618,7 @@ static NTSTATUS submit(void *p)
                         id<MTLBuffer> scratch = sync_depth_scratch_buf(bytes, &cb_retain);
                         if (!scratch) break;
                         BLIT
+                        xf.poisoned = 1;
                         [blit copyFromTexture:st sourceSlice:ss sourceLevel:sl
                                  sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
                                      toBuffer:scratch destinationOffset:0
@@ -6534,7 +7644,7 @@ static NTSTATUS submit(void *p)
                 RESET_COMPUTE_CACHE();
                 [compute setBuffer:ambient_cells offset:0 atIndex:0];
                 [compute setBuffer:ambient_points offset:0 atIndex:1];
-                [compute setBytes:(const void *)(uintptr_t)o[7] length:o[8] atIndex:2];
+                [compute setBytes:HOST_PTR(o[7]) length:o[8] atIndex:2];
                 if (o[1]) [compute setTexture:OBJ(o[1]) atIndex:0];
                 if (o[2]) [compute setTexture:OBJ(o[2]) atIndex:1];
                 if (o[3]) [compute setTexture:OBJ(o[3]) atIndex:2];
@@ -6753,6 +7863,7 @@ static NTSTATUS submit(void *p)
         END_BLIT
         END_RENDER
         END_ACCEL
+        RFENCE_FOLD
         free(clamped_at);
         free(rect_offs);
 #undef GT_OWN
@@ -6771,9 +7882,23 @@ static NTSTATUS submit(void *p)
 #undef COMPUTE
 #undef BLIT
 #undef FLUSH_PRE_MFX
+#undef RFENCE_TAKE
+#undef RFENCE_FOLD
         if (!ok) {
             a->bad = at;
             if (rt_scratch_serial_slot) *rt_scratch_serial_slot = 0;
+#ifdef WINMAC_HOST_BUILD
+            // A serial the library gave out already: the PE side waits for
+            // it, so it is done all the same (nothing of it runs).
+            if (a->serial) {
+                u64 given = a->serial;
+                if (given > last_serial) last_serial = given;
+                id<MTLCommandBuffer> none = [queue commandBuffer];
+                [none encodeSignalEvent:event value:given];
+                [none addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)done; raise_completion(given); }];
+                [none commit];
+            }
+#endif
             pthread_mutex_unlock(&submit_lock);
             return 0;
         }
@@ -6791,7 +7916,12 @@ static NTSTATUS submit(void *p)
         }
         os_unfair_lock_unlock(&residency_lock);
         if (ss_t[0]) ss_t[5] = now_ns();
+#ifdef WINMAC_HOST_BUILD
+        // The library gives the serials out (its submits don't wait).
+        u64 serial = a->serial && a->serial > last_serial ? (last_serial = a->serial) : ++last_serial;
+#else
         u64 serial = ++last_serial;
+#endif
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
         if (rt_scratch_serial_slot) *rt_scratch_serial_slot = serial;
@@ -6808,6 +7938,7 @@ static NTSTATUS submit(void *p)
         static int cb_log = -1;
         if (cb_log < 0) cb_log = commit_lines_on() && getenv("WINMAC_METAL_COMMIT_LOG") != NULL;
         double cb_log_at = cb_log ? tl_now() : 0;
+        u64 qt_kind = qt_on() ? a->kind + 1 : 0;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             atomic_fetch_sub(&cb_inflight, 1); atomic_store(&cb_last_done_ns, now_ns());
             // WINMAC_METAL_COMMIT_LOG=1: each submission's times (handed over, kernel start and end, GPU start and end,
@@ -6831,6 +7962,7 @@ static NTSTATUS submit(void *p)
             if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                 && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0)
                 atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
+            if (qt_kind && done.status == MTLCommandBufferStatusCompleted) qt_note((qt_kind - 1) & 7, done.GPUStartTime, done.GPUEndTime);
             if (tl_commit > 0 && done.GPUEndTime > done.GPUStartTime) {
                 double hdl = tl_now();
                 os_unfair_lock_lock(&tl_lock);
@@ -6851,9 +7983,7 @@ static NTSTATUS submit(void *p)
                     if (gap > 0.001) { atomic_fetch_add(&gap_big_ns, (u64)(gap * 1e9)); atomic_fetch_add(&gap_big_n, 1); }
                 }
             }
-            if (!completion_word) return;
-            u64 seen = atomic_load(completion_word);
-            while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
+            raise_completion(serial);
         }];
         atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns());
         [commands commit];
@@ -6871,6 +8001,15 @@ struct wait_args { u64 serial, timeout_ms, done; };
 static NTSTATUS wait_serial(void *p)
 {
     struct wait_args *a = p;
+    if (status_shared) {
+        // On the completion word, which the host's completion handlers raise and wake.
+        u64 end = now_ns() + a->timeout_ms * 1000000ull, v, t;
+        while ((v = atomic_load_explicit(completion_word, memory_order_acquire)) < a->serial && (t = now_ns()) < end)
+            os_sync_wait_on_address_with_timeout((void *)completion_word, v, 8, OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+                                                 OS_CLOCK_MACH_ABSOLUTE_TIME, end - t);
+        a->done = v;
+        return 0;
+    }
     @autoreleasepool {
         u64 t0 = now_ns();
         [event waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms];
@@ -7169,6 +8308,15 @@ static NTSTATUS make_sampler(void *p)
         d.rAddressMode = (MTLSamplerAddressMode)a->w;
         d.compareFunction = (MTLCompareFunction)a->compare;
         d.maxAnisotropy = a->anisotropy ? a->anisotropy : 1;
+        // WINMAC_METAL_MAX_ANISO=<n> (off unless set): anisotropic filtering at most n samples (8 is hard to
+        // tell from 16 and samples less texture memory at grazing angles).
+        static int aniso_cap = -1;
+        if (aniso_cap < 0) {
+            const char *e = getenv("WINMAC_METAL_MAX_ANISO");
+            aniso_cap = e && atoi(e) >= 1 ? atoi(e) : 0;
+            if (aniso_cap) fprintf(stderr, "winmac_metal: WINMAC_METAL_MAX_ANISO=%d: anisotropic filtering capped\n", aniso_cap);
+        }
+        if (aniso_cap && d.maxAnisotropy > (NSUInteger)aniso_cap) d.maxAnisotropy = aniso_cap;
         float lod_min, lod_max;
         uint32_t bits = (uint32_t)a->lod_min;
         memcpy(&lod_min, &bits, 4);
@@ -7199,10 +8347,10 @@ static NTSTATUS texture_region(void *p)
         id<MTLTexture> t = OBJ(a->texture);
         MTLRegion r = MTLRegionMake3D(a->x, a->y, a->z, a->width, a->height, a->depth ? a->depth : 1);
         if (a->write)
-            [t replaceRegion:r mipmapLevel:a->level slice:a->slice withBytes:(const void *)(uintptr_t)a->memory
+            [t replaceRegion:r mipmapLevel:a->level slice:a->slice withBytes:HOST_IN(a->memory)
                  bytesPerRow:a->row_bytes bytesPerImage:a->image_bytes];
         else
-            [t getBytes:(void *)(uintptr_t)a->memory bytesPerRow:a->row_bytes bytesPerImage:a->image_bytes
+            [t getBytes:HOST_IN(a->memory) bytesPerRow:a->row_bytes bytesPerImage:a->image_bytes
                 fromRegion:r mipmapLevel:a->level slice:a->slice];
         a->ok = 1;
     }
@@ -7331,6 +8479,18 @@ static NTSTATUS make_buffer(void *p)
         a->handle = hand_out(b);
         a->gpu = b.gpuAddress;
         a->cpu = (u64)(uintptr_t)b.contents;
+#ifdef WINMAC_HOST_BUILD
+        // The library maps the buffer's memory and hands that out as `cpu`:
+        // from the 16 KiB page it starts in, `cpu`'s offset in that page added there.
+        u64 in_page = a->cpu & 0x3fffull;
+        memory_object_size_t size = (in_page + a->len + 0x3fffull) & ~0x3fffull;
+        if (mach_make_memory_entry_64(mach_task_self(), &size, (memory_object_offset_t)(a->cpu - in_page),
+                                      VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_VM_SHARE, &host_out, MACH_PORT_NULL)
+            == KERN_SUCCESS)
+            host_out_size = size;
+        else
+            host_out = MACH_PORT_NULL;
+#endif
         a->ok = 1;
     }
     return 0;
@@ -7378,6 +8538,9 @@ static void ct_note(int i, u64 ns)
     n += snprintf(line + n, sizeof line - n, " | passes %llu adjacent %llu same-targets %llu mergeable %llu (barrier between %llu: same-targets %llu mergeable %llu)",
                   atomic_exchange(&bp_passes, 0), atomic_exchange(&bp_pairs, 0), atomic_exchange(&bp_same, 0), atomic_exchange(&bp_merge, 0), atomic_exchange(&bp_bar, 0),
                   atomic_exchange(&bp_bar_same, 0), atomic_exchange(&bp_bar_merge, 0));
+    n += snprintf(line + n, sizeof line - n, " | merged passes %llu dead stores %llu compute copies %llu | blit barriers left out %llu, copies that opened compute %llu",
+                  atomic_exchange(&pm_merged, 0), atomic_exchange(&pm_dead, 0), atomic_exchange(&pm_ccopy, 0),
+                  atomic_exchange(&bm_kept, 0), atomic_exchange(&bm_to_compute, 0));
     n += snprintf(line + n, sizeof line - n, " | gpu busy %llu ms idle %llu ms (gaps>1ms %llu ms/%llu) in %llu CBs",
                   atomic_exchange(&gap_busy_ns, 0) / 1000000, atomic_exchange(&gap_idle_ns, 0) / 1000000,
                   atomic_exchange(&gap_big_ns, 0) / 1000000, atomic_exchange(&gap_big_n, 0), atomic_exchange(&gap_cbs, 0));
@@ -7465,11 +8628,11 @@ static NTSTATUS structure(void *p)
     @autoreleasepool {
         if (!device || !device.supportsRaytracing) return 0;
         if (a->op == 0) {
-            struct rt_desc *d = (struct rt_desc *)(uintptr_t)a->descs;
+            struct rt_desc *d = (struct rt_desc *)HOST_IN(a->descs);
             for (u64 i = 0; i < a->count; i++) {
                 MTLAccelerationStructureDescriptor *desc = d[i].top
                     ? (MTLAccelerationStructureDescriptor *)rt_top(0, 0, 0, 0, d[i].count, d[i].usage)
-                    : (MTLAccelerationStructureDescriptor *)rt_bottom((const u64 *)(uintptr_t)d[i].geometries, d[i].count, d[i].usage | 0x200, 0);
+                    : (MTLAccelerationStructureDescriptor *)rt_bottom((const u64 *)(uintptr_t)HOST_AT(d[i].geometries), d[i].count, d[i].usage | 0x200, 0);
                 MTLAccelerationStructureSizes sizes = [device accelerationStructureSizesWithDescriptor:desc];
                 d[i].size = sizes.accelerationStructureSize;
                 d[i].scratch = sizes.buildScratchBufferSize;
@@ -7516,34 +8679,622 @@ static NTSTATUS poll_mouse(void *p)
     return 0;
 }
 
+// The native host's side of the entries (WINMAC_METAL_HOST=1): each entry's
+// argument struct, copied to the host's call page and back.
+#define ENTRIES 24
+static const u64 entry_arg_bytes[ENTRIES] = {
+    sizeof(struct init_args), 0, sizeof(struct layer_args), sizeof(struct present_args), sizeof(struct wrap_args),
+    sizeof(struct release_args), sizeof(struct pipeline_args), sizeof(struct submit_args), sizeof(struct wait_args),
+    sizeof(struct texture_args), sizeof(struct sampler_args), sizeof(struct region_args),
+    sizeof(struct graphics_args), sizeof(struct depth_args), sizeof(struct view_args),
+    sizeof(struct buffer_view_args), sizeof(struct new_buffer_args), sizeof(struct resident_args),
+    sizeof(struct panel_args), sizeof(struct thread_qos_args), sizeof(struct memory_args), sizeof(struct placed_args),
+    sizeof(struct structure_args), sizeof(struct poll_mouse_args)};
+
+// Runs `entry` in the host on a copy of its arguments and copies them back.
+// `in` (moved) is a memory entry the host maps for the call, `in_size` bytes,
+// the entry's data at `in_off`; `out`, when asked, the memory entry the host
+// sends back (MACH_PORT_NULL if none). 0 when the host did not answer:
+// forwarding is then off for good.
+static int host_call_ex(uint32_t entry, void *p, NTSTATUS *status, mach_port_t in, u64 in_size, u64 in_off,
+                        mach_port_t *out, u64 *out_size)
+{
+    u64 bytes = entry < ENTRIES ? entry_arg_bytes[entry] : HOST_CALL_ARGS + 1;
+    if (bytes > HOST_CALL_ARGS || (bytes && !p)) {
+        if (in) mach_port_deallocate(mach_task_self(), in);
+        return 0;
+    }
+    // submit and present on lane 0; the rest on a free one of the others,
+    // else this thread's own.
+    int lane = 0;
+    if (entry != 7 && entry != 3) {
+        static _Thread_local int mine;
+        if (!mine) {
+            static _Atomic int next;
+            mine = 1 + atomic_fetch_add(&next, 1) % (HOST_LANES - 1);
+        }
+        lane = mine;
+        for (int k = 0; k < HOST_LANES - 1; k++) {
+            int l = 1 + (mine - 1 + k) % (HOST_LANES - 1);
+            if (!pthread_mutex_trylock(&host_call_lock[l])) {
+                lane = -l;
+                break;
+            }
+        }
+    }
+    if (lane < 0) lane = -lane;
+    else pthread_mutex_lock(&host_call_lock[lane]);
+    struct host_calls *c = host_calls ? host_calls + lane : NULL;
+    int ok = 0;
+    if (c && !host_dead) {
+        if (bytes) memcpy(c->args, p, bytes);
+        c->entry = entry;
+        c->bytes = bytes;
+        c->want_port = out != NULL;
+        u64 n = atomic_load_explicit(&c->req, memory_order_relaxed) + 1;
+        atomic_store_explicit(&c->req, n, memory_order_release);
+        u64 v = 0;
+        int sent = !host_send(HOST_CALL, in, n, in_size, in_off, lane);
+        in = MACH_PORT_NULL;
+        if (sent) {
+            int timeouts = 0;
+            while ((v = atomic_load_explicit(&c->done, memory_order_acquire)) != n) {
+                int r = os_sync_wait_on_address_with_timeout((void *)&c->done, v, 8, OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+                                                             OS_CLOCK_MACH_ABSOLUTE_TIME, 1000000000ull);
+                // Pipelines can take long to build; 30 s without an answer is a dead host.
+                if (r < 0 && errno == ETIMEDOUT && ++timeouts >= 30) break;
+            }
+        }
+        if (v == n && out) {
+            // The host sent the entry before it answered.
+            struct host_rmsg r;
+            *out = MACH_PORT_NULL;
+            if (mach_msg(&r.m.h, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof r, host_reply[lane], 5000, MACH_PORT_NULL) ==
+                    MACH_MSG_SUCCESS && r.m.op == HOST_ENTRY_BACK && r.m.b == n) {
+                *out = r.m.port.name;
+                *out_size = r.m.a;
+            } else
+                v = 0;
+        }
+        if (v == n) {
+            if (bytes) memcpy(p, c->args, bytes);
+            *status = (NTSTATUS)c->status;
+            ok = 1;
+        } else {
+            fprintf(stderr, "winmac_metal: host: no answer to entry %u; nothing goes there any more\n", entry);
+            host_dead = 1;
+            host_all = 0;
+        }
+    }
+    pthread_mutex_unlock(&host_call_lock[lane]);
+    if (in) mach_port_deallocate(mach_task_self(), in);
+    return ok;
+}
+static int host_call(uint32_t entry, void *p, NTSTATUS *status)
+{
+    return host_call_ex(entry, p, status, MACH_PORT_NULL, 0, 0, NULL, NULL);
+}
+
+// A memory entry over [pe, pe + len) for a forwarded call, 16 KiB-rounded as
+// the host maps it; *off is where the data starts in it. Where the PE range
+// can't be shared (a reserved neighbour page, a read-only page), a copy is
+// shared instead: *copy is then set, and the caller copies back and unmaps it.
+static mach_port_t host_share(u64 pe, u64 len, u64 *size, u64 *off, void **copy)
+{
+    u64 b16 = pe & ~0x3fffull, e16 = (pe + len + 0x3fffull) & ~0x3fffull;
+    mach_port_t e = MACH_PORT_NULL;
+    memory_object_size_t got = e16 - b16;
+    *copy = NULL;
+    if (mach_make_memory_entry_64(mach_task_self(), &got, b16, VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_VM_SHARE, &e,
+                                  MACH_PORT_NULL) == KERN_SUCCESS && got == e16 - b16) {
+        *size = got;
+        *off = pe - b16;
+        return e;
+    }
+    if (e) mach_port_deallocate(mach_task_self(), e);
+    u64 n = (len + 0x3fffull) & ~0x3fffull;
+    void *c = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (c == MAP_FAILED) return MACH_PORT_NULL;
+    memcpy(c, (const void *)(uintptr_t)pe, len);
+    got = n;
+    e = MACH_PORT_NULL;
+    if (mach_make_memory_entry_64(mach_task_self(), &got, (memory_object_offset_t)(uintptr_t)c,
+                                  VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_VM_SHARE, &e, MACH_PORT_NULL) != KERN_SUCCESS) {
+        munmap(c, n);
+        return MACH_PORT_NULL;
+    }
+    *copy = c;
+    *size = n;
+    *off = 0;
+    return e;
+}
+
+// make_buffer's memory as the library maps it, by handle, unmapped at release.
+static NSMutableDictionary<NSNumber *, NSArray<NSNumber *> *> *host_buffer_maps;
+static os_unfair_lock host_buffer_lock = OS_UNFAIR_LOCK_INIT;
+
+// host_call_ex with `region` (mmap'd, `size` bytes, 16 KiB-rounded) shared
+// for the call, its data from the start; unmaps it unless `keep`.
+static int host_call_region(uint32_t entry, void *p, NTSTATUS *status, char *region, u64 size, int keep)
+{
+    mach_port_t e = MACH_PORT_NULL;
+    memory_object_size_t got = size;
+    int ok = mach_make_memory_entry_64(mach_task_self(), &got, (memory_object_offset_t)(uintptr_t)region,
+                                       VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_VM_SHARE, &e, MACH_PORT_NULL) ==
+                 KERN_SUCCESS &&
+             host_call_ex(entry, p, status, e, got, 0, NULL, NULL);
+    if (!keep) munmap(region, size);
+    return ok;
+}
+
+// The one pointer operand of a stream record, if it has one: the operand
+// indexes of the address and of its length (the record lengths submit
+// checks). Records name no other memory of the PE side's.
+static int stream_pointer(u64 k, const u64 *o, u64 l, int *at, int *len)
+{
+    switch (k) {
+    case K_DISPATCH: if (l != 12) return 0; *at = 3, *len = 4; break;
+    case K_INDIRECT: if (l != 17 || o[0] != 2) return 0; *at = 11, *len = 12; break;
+    case K_ARGS:     if (l != 6) return 0; *at = 1, *len = 2; break;
+    case K_AMBIENT:  if (l != 10) return 0; *at = 7, *len = 8; break;
+    default: return 0;
+    }
+    return o[*at] != 0;
+}
+
+// submit in the host: the words and every byte range a record points at go
+// into one shared range, the pointers rewritten as offsets into it (the host
+// reads them with HOST_PTR). The words start at 16, so no offset is 0. A
+// submit that fits goes into the submit ring and returns at once with its
+// serial; the host encodes the ring's submits in order on lane 0.
+static int host_submit(void *p, NTSTATUS *status)
+{
+    struct submit_args *a = p;
+    const u64 *w = (const u64 *)(uintptr_t)a->stream;
+    u64 n = a->words, words_end = 16 + ((n * 8 + 15) & ~15ull);
+    u64 total = words_end + 16;  // a zero unit for pointers with no bytes
+    for (u64 i = 0; i < n;) {
+        u64 h = w[i], l = (h >> 16) & 0xffff;
+        if (!l || i + l > n) break;  // the host finds it bad too
+        int pa, pl;
+        if (stream_pointer(h & 0xffff, w + i + 1, l, &pa, &pl)) total += (w[i + 1 + pl] + 15) & ~15ull;
+        i += l;
+    }
+    u64 size = (total + 0x3fffull) & ~0x3fffull;
+    u64 record = (RING_ARGS + total + 63) & ~63ull;
+    int queued = host_submit_range && status_shared && record <= HOST_SUBMIT_BYTES / 4;
+    char *region;
+    u64 at = 0, end = 0;
+    pthread_mutex_lock(&host_submit_lock);
+    if (queued) {
+        // Room at the ring's head (not across its end), once the host is
+        // done with what was there.
+        u64 pos = ring_head % HOST_SUBMIT_BYTES;
+        at = ring_head + (pos + record > HOST_SUBMIT_BYTES ? HOST_SUBMIT_BYTES - pos : 0);
+        end = at + record;
+        u64 done;
+        while (end - (done = atomic_load_explicit(ring_done_word, memory_order_acquire)) > HOST_SUBMIT_BYTES)
+            os_sync_wait_on_address_with_timeout((void *)ring_done_word, done, 8, OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+                                                 OS_CLOCK_MACH_ABSOLUTE_TIME, 100000000ull);
+        region = host_submit_range + at % HOST_SUBMIT_BYTES + RING_ARGS;
+        memset(region + words_end, 0, 16);  // the zero unit
+    } else {
+        region = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (region == MAP_FAILED) {
+            pthread_mutex_unlock(&host_submit_lock);
+            return 0;
+        }
+    }
+    u64 *c = (u64 *)(void *)(region + 16);
+    memcpy(c, w, n * 8);
+    u64 off = words_end + 16;
+    for (u64 i = 0; i < n;) {
+        u64 h = c[i], l = (h >> 16) & 0xffff;
+        if (!l || i + l > n) break;
+        int pa, pl;
+        if (stream_pointer(h & 0xffff, c + i + 1, l, &pa, &pl)) {
+            u64 bytes = c[i + 1 + pl];
+            if (bytes) {
+                memcpy(region + off, (const void *)(uintptr_t)c[i + 1 + pa], bytes);
+                c[i + 1 + pa] = off;
+                off += (bytes + 15) & ~15ull;
+            } else
+                c[i + 1 + pa] = words_end;
+        }
+        i += l;
+    }
+    // The serial is ours to give (in the host's queue order: lane 0 takes
+    // these and the waiting submits in the order they were sent).
+    u64 serial = ++host_serial;
+    int ok;
+    if (queued) {
+        struct submit_args *q = (struct submit_args *)(void *)(host_submit_range + at % HOST_SUBMIT_BYTES);
+        *q = (struct submit_args){.stream = 16, .words = n, .serial = serial, .kind = a->kind};
+        ring_head = end;
+        ok = !host_send(HOST_SUBMIT_QUEUED, MACH_PORT_NULL, at % HOST_SUBMIT_BYTES, end, 0, 0);
+        if (!ok) {
+            // The ring would never move again: the host is as good as gone.
+            fprintf(stderr, "winmac_metal: host: a submit could not be queued; nothing goes there any more\n");
+            host_dead = 1;
+            host_all = 0;
+        }
+        pthread_mutex_unlock(&host_submit_lock);
+        if (ok) {
+            a->ok = 1;
+            a->serial = serial;
+            a->bad = 0;
+            *status = 0;
+        }
+        return ok;
+    }
+    u64 stream = a->stream;
+    a->stream = 16;
+    a->serial = serial;
+    ok = host_call_region(7, p, status, region, size, 0);
+    pthread_mutex_unlock(&host_submit_lock);
+    a->stream = stream;
+    return ok;
+}
+
+// structure op 0 in the host: the descriptions and their geometries in one
+// shared range, the geometries' pointers as offsets into it; the sizes the
+// host writes there are copied back.
+static int host_structure(void *p, NTSTATUS *status)
+{
+    struct structure_args *a = p;
+    if (a->op != 0 || !a->count || !a->descs) return host_call(22, p, status);
+    struct rt_desc *d = (struct rt_desc *)(uintptr_t)a->descs;
+    u64 head = (a->count * sizeof(struct rt_desc) + 15) & ~15ull, total = head;
+    for (u64 i = 0; i < a->count; i++)
+        if (!d[i].top && d[i].geometries) total += (d[i].count * RT_GEOMETRY_WORDS * 8 + 15) & ~15ull;
+    u64 size = (total + 0x3fffull) & ~0x3fffull;
+    char *region = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (region == MAP_FAILED) return 0;
+    struct rt_desc *c = (struct rt_desc *)(void *)region;
+    memcpy(c, d, a->count * sizeof(struct rt_desc));
+    u64 off = head;
+    for (u64 i = 0; i < a->count; i++) {
+        if (d[i].top || !d[i].geometries) continue;
+        u64 bytes = d[i].count * RT_GEOMETRY_WORDS * 8;
+        memcpy(region + off, (const void *)(uintptr_t)d[i].geometries, bytes);
+        c[i].geometries = off;
+        off += (bytes + 15) & ~15ull;
+    }
+    u64 descs = a->descs;
+    a->descs = 0;
+    int ok = host_call_region(22, p, status, region, size, 1);
+    a->descs = descs;
+    if (ok && a->ok)
+        for (u64 i = 0; i < a->count; i++) {
+            d[i].size = c[i].size;
+            d[i].scratch = c[i].scratch;
+            d[i].refit_scratch = c[i].refit_scratch;
+        }
+    munmap(region, size);
+    return ok;
+}
+
+static int host_forward(uint32_t entry, void *p, NTSTATUS *status)
+{
+    switch (entry) {
+    case 4: { // wrap: the PE pages themselves, lifted to writable first
+        struct wrap_args *a = p;
+        lift_readonly(a->va, a->len);
+        u64 b16 = a->va & ~0x3fffull, e16 = (a->va + a->len + 0x3fffull) & ~0x3fffull;
+        memory_object_size_t got = e16 - b16;
+        mach_port_t e = MACH_PORT_NULL;
+        if (mach_make_memory_entry_64(mach_task_self(), &got, b16, VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_VM_SHARE, &e,
+                                      MACH_PORT_NULL) != KERN_SUCCESS || got != e16 - b16) {
+            static _Atomic u64 refused;
+            if (atomic_fetch_add(&refused, 1) < 8)
+                fprintf(stderr, "winmac_metal: host: wrap va=0x%llx len=%llu not shareable\n", a->va, a->len);
+            if (e) mach_port_deallocate(mach_task_self(), e);
+            a->ok = 0;
+            *status = 0;
+            return 1;
+        }
+        return host_call_ex(entry, p, status, e, got, a->va - b16, NULL, NULL);
+    }
+    case 16: { // make_buffer: map the host's buffer here as `cpu`
+        struct new_buffer_args *a = p;
+        mach_port_t e = MACH_PORT_NULL;
+        u64 size = 0;
+        if (!host_call_ex(entry, p, status, MACH_PORT_NULL, 0, 0, &e, &size)) return 0;
+        if (!a->ok) {
+            if (e) mach_port_deallocate(mach_task_self(), e);
+            return 1;
+        }
+        mach_vm_address_t at = 0;
+        kern_return_t kr = e ? mach_vm_map(mach_task_self(), &at, size, 0x3fff, VM_FLAGS_ANYWHERE, e, 0, FALSE,
+                                           VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE)
+                             : KERN_FAILURE;
+        if (e) mach_port_deallocate(mach_task_self(), e);
+        if (kr) {
+            fprintf(stderr, "winmac_metal: host: buffer of %llu bytes not mapped here\n", a->len);
+            struct release_args r = {a->handle};
+            NTSTATUS st;
+            host_call(5, &r, &st);
+            a->ok = 0;
+            return 1;
+        }
+        a->cpu = at + (a->cpu & 0x3fffull);  // the host's offset in its page
+        os_unfair_lock_lock(&host_buffer_lock);
+        if (!host_buffer_maps) host_buffer_maps = [NSMutableDictionary new];
+        host_buffer_maps[@(a->handle)] = @[ @(at), @(size) ];
+        os_unfair_lock_unlock(&host_buffer_lock);
+        return 1;
+    }
+    case 5: { // release: and our mapping of a buffer of the host's
+        struct release_args *a = p;
+        // Our mapping goes first: once the host has released the buffer,
+        // another thread's make_buffer can get the same handle and map it.
+        os_unfair_lock_lock(&host_buffer_lock);
+        NSArray<NSNumber *> *m = host_buffer_maps[@(a->handle)];
+        if (m) [host_buffer_maps removeObjectForKey:@(a->handle)];
+        os_unfair_lock_unlock(&host_buffer_lock);
+        if (m) mach_vm_deallocate(mach_task_self(), m[0].unsignedLongLongValue, m[1].unsignedLongLongValue);
+        return host_call(entry, p, status);
+    }
+    case 11:   // texture_region: the bytes, both ways
+    case 18: { // panel: its picture
+        u64 pe, len;
+        int back = 0;
+        if (entry == 11) {
+            struct region_args *a = p;
+            u64 image = a->image_bytes ? a->image_bytes : a->row_bytes * a->height;
+            pe = a->memory;
+            len = image * (a->depth ? a->depth : 1);
+            back = !a->write;
+        } else {
+            struct panel_args *a = p;
+            pe = a->op == 0 ? a->pixels : 0;
+            len = a->pitch * a->height;
+        }
+        if (!pe || !len) return host_call(entry, p, status);
+        u64 size, off;
+        void *copy;
+        mach_port_t e = host_share(pe, len, &size, &off, &copy);
+        if (!e) return 0;
+        int ok = host_call_ex(entry, p, status, e, size, off, NULL, NULL);
+        if (copy) {
+            if (ok && back) memcpy((void *)(uintptr_t)pe, copy, len);
+            munmap(copy, size);
+        }
+        return ok;
+    }
+    case 7: // submit: the stream and the bytes its records point at, copied
+        return host_submit(p, status);
+    case 22: // structure: its descriptions
+        return host_structure(p, status);
+    case 3: { // present: our layer's size to the host's layer first
+        struct present_args *a = p;
+        static u64 sent_w, sent_h;
+        static CGSize size;
+        if (macdrv && layer && (a->refit || !size.width)) size = fit_layer();
+        if (macdrv && layer && ((u64)size.width != sent_w || (u64)size.height != sent_h)) {
+            __block CGFloat scale = 1;
+            macdrv->on_main_thread(^{
+                scale = layer.contentsScale;
+            });
+            sent_w = (u64)size.width;
+            sent_h = (u64)size.height;
+            host_send(HOST_RESIZE, 0, sent_w, sent_h, (u64)(scale * 1000), 0);
+        }
+        return host_call(entry, p, status);
+    }
+#ifndef WINMAC_HOST_BUILD  // the converter is the library's
+    case 6:    // make_pipeline
+    case 12: { // make_graphics: converted here (the converter is x86_64), built there
+        u64 t = now_ns();
+        u64 *at[3] = {NULL}, *len[3] = {NULL}, saved[3] = {0}, saved_len[3] = {0};
+        int mode[3] = {PLAIN, PLAIN, PLAIN}, dual[3] = {0}, n = 0;
+        char *err;
+        size_t errlen;
+        u64 *convert_us;
+        if (entry == 6) {
+            struct pipeline_args *a = p;
+            if (a->kind != 0) return host_call(entry, p, status);
+            at[0] = &a->dxil, len[0] = &a->len, n = 1;
+            err = a->err, errlen = sizeof(a->err), convert_us = &a->convert_us;
+        } else {
+            struct graphics_args *a = p;
+            at[0] = &a->first, len[0] = &a->first_len, mode[0] = a->kind == 3 ? EMULATED_VERTEX : PLAIN;
+            n = 1;
+            if (a->kind == 3) at[n] = &a->geometry, len[n] = &a->geometry_len, mode[n++] = EMULATED_GEOMETRY;
+            if (a->fragment) {
+                // As make_graphics decides it: the first target's blending reads the second source.
+                static const int factors_at[] = {1, 6, 14, 19};
+                int d = 0;
+                for (int i = 0; i < 4 && (a->blend[0] & 1); i++) {
+                    u64 factor = a->blend[0] >> factors_at[i] & 31;
+                    d |= factor >= 15 && factor <= 18;
+                }
+                at[n] = &a->fragment, len[n] = &a->fragment_len, dual[n++] = d;
+            }
+            err = a->err, errlen = sizeof(a->err), convert_us = &a->convert_us;
+        }
+        NSData *blob[3] = {nil};
+        u64 total = 16;  // offsets start past 0, which means "no program"
+        for (int k = 0; k < n; k++) {
+            blob[k] = convert_blob(*at[k], *len[k], mode[k], dual[k], err, errlen);
+            if (!blob[k]) {
+                *convert_us = (now_ns() - t) / 1000;
+                *status = 0;
+                return 1;
+            }
+            total += (blob[k].length + 15) & ~15ull;
+        }
+        u64 size = (total + 0x3fffull) & ~0x3fffull;
+        char *region = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (region == MAP_FAILED) return 0;
+        u64 off = 16;
+        for (int k = 0; k < n; k++) {
+            memcpy(region + off, blob[k].bytes, blob[k].length);
+            saved[k] = *at[k];
+            saved_len[k] = *len[k];
+            *at[k] = off;
+            *len[k] = blob[k].length;
+            off += (blob[k].length + 15) & ~15ull;
+        }
+        u64 here_us = (now_ns() - t) / 1000;
+        int ok = host_call_region(entry, p, status, region, size, 0);
+        for (int k = 0; k < n; k++) *at[k] = saved[k], *len[k] = saved_len[k];
+        *convert_us += here_us;
+        return ok;
+    }
+#endif
+    default:
+        return host_call(entry, p, status);
+    }
+}
+
+// Whether the host runs this call (host_all). Entries that make an object go
+// there; entries on an object go where the object is (HOST_TAG). init,
+// make_layer, wait_serial (on the shared completion word), the thread's QoS
+// and the mouse stay here.
+static int host_routes(uint32_t entry, void *p)
+{
+    switch (entry) {
+    case 3:  // present (into the host's layer)
+    case 4:  // wrap
+    case 6:  // make_pipeline
+    case 7:  // submit
+    case 9:  // make_texture
+    case 10: // make_sampler
+    case 12: // make_graphics
+    case 13: // make_depth
+    case 16: // make_buffer
+    case 17: // resident
+    case 18: // panel (present draws its pictures)
+    case 20: // memory (the host's heaps)
+    case 21: // placed
+    case 22: // structure
+        return 1;
+    case 5: return IS_HOST_HANDLE(((struct release_args *)p)->handle);
+    case 11: return IS_HOST_HANDLE(((struct region_args *)p)->texture);
+    case 14: return IS_HOST_HANDLE(((struct view_args *)p)->texture);
+    case 15: return IS_HOST_HANDLE(((struct buffer_view_args *)p)->buffer);
+    default: return 0;
+    }
+}
+
+// Every entry: to the host when it runs it, else here.
+#define FW(i_, f_) static NTSTATUS f_##_fw(void *p) { \
+        NTSTATUS hs_; \
+        if (host_all && host_routes(i_, p) && host_forward(i_, p, &hs_)) return hs_; \
+        return f_(p); }
+FW(0, init_ct) FW(1, nop_ct) FW(2, make_layer_ct) FW(3, present_ct) FW(4, wrap_ct) FW(5, release_handle_ct)
+FW(6, make_pipeline_ct) FW(7, submit_ct) FW(8, wait_serial_ct) FW(9, make_texture_ct) FW(10, make_sampler_ct)
+FW(11, texture_region_ct) FW(12, make_graphics_ct) FW(13, make_depth_ct) FW(14, make_view_ct)
+FW(15, make_buffer_view_ct) FW(16, make_buffer_ct) FW(17, resident_ct) FW(18, panel_ct) FW(19, set_thread_qos)
+FW(20, memory) FW(21, placed) FW(22, structure) FW(23, poll_mouse)
+#undef FW
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
-    init_ct,
-    nop_ct,
-    make_layer_ct,
-    present_ct,
-    wrap_ct,
-    release_handle_ct,
-    make_pipeline_ct,
-    submit_ct,
-    wait_serial_ct,
-    make_texture_ct,
-    make_sampler_ct,
-    texture_region_ct,
-    make_graphics_ct,
-    make_depth_ct,
-    make_view_ct,
-    make_buffer_view_ct,
-    make_buffer_ct,
-    resident_ct,
-    panel_ct,
-    set_thread_qos,
-    memory,
-    placed,
-    structure,
-    poll_mouse,
+    init_ct_fw,
+    nop_ct_fw,
+    make_layer_ct_fw,
+    present_ct_fw,
+    wrap_ct_fw,
+    release_handle_ct_fw,
+    make_pipeline_ct_fw,
+    submit_ct_fw,
+    wait_serial_ct_fw,
+    make_texture_ct_fw,
+    make_sampler_ct_fw,
+    texture_region_ct_fw,
+    make_graphics_ct_fw,
+    make_depth_ct_fw,
+    make_view_ct_fw,
+    make_buffer_view_ct_fw,
+    make_buffer_ct_fw,
+    resident_ct_fw,
+    panel_ct_fw,
+    set_thread_qos_fw,
+    memory_fw,
+    placed_fw,
+    structure_fw,
+    poll_mouse_fw,
 };
+_Static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ENTRIES, "one name per entry");
+
+#ifdef WINMAC_HOST_BUILD
+// The host runs an entry the library forwarded (host_call). `in`: a memory
+// entry (moved) the call carries, mapped here for it, its data at `in_off`;
+// `*out`: a memory entry the call leaves for the library.
+__attribute__((visibility("default"))) NTSTATUS winmac_host_run(uint32_t entry, void *args, mach_port_t in,
+                                                                 u64 in_size, u64 in_off, mach_port_t *out,
+                                                                 u64 *out_size)
+{
+    host_in = NULL;
+    host_in_kept = 0;
+    host_out = MACH_PORT_NULL;
+    host_out_size = 0;
+    mach_vm_address_t at = 0;
+    if (in) {
+        kern_return_t kr = mach_vm_map(mach_task_self(), &at, in_size, 0, VM_FLAGS_ANYWHERE, in, 0, FALSE,
+                                       VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
+        mach_port_deallocate(mach_task_self(), in);
+        if (kr) return 2;  // the entry did not run: its struct says not ok
+        host_in_base = at;
+        host_in_size = in_size;
+        host_in = (char *)(uintptr_t)at + in_off;
+    }
+    NTSTATUS st = entry < ENTRIES ? ((NTSTATUS (*)(void *))__wine_unix_call_funcs[entry])(args) : 1;
+    if (in && !host_in_kept) mach_vm_deallocate(mach_task_self(), at, in_size);
+    host_in = NULL;
+    *out = host_out;
+    *out_size = host_out_size;
+    return st;
+}
+
+// The library's submit ring, mapped here (HOST_SUBMIT_RANGE).
+__attribute__((visibility("default"))) void winmac_host_submit_range(void *at)
+{
+    host_submit_at = at;
+}
+
+// A submit the library queued in the ring at `at` (on lane 0, in order);
+// then the ring is done up to `end`.
+__attribute__((visibility("default"))) void winmac_host_submit_queued(u64 at, u64 end)
+{
+    struct submit_args *a = (struct submit_args *)(void *)((char *)host_submit_at + at);
+    host_in = (char *)a + RING_ARGS;
+    ((NTSTATUS (*)(void *))__wine_unix_call_funcs[7])(a);
+    host_in = NULL;
+    if (!a->ok) {
+        static _Atomic int said;
+        if (atomic_fetch_add(&said, 1) < 8)
+            fprintf(stderr, "winmac_metal: host: a queued submit (serial %llu) stopped at word %llu\n", a->serial,
+                    a->bad);
+    }
+    atomic_store_explicit(ring_done_word, end, memory_order_release);
+    os_sync_wake_by_address_all((void *)ring_done_word, 8, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+}
+
+// The host's layer (HOST_ATTACH): present draws into its drawables.
+__attribute__((visibility("default"))) void winmac_host_layer(CAMetalLayer *host_layer)
+{
+    layer = host_layer;
+}
+
+// The library's status page, mapped here (HOST_STATUS): this side's
+// completion handlers write the same words.
+__attribute__((visibility("default"))) void winmac_host_status(void *page)
+{
+    status_words(page);
+    status_shared = 1;
+}
+#endif
 OBJC
-codesign -s - -f "$so" 2>/dev/null
+# Built beside and moved in place: a running game keeps the library it loaded.
+so_tmp="$so.tmp.$$"
+/usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
+    -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so_tmp" \
+    -x objective-c "$src" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
+codesign -s - -f "$so_tmp" 2>/dev/null
+mv -f "$so_tmp" "$so"
+rm -rf "$so_tmp.dSYM"
 
 "$cc" -O2 -shared -o "$dll" -x c - <<'C'
 /* The PE side of the Metal bridge: nothing but a module for Wine to bind
@@ -7563,3 +9314,263 @@ pe=$(od -An -t u4 -j 60 -N 4 "$dll" | tr -d ' ')
 [ "$pe" -ge 96 ] || { echo "$dll: PE header at $pe, inside the builtin mark" >&2; exit 1; }
 { printf 'Wine builtin DLL'; head -c 16 /dev/zero; } | dd of="$dll" bs=1 seek=64 conv=notrunc 2>/dev/null
 nm -gU "$so" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
+
+# The native host for WINMAC_METAL_HOST=1 (ported from the mtl4 fork's
+# docs/metal-host.md): an arm64 program the library starts, which runs the
+# Metal entries outside Rosetta and shows the frames.
+mkdir -p "$out/arm64-host"
+host="$out/arm64-host/winmac_metal_host"
+host_tmp="$host.tmp.$$"
+/usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden -Wall \
+    -Wno-unused-function -DWINMAC_HOST_BUILD -c -o "$src_dir/bridge-arm64.o" -x objective-c "$src"
+/usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -Wall -o "$host_tmp" "$src_dir/bridge-arm64.o" \
+    -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit \
+    -framework CoreGraphics <<'OBJC'
+// WinMac's native Metal host. winmac_metal.so (x86_64, under Rosetta)
+// starts it with a bootstrap name; it answers with its own port and then
+// serves the library's messages. Keep the protocol in step with the
+// library's host_* code.
+//
+// Display: a CAMetalLayer in a CAContext (private QuartzCore API, as
+// Chromium uses it) whose id the library puts in a CALayerHost on its own
+// layer; present draws into its drawables.
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#include <dispatch/dispatch.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <os/os_sync_wait_on_address.h>
+#include <servers/bootstrap.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+typedef uint64_t u64;
+enum { HOST_HELLO = 1, HOST_ATTACH, HOST_RESIZE, HOST_SURFACE, HOST_PRESENT, HOST_RELEASED, HOST_CALLS, HOST_CALL, HOST_STATUS, HOST_REPLY, HOST_ENTRY_BACK, HOST_SUBMIT_RANGE, HOST_SUBMIT_QUEUED };
+// The call page (the library's struct host_calls): the bridge's entries,
+// built into this program (winmac_host_run), run on the arguments in it.
+#define HOST_CALLS_BYTES 0x10000ull
+struct host_calls {
+    _Atomic u64 req, done;
+    u64 entry, bytes, status, want_port, pad[2];
+    unsigned char args[HOST_CALLS_BYTES - 64];
+};
+extern uint32_t winmac_host_run(uint32_t entry, void *args, mach_port_t in, u64 in_size, u64 in_off,
+                                 mach_port_t *out, u64 *out_size);
+extern void winmac_host_status(void *page);
+extern void winmac_host_layer(CAMetalLayer *host_layer);
+extern void winmac_host_submit_range(void *at);
+extern void winmac_host_submit_queued(u64 at, u64 end);
+struct host_msg {
+    mach_msg_header_t h;
+    mach_msg_body_t body;
+    mach_msg_port_descriptor_t port;
+    uint32_t op;
+    u64 a, b, c, d;
+};
+struct host_rmsg { struct host_msg m; mach_msg_max_trailer_t t; };
+
+@interface CAContext : NSObject
++ (instancetype)contextWithCGSConnection:(uint32_t)connection options:(NSDictionary *)options;
+@property(readonly) uint32_t contextId;
+@property(retain) CALayer *layer;
+@end
+extern uint32_t CGSMainConnectionID(void);
+
+static mach_port_t client;
+
+static kern_return_t say(uint32_t op, mach_port_t port, mach_msg_type_name_t disposition, u64 a, u64 b, u64 c, u64 d)
+{
+    struct host_msg m = {0};
+    m.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0) | MACH_MSGH_BITS_COMPLEX;
+    m.h.msgh_size = sizeof m;
+    m.h.msgh_remote_port = client;
+    m.body.msgh_descriptor_count = 1;
+    m.port.name = port;
+    m.port.disposition = port ? disposition : MACH_MSG_TYPE_COPY_SEND;
+    m.port.type = MACH_MSG_PORT_DESCRIPTOR;
+    m.op = op;
+    m.a = a; m.b = b; m.c = c; m.d = d;
+    return mach_msg(&m.h, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof m, 0, MACH_PORT_NULL, 2000, MACH_PORT_NULL);
+}
+
+static void fit(CAMetalLayer *layer, u64 w, u64 h, u64 scale_milli)
+{
+    CGFloat scale = scale_milli ? scale_milli / 1000.0 : 1.0;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.contentsScale = scale;
+    layer.frame = CGRectMake(0, 0, w / scale, h / scale);
+    layer.drawableSize = CGSizeMake(w, h);
+    [CATransaction commit];
+    [CATransaction flush];
+}
+
+static mach_vm_address_t map_entry(mach_port_t entry, u64 size)
+{
+    mach_vm_address_t at = 0;
+    kern_return_t kr = mach_vm_map(mach_task_self(), &at, size, 0, VM_FLAGS_ANYWHERE, entry, 0, FALSE,
+                                   VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
+    mach_port_deallocate(mach_task_self(), entry);
+    return kr ? 0 : at;
+}
+
+int main(int argc, char **argv)
+{
+    @autoreleasepool {
+        if (argc < 2 || bootstrap_look_up(bootstrap_port, argv[1], &client)) {
+            fprintf(stderr, "winmac_metal_host: no library to serve\n");
+            return 1;
+        }
+        // Gone with the game.
+        dispatch_source_t parent = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, getppid(), DISPATCH_PROC_EXIT,
+                                                          dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        dispatch_source_set_event_handler(parent, ^{ _exit(0); });
+        dispatch_resume(parent);
+        if (getppid() == 1) return 0;
+
+        mach_port_t me;
+        mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &me);
+        mach_port_limits_t limits = {.mpl_qlimit = MACH_PORT_QLIMIT_LARGE};
+        mach_port_set_attributes(mach_task_self(), me, MACH_PORT_LIMITS_INFO, (mach_port_info_t)&limits,
+                                 MACH_PORT_LIMITS_INFO_COUNT);
+        say(HOST_HELLO, me, MACH_MSG_TYPE_MAKE_SEND, getpid(), 0, 0, 0);
+
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (!device) {
+            fprintf(stderr, "winmac_metal_host: no Metal device\n");
+            return 1;
+        }
+        CAMetalLayer *layer = nil;
+        CAContext *context = nil;
+        __block struct host_calls *calls = NULL;
+        __block u64 lanes = 0;
+        static mach_port_t reply[8];  // per lane (blocks read it)
+        dispatch_queue_t lane_queue[8] = {nil};
+        for (;;) {
+            @autoreleasepool {
+                struct host_rmsg r;
+                kern_return_t kr = mach_msg(&r.m.h, MACH_RCV_MSG, 0, sizeof r, me, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+                if (kr) {
+                    fprintf(stderr, "winmac_metal_host: receive: %s\n", mach_error_string(kr));
+                    return 1;
+                }
+                struct host_msg *m = &r.m;
+                switch (m->op) {
+                case HOST_CALLS: {
+                    u64 n = m->a / HOST_CALLS_BYTES;
+                    mach_vm_address_t at = 0;
+                    if (calls || !n || n > 8 || m->a % HOST_CALLS_BYTES)
+                        mach_port_deallocate(mach_task_self(), m->port.name);
+                    else
+                        at = map_entry(m->port.name, m->a);
+                    if (at) {
+                        calls = (struct host_calls *)(uintptr_t)at;
+                        lanes = n;
+                        // One serial queue per lane: lane 0 (submit, present)
+                        // encodes while the others make objects.
+                        for (u64 l = 0; l < n; l++)
+                            lane_queue[l] = dispatch_queue_create_with_target(
+                                "winmac.lane", DISPATCH_QUEUE_SERIAL,
+                                dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
+                    }
+                    say(HOST_CALLS, 0, 0, at != 0, 0, 0, 0);
+                    break;
+                }
+                case HOST_STATUS: {
+                    mach_vm_address_t at = map_entry(m->port.name, m->a);
+                    if (at) winmac_host_status((void *)(uintptr_t)at);
+                    say(HOST_STATUS, 0, 0, at != 0, 0, 0, 0);
+                    break;
+                }
+                case HOST_REPLY:
+                    if (m->a < 8) reply[m->a] = m->port.name;
+                    break;
+                case HOST_SUBMIT_RANGE: {
+                    mach_vm_address_t at = map_entry(m->port.name, m->a);
+                    if (at) winmac_host_submit_range((void *)(uintptr_t)at);
+                    say(HOST_SUBMIT_RANGE, 0, 0, at != 0, 0, 0, 0);
+                    break;
+                }
+                case HOST_SUBMIT_QUEUED: {
+                    u64 at = m->a, end = m->b;
+                    if (!lanes) break;
+                    dispatch_async(lane_queue[0], ^{
+                        @autoreleasepool {
+                            winmac_host_submit_queued(at, end);
+                        }
+                    });
+                    break;
+                }
+                case HOST_CALL: {
+                    mach_port_t in = m->port.name;
+                    u64 lane = m->d, req = m->a, in_size = m->b, in_off = m->c;
+                    if (!calls || lane >= lanes) {
+                        if (in) mach_port_deallocate(mach_task_self(), in);
+                        break;
+                    }
+                    dispatch_async(lane_queue[lane], ^{
+                        @autoreleasepool {
+                            struct host_calls *c = calls + lane;
+                            mach_port_t out = MACH_PORT_NULL;
+                            u64 out_size = 0;
+                            if (req == atomic_load_explicit(&c->req, memory_order_acquire))
+                                c->status = winmac_host_run((uint32_t)c->entry, c->bytes ? c->args : NULL, in,
+                                                             in_size, in_off, &out, &out_size);
+                            else if (in)
+                                mach_port_deallocate(mach_task_self(), in);
+                            if (c->want_port) {
+                                // Before the answer: the library takes it right after.
+                                struct host_msg pm = {0};
+                                pm.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0) | MACH_MSGH_BITS_COMPLEX;
+                                pm.h.msgh_size = sizeof pm;
+                                pm.h.msgh_remote_port = reply[lane];
+                                pm.body.msgh_descriptor_count = 1;
+                                pm.port.name = out;
+                                pm.port.disposition = out ? MACH_MSG_TYPE_MOVE_SEND : MACH_MSG_TYPE_COPY_SEND;
+                                pm.port.type = MACH_MSG_PORT_DESCRIPTOR;
+                                pm.op = HOST_ENTRY_BACK;
+                                pm.a = out_size;
+                                pm.b = req;
+                                if (mach_msg(&pm.h, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof pm, 0, MACH_PORT_NULL, 2000,
+                                             MACH_PORT_NULL) && out)
+                                    mach_port_deallocate(mach_task_self(), out);
+                            } else if (out)
+                                mach_port_deallocate(mach_task_self(), out);
+                            atomic_store_explicit(&c->done, req, memory_order_release);
+                            os_sync_wake_by_address_all((void *)&c->done, 8, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+                        }
+                    });
+                    break;
+                }
+                case HOST_ATTACH:
+                    layer = [CAMetalLayer layer];
+                    layer.device = device;
+                    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                    layer.opaque = YES;
+                    layer.anchorPoint = CGPointZero;
+                    if (getenv("WINMAC_METAL_DISPLAY_SYNC") && !strcmp(getenv("WINMAC_METAL_DISPLAY_SYNC"), "0"))
+                        layer.displaySyncEnabled = NO;
+                    fit(layer, m->a, m->b, m->c);
+                    context = [CAContext contextWithCGSConnection:CGSMainConnectionID() options:@{}];
+                    context.layer = layer;
+                    [CATransaction flush];
+                    winmac_host_layer(layer);
+                    say(HOST_ATTACH, 0, 0, context ? context.contextId : 0, 0, 0, 0);
+                    break;
+                case HOST_RESIZE:
+                    if (layer) fit(layer, m->a, m->b, m->c);
+                    break;
+                default:
+                    if (m->port.name) mach_port_deallocate(mach_task_self(), m->port.name);
+                    break;
+                }
+            }
+        }
+    }
+}
+OBJC
+codesign -s - -f "$host_tmp" 2>/dev/null
+mv -f "$host_tmp" "$host"
+rm -rf "$host_tmp.dSYM"

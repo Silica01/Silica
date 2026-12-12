@@ -190,6 +190,10 @@ pub(crate) extern "system" fn wait(
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
         }
+        // mac (`WINMAC_METAL_UPLOAD_EARLY`): the viewed textures' upload begins now.
+        if crate::metal::on() {
+            crate::metal::queue::upload_beside::frame_begun();
+        }
     }
     #[cfg(feature = "diagnostics")]
     tracing::debug!(

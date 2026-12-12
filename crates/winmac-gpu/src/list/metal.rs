@@ -188,6 +188,9 @@ pub(crate) struct Segment {
     /// was recorded (0: no commands yet). When unchanged at submission and
     /// `!pins.had_miss`, no title address in `stream` could have moved.
     pub(crate) move_epoch: u64,
+    /// `WINMAC_METAL_QUEUE_TIMES`: the type bit of the title queue that
+    /// last executed it (1 graphics, 2 compute, 4 copy).
+    pub(crate) kind: std::sync::atomic::AtomicU8,
 }
 
 impl Segment {
@@ -285,6 +288,62 @@ unsafe impl Send for PendingClear {}
 
 /// `WINMAC_METAL_GPU_TIMES=3`: says what made a clear of a large target run
 /// as a pass of its own.
+/// Why clears ran as passes of their own, and how many went into a pass's load action
+/// (`WINMAC_METAL_CLEAR_STATS=1`, logged every 5 s; off, nothing counted).
+const CLEAR_WHYS: [&str; 10] = [
+    "folded", "another pass opens", "its resource is used", "close_with", "dispatch_with", "indirect", "sync",
+    "barrier", "barrier: other", "other",
+];
+static CLEAR_COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static CLEAR_BYTES: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+fn clear_stats() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("WINMAC_METAL_CLEAR_STATS").is_ok_and(|v| v == "1"));
+    *ON
+}
+
+/// Passes that clears share (`WINMAC_METAL_CLEAR_BATCH`), counted for the clear-stats line.
+static CLEAR_BATCHED: AtomicU64 = AtomicU64::new(0);
+
+fn clear_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_METAL_CLEAR_BATCH");
+        if on {
+            tracing::info!("WINMAC_METAL_CLEAR_BATCH=1: clears that run as passes of their own share passes");
+        }
+        on
+    })
+}
+
+fn clear_count(why: &str, depth: bool, size: (u32, u32)) {
+    if !clear_stats() {
+        return;
+    }
+    let i = CLEAR_WHYS.iter().position(|w| *w == why).unwrap_or(if why.starts_with("barrier") { 8 } else { 9 });
+    CLEAR_COUNTS[i].fetch_add(1, Ordering::Relaxed);
+    CLEAR_BYTES[i].fetch_add(u64::from(size.0) * u64::from(size.1) * if depth { 4 } else { 8 }, Ordering::Relaxed);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let last = LAST.load(Ordering::Relaxed);
+    if secs >= last + 5 && LAST.compare_exchange(last, secs, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let mut line = String::new();
+        for (k, w) in CLEAR_WHYS.iter().enumerate() {
+            let n = CLEAR_COUNTS[k].swap(0, Ordering::Relaxed);
+            let b = CLEAR_BYTES[k].swap(0, Ordering::Relaxed);
+            if n > 0 {
+                line += &format!(" | {w}: {n} ({} MB)", b >> 20);
+            }
+        }
+        let batched = CLEAR_BATCHED.swap(0, Ordering::Relaxed);
+        if batched > 0 {
+            line += &format!(" | shared passes (WINMAC_METAL_CLEAR_BATCH): {batched}");
+        }
+        tracing::info!(frame = crate::frame::current(), "metal clears (5 s, count and ~bytes):{line}");
+    }
+}
+
 fn big_clear_log() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         std::env::var("WINMAC_METAL_GPU_TIMES").is_ok_and(|v| v == "3")
@@ -331,6 +390,10 @@ pub(crate) struct Recording {
     texback_targets: Vec<crate::texback::MetalTarget>,
     /// Deferred full-target RTV/DSV clears merged into the next matching render pass.
     pending_clears: Vec<PendingClear>,
+    /// `WINMAC_METAL_DISCARD`: resources the title discarded whole, and the stream's
+    /// `work` then: while it is unchanged nothing wrote them since.
+    discards: Vec<This>,
+    discard_work: u64,
     /// Render state already emitted in the open pass (reset when a pass opens/ends).
     pass_rpipe: Option<(Handle, Handle)>,
     pass_raster: Option<(u64, u64, u64, [u32; 3], u64)>,
@@ -501,6 +564,7 @@ impl Recording {
     }
 
     fn emit_clear(&mut self, c: PendingClear, why: &'static str) {
+        clear_count(why, c.depth, c.size);
         if c.size.0 >= 1280 && big_clear_log() {
             static N: AtomicU64 = AtomicU64::new(0);
             if N.fetch_add(1, Ordering::Relaxed) < 24 {
@@ -561,7 +625,71 @@ impl Recording {
         }
         self.end_pass();
         let pending = std::mem::take(&mut self.pending_clears);
+        self.emit_clears(pending, why);
+    }
+
+    /// `WINMAC_METAL_CLEAR_BATCH=1` (off unless set): clears that run as passes of their own share passes,
+    /// up to 8 colour targets and one depth (with its stencil) of the same size and sample count a pass,
+    /// one slice each. A subresource cleared twice goes to a later pass, so the later clear still wins.
+    /// Layered clears run as before.
+    fn emit_clears(&mut self, pending: Vec<PendingClear>, why: &'static str) {
+        if !clear_batch() || pending.len() < 2 {
+            for c in pending {
+                self.emit_clear(c, why);
+            }
+            return;
+        }
+        struct Group {
+            key: ((u32, u32), u32),
+            colors: Vec<(Attachment, [f32; 4])>,
+            depth: Option<(Attachment, f32, Option<(Attachment, u8)>)>,
+        }
+        let mut groups: Vec<Group> = Vec::new();
+        let mut alone = Vec::new();
         for c in pending {
+            if c.slice_count != 1 {
+                alone.push(c);
+                continue;
+            }
+            clear_count(why, c.depth, c.size);
+            let key = (c.size, c.tex.samples.max(1));
+            let same = |a: &Attachment| a.texture == c.a.texture && a.level == c.a.level && a.slice == c.a.slice;
+            let fits = |g: &Group| {
+                g.key == key
+                    && !g.colors.iter().any(|(a, _)| same(a))
+                    && !g.depth.as_ref().is_some_and(|(d, _, _)| same(d))
+                    && if c.depth { g.depth.is_none() } else { g.colors.len() < 8 }
+            };
+            let at = match groups.iter().position(fits) {
+                Some(i) => i,
+                None => {
+                    groups.push(Group { key, colors: Vec::new(), depth: None });
+                    groups.len() - 1
+                }
+            };
+            let g = &mut groups[at];
+            if c.depth {
+                let has_stencil = format::has_stencil(c.tex.format);
+                let d = Attachment { load: if c.flags & 1 != 0 { 1 } else { 0 }, ..c.a };
+                let st = Attachment { load: if c.flags & 2 != 0 { 1 } else { 0 }, ..c.a };
+                g.depth = Some((d, c.dval, has_stencil.then_some((st, c.sval))));
+            } else {
+                g.colors.push((Attachment { load: 1, ..c.a }, c.color));
+            }
+            self.current.keep.push(c.tex);
+        }
+        if groups.len() > 0 {
+            CLEAR_BATCHED.fetch_add(groups.len() as u64, Ordering::Relaxed);
+        }
+        for g in groups {
+            let (depth, stencil) = match g.depth {
+                Some((d, dv, st)) => (Some((d, dv)), st),
+                None => (None, None),
+            };
+            self.current.stream.pass(&g.colors, depth, stencil, g.key.0, 1, 1);
+            self.current.stream.end_pass();
+        }
+        for c in alone {
             self.emit_clear(c, why);
         }
     }
@@ -1114,6 +1242,8 @@ impl Recording {
             }
             // mac: the host's frame time, as f32 bits (`crate::exposure_rate`).
             (_, RootType::Other(winmac_shader::emit::USER_FRAME_SECONDS)) => crate::exposure_rate::step_bits(),
+            // mac: the frame's number (`WINMAC_HALF_RATE`).
+            (_, RootType::Other(winmac_shader::emit::USER_FRAME_INDEX)) => crate::queue::presented() as u32,
             // A replacement shader's host-computed words, by the reference numbering
             // (`crate::shader_replace::REPLACE_TAG`): the first group of a dispatch in parts, 0.
             (_, RootType::Other(kind)) if crate::shader_replace::host_word(kind).is_some() => {
@@ -1223,13 +1353,25 @@ impl Recording {
         if layers == u32::MAX || layers == 0 {
             layers = 1;
         }
+        // WINMAC_METAL_DISCARD: targets the title discarded whole with nothing written since load nothing.
+        if self.discards.is_empty() || self.discard_work != self.current.stream.work {
+            self.discards.clear();
+        }
+        let discarded: Vec<bool> =
+            self.colors.iter().map(|r| r.is_some_and(|r| self.discards.contains(&r.resource))).collect();
+        let depth_discarded = self.depth.is_some_and(|r| self.discards.contains(&r.resource));
+        self.discards.clear();
         let mut colors = Vec::with_capacity(color_meta.len());
-        for entry in color_meta {
+        for (color_index, entry) in color_meta.into_iter().enumerate() {
             let (a, clear_color) = match entry {
                 Some((mut a, t, slice_count, view_format)) => {
                     let orig_tex = a.texture;
                     let orig_slice = a.slice;
                     let mut cval = [0.0; 4];
+                    if discarded.get(color_index).copied().unwrap_or(false) && a.load == 0 {
+                        a.load = 2;
+                        DISCARD_LOADS.fetch_add(1, Ordering::Relaxed);
+                    }
                     if let Some(pos) = self.pending_clears.iter().position(|c| {
                         !c.depth
                             && c.a.texture == orig_tex
@@ -1239,6 +1381,7 @@ impl Recording {
                             && slice_count == layers
                     }) {
                         let c = self.pending_clears.remove(pos);
+                        clear_count("folded", false, c.size);
                         a.load = 1;
                         cval = c.color;
                     }
@@ -1272,6 +1415,7 @@ impl Recording {
                     && c.slice_count == layers
             }) {
                 let c = self.pending_clears.remove(pos);
+                clear_count("folded", true, c.size);
                 if c.flags & 1 != 0 {
                     d_load = 1;
                     dval = c.dval;
@@ -1290,6 +1434,15 @@ impl Recording {
                 }
             }
             self.current.keep.push(t);
+            if depth_discarded {
+                if d_load == 0 {
+                    d_load = 2;
+                    DISCARD_LOADS.fetch_add(1, Ordering::Relaxed);
+                }
+                if s_load == 0 {
+                    s_load = 2;
+                }
+            }
             let d = Attachment { load: d_load, ..a };
             let s = Attachment { load: s_load, ..a };
             (d, dval, stencil.then_some((s, sval)))
@@ -1297,9 +1450,7 @@ impl Recording {
         // Flush any remaining unmatched pending clears before starting this pass.
         if !self.pending_clears.is_empty() {
             let rest = std::mem::take(&mut self.pending_clears);
-            for c in rest {
-                self.emit_clear(c, "another pass opens");
-            }
+            self.emit_clears(rest, "another pass opens");
         }
         if colors.iter().all(|(a, _)| a.texture == 0) && depth.is_none() {
             if no_target_size == (0, 0) {
@@ -2319,6 +2470,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
     // Why it is global, for the log: 1 none given, 2 aliasing, 4 no resource, 8 a depth twin.
     let mut global_why = u8::from(global_barrier);
     let mut need_barrier = global_barrier;
+    // Every resource named a texture, none a view of a buffer (`WINMAC_METAL_TEXTURE_BARRIERS`).
+    let mut all_textures = !global_barrier;
+    let is_plain_texture =
+        |res: This| crate::metal::texture::texture(res).is_some() && crate::resource::buffer_bytes(res).is_none();
     if count > 0 && !barriers.is_null() {
         const BEGIN_ONLY: u32 = 1;
         const UAV: u32 = 0x8;
@@ -2340,6 +2495,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                     global_barrier = true;
                 } else {
                     touched.push(b.first);
+                    all_textures &= is_plain_texture(b.first);
                 }
                 continue;
             }
@@ -2355,6 +2511,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 continue;
             }
             touched.push(b.first);
+            all_textures &= is_plain_texture(b.first);
             let before_uav = before & UAV != 0;
             let after_uav = after & UAV != 0;
             if before_uav != after_uav
@@ -2404,13 +2561,24 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
         syncs,
         false,
         false,
+        !global_barrier && all_textures && texture_barriers(),
     );
     0
 }
 
+/// `WINMAC_METAL_TEXTURE_BARRIERS=1` (after macncheese's `MACBOX_METAL_COMPUTE_V3`): a barrier the title
+/// states about textures alone is recorded as one (`Stream::barrier_textures`); in a compute encoder the
+/// bridge then orders texture memory only. Off unless set.
+fn texture_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WINMAC_METAL_TEXTURE_BARRIERS").as_deref() == Ok("1"))
+}
+
 /// What a barrier does to the recording: `global` (and why, for the log) when it may be about anything, else
 /// about the resources `touched`. `ends_pass`: the open pass ends whatever its targets are. `clears_wait`: a
-/// clear waiting for the next pass on one of `touched` goes on waiting.
+/// clear waiting for the next pass on one of `touched` goes on waiting. `textures_only`: the barrier is
+/// about textures alone (`texture_barriers`).
+#[allow(clippy::too_many_arguments)]
 fn barrier_apply(
     this: This,
     global: Option<&'static str>,
@@ -2419,6 +2587,7 @@ fn barrier_apply(
     syncs: Vec<(Arc<MetalTexture>, bool)>,
     ends_pass: bool,
     clears_wait: bool,
+    textures_only: bool,
 ) {
     with_state(this, |r| {
         if let Some(why) = global {
@@ -2453,7 +2622,11 @@ fn barrier_apply(
             }
         }
         if need_barrier {
-            r.current.stream.barrier();
+            if textures_only {
+                r.current.stream.barrier_textures();
+            } else {
+                r.current.stream.barrier();
+            }
         }
         for (t, to_depth) in syncs {
             let side = if to_depth { crate::metal::texture::DEPTH } else { crate::metal::texture::TWIN };
@@ -2557,7 +2730,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         ))
     };
     match read {
-        Err(why) => barrier_apply(this, Some(why), true, &[], Vec::new(), false, false),
+        Err(why) => barrier_apply(this, Some(why), true, &[], Vec::new(), false, false, false),
         Ok((textures, records)) => {
             GROUP_COUNTS[1].fetch_add(1, Ordering::Relaxed);
             GROUP_COUNTS[2].fetch_add(records[0], Ordering::Relaxed);
@@ -2567,7 +2740,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             // is open while one waits (a clear ends it): whatever reads the target runs the clear first, a
             // pass that opens, a dispatch, a copy, the segment's end. A barrier reads nothing, so a clear of
             // a texture it names goes on waiting.
-            barrier_apply(this, None, true, &textures, Vec::new(), true, true);
+            barrier_apply(this, None, true, &textures, Vec::new(), true, true, false);
         }
     }
 }
@@ -3749,8 +3922,103 @@ extern "system" fn resolve_queries(this: This, _heap: This, kind: u32, _first: u
 }
 
 /// The Metal method table: [`super::list_table`]'s, with these in their slots.
+/// `WINMAC_METAL_DISCARD=1` (off unless set): the title's `DiscardResource` says a texture's contents
+/// are no longer needed. Discarded whole (no region, or no rectangles and every subresource), a target
+/// of the open pass is not stored at its end (and the pass ends, so later draws load what is there);
+/// the next pass that attaches it, with nothing recorded since but barriers, does not load it. On a
+/// tile GPU both save the target's bytes through memory. Without the switch, as before: ignored.
+fn discard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WINMAC_METAL_DISCARD").as_deref() == Ok("1");
+        if on {
+            tracing::info!("WINMAC_METAL_DISCARD=1: targets the title discards are neither stored nor loaded");
+        }
+        on
+    })
+}
+
+/// Discards seen (whole, partial), stores dropped and loads left out (`WINMAC_METAL_DISCARD`).
+pub(crate) static DISCARD_WHOLE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DISCARD_PART: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DISCARD_STORES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DISCARD_LOADS: AtomicU64 = AtomicU64::new(0);
+
+/// Logs the discard counters every 5 s, from the title's discards (none, no line).
+fn discard_report() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::frame::current();
+    let last = LAST.load(Ordering::Relaxed);
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if secs < last + 5 || LAST.compare_exchange(last, secs, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let [whole, part, stores, loads] =
+        [&DISCARD_WHOLE, &DISCARD_PART, &DISCARD_STORES, &DISCARD_LOADS].map(|c| c.swap(0, Ordering::Relaxed));
+    tracing::info!(frame = now, whole, part, stores_dropped = stores, loads_dropped = loads, on = discard_on(), "metal discards (5 s)");
+}
+
+#[inline(never)]
+extern "system" fn discard(this: This, resource: This, region: *const u32) {
+    if crate::depth_touch::on() {
+        crate::depth_touch::discard(this, resource, region);
+    }
+    if resource.is_null() {
+        return;
+    }
+    discard_report();
+    let Some(t) = crate::metal::texture::texture(resource) else { return };
+    // D3D12_DISCARD_REGION: NumRects, pRects, FirstSubresource, NumSubresources.
+    let whole = region.is_null() || {
+        // SAFETY: the title passes a whole region when it passes one.
+        let (rects, first, n) = unsafe {
+            let rects = region.read_unaligned();
+            let subs = region.cast::<u8>().add(16).cast::<[u32; 2]>().read_unaligned();
+            (rects, subs[0], subs[1])
+        };
+        let layers = if t.kind == crate::metal::texture::kind::THREE { 1 } else { t.depth_or_layers.max(1) };
+        let planes = if format::has_stencil(t.format) { 2 } else { 1 };
+        rects == 0 && first == 0 && u64::from(n) >= u64::from(t.mips.max(1)) * u64::from(layers) * planes
+    };
+    if !whole {
+        DISCARD_PART.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    DISCARD_WHOLE.fetch_add(1, Ordering::Relaxed);
+    if !discard_on() {
+        return;
+    }
+    with_state(this, |r| {
+        if r.pass.is_some() {
+            let mut slots = Vec::new();
+            for (i, c) in r.colors.iter().enumerate().take(8) {
+                if c.is_some_and(|c| c.resource == resource) {
+                    slots.push(i);
+                }
+            }
+            if r.depth.is_some_and(|d| d.resource == resource) {
+                slots.extend([8, 9]);
+            }
+            if !slots.is_empty() {
+                for slot in slots {
+                    r.current.stream.pass_drops_store(slot);
+                }
+                DISCARD_STORES.fetch_add(1, Ordering::Relaxed);
+                r.end_pass();
+            }
+        }
+        if r.discard_work != r.current.stream.work {
+            r.discards.clear();
+        }
+        r.discard_work = r.current.stream.work;
+        if !r.discards.contains(&resource) {
+            r.discards.push(resource);
+        }
+    });
+}
+
 pub(super) const fn table(newer: bool) -> [*const (); 160] {
-    const METHODS: [(usize, *const ()); 44] = [
+    const METHODS: [(usize, *const ()); 45] = [
         (9, close as *const ()),
         (10, reset as *const ()),
         (12, draw as *const ()),
@@ -3788,6 +4056,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         (52, clear_rtv as *const ()),
         (53, clear_unordered_uint as *const ()),
         (54, clear_unordered_float as *const ()),
+        (55, discard as *const ()),
         (59, execute_indirect as *const ()),
         (60, copy_memory as *const ()),
         (69, write32 as *const ()),

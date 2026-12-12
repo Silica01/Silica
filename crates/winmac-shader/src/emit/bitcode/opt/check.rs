@@ -515,6 +515,8 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                         Cast::SiToFp => {
                             u64::from((signed(bits(from_ty).unwrap_or(64), x) as f32).to_bits())
                         }
+                        // Halves (`Mac::native_f16`): the bits hashed, not converted.
+                        Cast::FpTrunc | Cast::FpExt => hash(seed, &[9, x]),
                     };
                     fit(ty, r)
                 }

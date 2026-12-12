@@ -41,6 +41,7 @@
 
 use std::collections::HashMap;
 
+mod barriers;
 #[cfg(test)]
 pub(crate) mod check;
 
@@ -63,6 +64,33 @@ pub const LOADS: u32 = 16;
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE;
+/// Mac: consecutive group barriers where only hand-overs across the halves
+/// and arithmetic stand between them meet at one ([`barriers`],
+/// `emit::Options::halves_coalesce`; from the srt54558 MacBox GDK fork). Not
+/// one of [`ALL`]: asked for by its own switch, and kept apart from the
+/// clean-up's checks.
+pub const BARRIERS: u32 = 32;
+
+/// [`BARRIERS`]: modules it changed and barriers it left out, in this
+/// process.
+static COALESCED: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// Counts a module of [`BARRIERS`] that had `seen` barriers and left out
+/// `removed` of them.
+pub(crate) fn note_coalesced((_seen, removed): (usize, usize)) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if removed > 0 {
+        COALESCED[0].fetch_add(1, Relaxed);
+        COALESCED[1].fetch_add(removed as u64, Relaxed);
+    }
+}
+
+/// [`BARRIERS`] so far in this process: modules changed, barriers left out.
+pub fn coalesced() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (COALESCED[0].load(Relaxed), COALESCED[1].load(Relaxed))
+}
 
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

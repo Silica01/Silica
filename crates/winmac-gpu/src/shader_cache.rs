@@ -543,6 +543,16 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    // And half the groups a frame (`WINMAC_HALF_RATE`); off, nothing.
+    let key = if options.half_rate != 0 {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"half rate");
+        h.update(&[options.half_rate]);
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the form for dispatches counted in threads (the BVH builder's,
     // `WINMAC_BVH_BUILDER=1`); off, it adds nothing.
     let key = if options.thread_counts {
@@ -580,6 +590,33 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
         h.update(&key);
         h.update(b"shader clean");
         h.update(&options.shader_clean.to_le_bytes());
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And the hand-overs sharing barriers (`WINMAC_HALVES_COALESCE=1`); off, nothing.
+    let key = if options.halves_coalesce {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves coalesce");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And the loop limits tested at an exit (`WINMAC_LIMIT_EXITS=1`); off, nothing.
+    let key = if options.limit_exits {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"limit exits");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And the native halves (`WINMAC_NATIVE_F16=1`); off, nothing.
+    let key = if options.native_f16 {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"native f16");
         *h.finalize().as_bytes()
     } else {
         key
@@ -717,13 +754,18 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         cross_page_reads: crate::mac_switches::cross_page_reads(),
         // Per program (`host_shader_with`, `WINMAC_EXPOSURE_REALTIME`).
         frame_seconds_at: None,
+        // Per program (`host_shader_with`, `WINMAC_HALF_RATE`).
+        half_rate: 0,
         // Only for the BVH builder's pipelines, which ask for it
         // (`crate::pipeline::builder`).
         thread_counts: false,
         halves_uniform_strict: crate::mac_switches::uniform_strict(),
         halves_order: crate::mac_switches::halves_order(),
         shader_clean: crate::mac_switches::shader_clean(),
+        halves_coalesce: crate::mac_switches::halves_coalesce(),
         fast_math: crate::mac_switches::fast_math(),
+        limit_exits: crate::mac_switches::limit_exits(),
+        native_f16: crate::mac_switches::native_f16(),
         halves_fast_first: crate::mac_switches::fast_first(),
         halves_exec_ballot: crate::mac_switches::exec_ballot(),
         fast_flush: crate::mac_switches::fast_flush(),
@@ -785,6 +827,8 @@ pub(crate) fn host_shader_with(
         options.frame_seconds_at =
             crate::exposure_rate::step_byte_for(rule, &blake3::hash(container).to_hex()[..16]);
     }
+    // Half the groups a frame (mac, only the programs listed).
+    options.half_rate = half_rate_for(container);
     let translate =
         |c: &[u8]| winmac_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
     let build = translation_build(options);
@@ -797,9 +841,97 @@ pub(crate) fn host_shader_with(
         *h.finalize().as_bytes()
     });
     let build = replaced.as_ref().unwrap_or(build);
-    match CACHE.get() {
+    let made = match CACHE.get() {
         Some(cache) => cached(cache, build, container, translate),
         None => (translate(container), false),
+    };
+    if let Ok(shader) = &made.0 {
+        save(container, shader);
+    }
+    made
+}
+
+/// mac: `WINMAC_HALF_RATE=<hash>[,<hash>...]` (16 hex digits each, as the log prints a
+/// program): those compute programs run half their thread groups a frame, by turns
+/// (`winmac_shader::emit::Options::half_rate`; `docs/metal/SHADER_COST.md`); `<hash>:none`
+/// runs none of them (every group ends at once: what the program costs without its code).
+/// Unset, none.
+fn half_rate_for(container: &[u8]) -> u8 {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let list: Vec<String> = std::env::var("WINMAC_HALF_RATE")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        if !list.is_empty() {
+            tracing::info!(programs = %list.join(","), "WINMAC_HALF_RATE: these programs run half their groups a frame");
+        }
+        list
+    });
+    if list.is_empty() {
+        return 0;
+    }
+    let hash = &blake3::hash(container).to_hex()[..16];
+    let mode = list
+        .iter()
+        .find_map(|e| {
+            let (h, how) = e.split_once(':').unwrap_or((e.as_str(), ""));
+            hash.starts_with(h).then_some(if how == "none" { 2 } else { 1 })
+        })
+        .unwrap_or(0);
+    if mode != 0 {
+        tracing::info!(hash, mode, "WINMAC_HALF_RATE: program translated with groups left out (1 half, 2 all)");
+    }
+    mode
+}
+
+/// mac: `WINMAC_SHADER_SAVE=<folder>[;<hash>,<hash>...]` writes each program's translation, as the
+/// host runs it, to `<folder>/<hash>.<stage>.dxil` (`shaders/replace/README.md`, "Bindings"): every
+/// program, or only the hashes listed. A program is written once a run; a failed write is said once.
+fn save(container: &[u8], shader: &HostShader) {
+    static SAVE: OnceLock<Option<(PathBuf, Vec<String>)>> = OnceLock::new();
+    static DONE: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let Some((dir, only)) = SAVE
+        .get_or_init(|| {
+            let v = std::env::var("WINMAC_SHADER_SAVE").ok()?;
+            let (dir, list) = v.split_once(';').unwrap_or((v.as_str(), ""));
+            let dir = PathBuf::from(dir.trim());
+            if dir.as_os_str().is_empty() || std::fs::create_dir_all(&dir).is_err() {
+                tracing::warn!(dir = %dir.display(), "WINMAC_SHADER_SAVE: no such folder; nothing saved");
+                return None;
+            }
+            let only = list.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
+            tracing::info!(dir = %dir.display(), "WINMAC_SHADER_SAVE: translations saved");
+            Some((dir, only))
+        })
+        .as_ref()
+    else {
+        return;
+    };
+    let hash = blake3::hash(container).to_hex()[..16].to_owned();
+    if !only.is_empty() && !only.contains(&hash) {
+        return;
+    }
+    let stage = match shader.stage {
+        HwStage::Ps => "pixel",
+        HwStage::Ms => "mesh",
+        HwStage::Cs => "compute",
+        _ => "vertex",
+    };
+    let name = format!("{hash}.{stage}");
+    {
+        let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+        if !done.get_or_insert_with(Default::default).insert(name.clone()) {
+            return;
+        }
+    }
+    let ok = std::fs::write(dir.join(format!("{name}.dxil")), &shader.dxil).is_ok()
+        && std::fs::write(dir.join(format!("{name}.cdxil")), container).is_ok();
+    if !ok && !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(name, "WINMAC_SHADER_SAVE: a translation was not written");
     }
 }
 

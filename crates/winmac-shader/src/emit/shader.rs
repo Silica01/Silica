@@ -19,7 +19,7 @@ pub(crate) struct CleanScope(u32);
 
 impl CleanScope {
     pub(crate) fn new(passes: u32) -> Self {
-        CleanScope(CLEAN.with(|c| c.replace(passes & opt::MODULE)))
+        CleanScope(CLEAN.with(|c| c.replace(passes & (opt::MODULE | opt::BARRIERS))))
     }
 }
 
@@ -186,6 +186,9 @@ pub(crate) mod flags {
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
     pub const ATOMIC64_HEAP: u64 = 1 << 32;
+    /// `LowPrecisionPresent` and `UseNativeLowPrecision`: native halves (`Mac::native_f16`);
+    /// `SFI0` 0x40000 (native 16-bit operations).
+    pub const NATIVE_16: u64 = (1 << 5) | (1 << 23);
 }
 
 pub(crate) struct Types {
@@ -719,7 +722,13 @@ impl Shader {
         // code; `uses` below then sees
         // what they left. Exact: the module computes the same values and
         // has the same effects for every input. Off by default.
-        let passes = self.clean;
+        // Mac (`Options::halves_coalesce`): hand-overs across the halves
+        // meet at shared barriers first, apart from the clean-up's checks
+        // (which compare effects in order on one thread).
+        if self.clean & opt::BARRIERS != 0 {
+            opt::note_coalesced(self.m.coalesce_barriers());
+        }
+        let passes = self.clean & opt::MODULE;
         #[cfg(test)]
         let check = (passes != 0 && (opt::check::armed() || clean_in_tests() != 0))
             .then(|| opt::check::before(&self.m));
@@ -1119,6 +1128,9 @@ impl Shader {
         }
         if self.flags & flags::ATOMIC64_HEAP != 0 {
             features |= 0x1000_0000;
+        }
+        if self.flags & flags::NATIVE_16 != 0 {
+            features |= 0x4_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);
