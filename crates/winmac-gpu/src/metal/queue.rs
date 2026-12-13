@@ -1028,6 +1028,15 @@ fn workers() {
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new().name("winmac metal submit".into()).spawn(|| {
             let Some(m) = super::metal() else { return };
+            // `WINMAC_METAL_SUBMIT_QOS=1` (off unless set): this thread promoted so macOS keeps it on the performance
+            // cores. macOS refuses the user-interactive QoS class for a Wine thread (rc 1); the bridge then sets thread
+            // precedence 31, which takes. While driving this thread encodes ~40 ms a frame and is the frame's critical
+            // path; each Metal call took 2-3x as long as standing. Promoted, the calls cost as standing does (13 Dec,
+            // driving runs 2240 / 2253: encode 2361 -> 647 ms per 5 s, 16.9 -> 19.0 fps).
+            if std::env::var("WINMAC_METAL_SUBMIT_QOS").is_ok_and(|v| v.trim() == "1") {
+                let (ok, status, qos_rc, _) = super::bridge::promote_current_thread_qos(false);
+                tracing::info!(ok, status, qos_rc, "metal submit thread at user-interactive QoS (WINMAC_METAL_SUBMIT_QOS=1)");
+            }
             loop {
                 let job = {
                     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
