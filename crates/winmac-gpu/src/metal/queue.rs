@@ -750,6 +750,13 @@ pub(crate) mod upload_beside {
         static STARTED: OnceLock<()> = OnceLock::new();
         STARTED.get_or_init(|| {
             let _ = std::thread::Builder::new().name("winmac metal upload".into()).spawn(|| {
+                // `WINMAC_METAL_UPLOAD_QOS=1` (off unless set): this thread promoted as the submit thread is with
+                // `WINMAC_METAL_SUBMIT_QOS`. While driving the title's execute waited ~12 ms a frame for this
+                // thread's upload (`upload_wait_ms`, 13 Dec, run 2313), standing ~1.5 ms.
+                if std::env::var("WINMAC_METAL_UPLOAD_QOS").is_ok_and(|v| v.trim() == "1") {
+                    let (ok, status, qos_rc, _) = crate::metal::bridge::promote_current_thread_qos(false);
+                    tracing::info!(ok, status, qos_rc, "metal upload thread promoted (WINMAC_METAL_UPLOAD_QOS=1)");
+                }
                 loop {
                     let asked = {
                         let mut job = JOB.lock().unwrap_or_else(|e| e.into_inner());

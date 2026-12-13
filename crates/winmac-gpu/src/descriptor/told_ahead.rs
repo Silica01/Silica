@@ -122,6 +122,13 @@ fn start() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new().name("winmac hsync ahead".into()).spawn(|| {
+            // `WINMAC_METAL_HSYNC_QOS=1` (off unless set): this thread promoted as the submit thread is with
+            // `WINMAC_METAL_SUBMIT_QOS`, so its rounds keep up while driving (13 Dec, run 2320: 77k slots a frame in
+            // 14 ms of rounds, and the sync before executes still 4.9 ms a frame).
+            if std::env::var("WINMAC_METAL_HSYNC_QOS").is_ok_and(|v| v.trim() == "1") {
+                let (ok, status, qos_rc, _) = crate::metal::bridge::promote_current_thread_qos(false);
+                tracing::info!(ok, status, qos_rc, "metal hsync ahead thread promoted (WINMAC_METAL_HSYNC_QOS=1)");
+            }
             loop {
                 std::thread::sleep(PERIOD);
                 if !NOW.load(Relaxed) || WANTED.load(Relaxed) != 0 {
