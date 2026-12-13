@@ -279,6 +279,53 @@ static int pa_on(void)
     if (on < 0) { const char *e = getenv("WINMAC_METAL_PASS_STATS"); on = e && strcmp(e, "0") != 0; }
     return on;
 }
+// WINMAC_METAL_DRAW_STATS=1 (off unless set): the title's draws counted by render pass size, kind (direct mesh,
+// indirect mesh plain or emulated, indirect draw) and the object and mesh threadgroup sizes they launch with; the 24
+// biggest rows every 5 s, per second: draws, indirect records, direct mesh groups. For seeing whether the geometry
+// passes are made of many tiny draws.
+static int ds_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("WINMAC_METAL_DRAW_STATS"); on = e && strcmp(e, "0") != 0; }
+    return on;
+}
+struct ds_row { uint32_t w, h, kind, ox, mx, my, mz; u64 draws, records, groups, runs; };
+static struct ds_row ds_rows[256];
+static int ds_n;
+static u64 ds_last;
+static os_unfair_lock ds_lock = OS_UNFAIR_LOCK_INIT;
+// kind: 1 direct mesh, 2 indirect mesh (plain), 3 indirect mesh (emulated stages), 4 indirect draw.
+// newrun: a draw after a change of pipeline or state other than the per-draw arguments (K_ARGS) in its pass, so
+// `draws / runs` is how many draws in a row could share one launch.
+static void ds_note(u64 w, u64 h, int kind, u64 ox, u64 mx, u64 my, u64 mz, u64 records, u64 groups, int newrun)
+{
+    os_unfair_lock_lock(&ds_lock);
+    int i = 0;
+    for (; i < ds_n; i++) {
+        struct ds_row *r = &ds_rows[i];
+        if (r->w == w && r->h == h && r->kind == (uint32_t)kind && r->ox == ox && r->mx == mx && r->my == my && r->mz == mz) break;
+    }
+    if (i == ds_n && ds_n < 256) { ds_rows[ds_n++] = (struct ds_row){ (uint32_t)w, (uint32_t)h, (uint32_t)kind, (uint32_t)ox, (uint32_t)mx, (uint32_t)my, (uint32_t)mz, 0, 0, 0, 0 }; }
+    if (i < 256 && i < ds_n) { ds_rows[i].draws++; ds_rows[i].records += records; ds_rows[i].groups += groups; ds_rows[i].runs += newrun != 0; }
+    u64 now = now_ns();
+    if (!ds_last) ds_last = now;
+    if (now - ds_last >= 5000000000ull) {
+        double s = (now - ds_last) / 1e9;
+        static const char *const kn[] = { "?", "mesh", "ind-mesh", "ind-emul", "ind-draw" };
+        fprintf(stderr, "winmac_metal: draw stats (%.1f s, per second): pass kind object-threads mesh-threads draws records groups runs\n", s);
+        for (int r = 0; r < 24; r++) {
+            int best = -1;
+            for (int q = 0; q < ds_n; q++) if (ds_rows[q].draws && (best < 0 || ds_rows[q].draws > ds_rows[best].draws)) best = q;
+            if (best < 0) break;
+            struct ds_row *b = &ds_rows[best];
+            fprintf(stderr, "winmac_metal: draw stats  %ux%u %s %u %ux%ux%u %.0f %.0f %.0f %.0f\n", b->w, b->h, kn[b->kind < 5 ? b->kind : 0],
+                    b->ox, b->mx, b->my, b->mz, b->draws / s, b->records / s, b->groups / s, b->runs / s);
+            b->draws = 0;
+        }
+        ds_n = 0; ds_last = now;
+    }
+    os_unfair_lock_unlock(&ds_lock);
+}
 static u64 pa_other_enc, pa_presents;
 static u64 pa_passes, pa_empty, pa_col_load, pa_col_store, pa_col_clear, pa_ds_load, pa_ds_store, pa_ds_clear, pa_roundtrip, pa_roundtrip_n;
 static u64 pa_draws_in_pass, pa_cur_load, pa_cur_store; static int pa_cur_clears, pa_cur_loads;
@@ -6448,6 +6495,8 @@ static NTSTATUS submit(void *p)
             default_depth = [device newDepthStencilStateWithDescriptor:dd];
         }
         u64 pass_w = 0, pass_h = 0;
+        // WINMAC_METAL_DRAW_STATS: a state change since the last draw (a new run of draws starts).
+        int ds_brk = 1; u64 ds_pipe = 0;
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
 #define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; enc_is_decode = 0; compute_dirty = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
@@ -6672,6 +6721,11 @@ static NTSTATUS submit(void *p)
                     if (parts % 2000 == 0) fprintf(stderr, "winmac_metal: early commit: %llu parts committed ahead so far\n", parts + 1);
                 }
             }
+            if (ds_on() && kind != K_ARGS && kind != K_DRAW_MESH && kind != K_INDIRECT && kind != K_DRAW && kind != K_DRAW_INDEXED
+                && kind != K_DRAW_GEOMETRY && kind != K_EXPAND_RECTS_INDIRECT) {
+                if (kind != K_RENDER_PIPELINE || o[0] != ds_pipe) ds_brk = 1;
+                if (kind == K_RENDER_PIPELINE) ds_pipe = o[0];
+            }
             if (ss_t[0]) {
                 u64 t = now_ns();
                 if (ss_pk >= 0) ss_kn[ss_pk] += t - ss_pt;
@@ -6825,6 +6879,12 @@ static NTSTATUS submit(void *p)
                 off = clamped_at ? clamped_at[k] : 0;
                 if (!off || off == ~0ull) break;
                 render_dirty = 1;
+                if (ds_on()) {
+                    if (o[0] == 4 || o[0] == 5) ds_note(pass_w, pass_h, 3, o[8], o[9], 1, 1, records, 0, ds_brk);
+                    else if (o[0] == 0 || o[0] == 1) ds_note(pass_w, pass_h, 4, 0, 0, 0, 0, records, 0, ds_brk);
+                    else ds_note(pass_w, pass_h, 2, 1, o[8], o[9], o[10], records, 0, ds_brk);
+                    ds_brk = 0;
+                }
                 if (o[0] == 4 || o[0] == 5) {
                     uint32_t vertices = (uint32_t)o[8], prims = (uint32_t)o[9];
                     if (!vertices || !prims) break;
@@ -7995,6 +8055,7 @@ static NTSTATUS submit(void *p)
                 FP_COUNT(fp_rp);
                 FP_ADD(fp_rp, o[0] * o[1] * o[2]);
                 render_dirty = 1;
+                if (ds_on()) { ds_note(pass_w, pass_h, 1, 1, o[3], o[4], o[5], 0, o[0] * o[1] * o[2], ds_brk); ds_brk = 0; }
                 [render drawMeshThreadgroups:MTLSizeMake(o[0], o[1], o[2])
                  threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
                    threadsPerMeshThreadgroup:MTLSizeMake(o[3], o[4], o[5])];
