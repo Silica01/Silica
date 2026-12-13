@@ -66,6 +66,7 @@ cat > "$src" <<'OBJC'
 #include <servers/bootstrap.h>
 #include <spawn.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 
 typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
@@ -9110,6 +9111,16 @@ static NTSTATUS set_thread_qos(void *p)
         );
         a->rt_kr = (u64)(int64_t)kr;
         if (kr == KERN_SUCCESS) ok = 1;
+    } else if (!ok && a->qos_class <= QOS_CLASS_UTILITY) {
+        // A background worker (WINMAC_BACKGROUND_ECORES) on a thread whose QoS macOS refuses (Wine threads: rc 1).
+        // Never the importance-31 promotion below. Utility (=1): left as it is. Background (=2): the Darwin
+        // background band, which keeps it on the efficiency cores; its disk I/O stays at the default tier.
+        if (a->qos_class <= QOS_CLASS_BACKGROUND) {
+            int brc = setpriority(PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG);
+            int iorc = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_IMPORTANT);
+            a->rt_kr = (u64)(int64_t)(brc == 0 ? (iorc == 0 ? 0 : 2) : 1);
+            if (brc == 0) ok = 1;
+        }
     } else if (!ok) {
         thread_precedence_policy_data_t prec;
         prec.importance = 31;

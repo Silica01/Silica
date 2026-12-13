@@ -527,23 +527,33 @@ pub(crate) fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64
     (status == 0 && args.ok != 0, status, args.qos_rc as i64, args.rt_kr as i64)
 }
 
-/// `WINMAC_BACKGROUND_ECORES=1` (after vodka 0.6.0's background workers on efficiency cores; off unless
+/// `WINMAC_BACKGROUND_ECORES=1|2` (after vodka 0.6.0's background workers on efficiency cores; off unless
 /// set): the calling thread, a background worker (DirectStorage reads, pipeline making), gets
 /// `QOS_CLASS_UTILITY`, which macOS schedules on the efficiency cores first, so the title's frame threads
 /// keep the performance cores. Returns whether it was set.
 pub(crate) fn background_thread_qos() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| {
-        let on = std::env::var("WINMAC_BACKGROUND_ECORES").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0");
-        if on {
-            tracing::info!("WINMAC_BACKGROUND_ECORES=1: background workers run at utility QoS (efficiency cores first)");
+    // 0 off, 1 utility QoS, 2 background (`=2`: when macOS refuses the QoS, as it does on Wine threads, the
+    // Darwin background band keeps the thread on the efficiency cores; its disk I/O stays at the default tier).
+    // 14 Dec: with `=1` the QoS call failed on every worker (rc 1) and the bridge's fallback promoted them
+    // instead; a driving profile had the ten dstorage workers half on the super cores.
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let v = std::env::var("WINMAC_BACKGROUND_ECORES").unwrap_or_default();
+        let mode = match v.trim() {
+            "" | "0" => 0,
+            "2" => 2,
+            _ => 1,
+        };
+        if mode != 0 {
+            tracing::info!(mode, "WINMAC_BACKGROUND_ECORES: background workers (dstorage, pipeline making) kept off the performance cores");
         }
-        on
+        mode
     });
-    if !on {
+    if mode == 0 {
         return false;
     }
     const QOS_CLASS_UTILITY: u64 = 0x11;
+    const QOS_CLASS_BACKGROUND: u64 = 0x09;
     let bridge = if let Some(&b) = SHARED.get() {
         b
     } else if let Ok(b) = Bridge::load() {
@@ -552,10 +562,16 @@ pub(crate) fn background_thread_qos() -> bool {
     } else {
         return false;
     };
-    let mut args = ThreadQosArgs { qos_class: QOS_CLASS_UTILITY, ..Default::default() };
+    let qos_class = if mode == 2 { QOS_CLASS_BACKGROUND } else { QOS_CLASS_UTILITY };
+    let mut args = ThreadQosArgs { qos_class, ..Default::default() };
     // SAFETY: `ThreadQosArgs` matches `struct thread_qos_args` in `metal-bridge.sh`.
     let status = unsafe { bridge.call(Call::ThreadQos, &mut args) };
-    status == 0 && args.qos_rc == 0
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        // rt_kr here: 0 background band and I/O tier set, 1 band refused, 2 band set but the I/O tier refused.
+        tracing::info!(mode, status, ok = args.ok, qos_rc = args.qos_rc as i64, band = args.rt_kr as i64, "background worker QoS (first worker)");
+    }
+    status == 0 && args.ok != 0
 }
 
 /// `NtQueryVirtualMemory`'s class for a module's unix library (Wine's
