@@ -6230,6 +6230,24 @@ static int ss_ms(void)
     if (ms < 0) { const char *e = getenv("WINMAC_METAL_SUBMIT_SPLIT"); ms = e ? atoi(e) : 0; if (ms < 0) ms = 0; }
     return ms;
 }
+// WINMAC_METAL_EARLY_COMMIT=<ms> (off unless set): a submission whose command buffer has been encoded for <ms> or
+// more is committed up to there at the next render pass or barrier of the title's (or where no encoder is open), and
+// goes on in a new command buffer, as before a MetalFX scaler: the GPU starts on the first part while the submit thread
+// encodes the rest. The queue runs the parts in order; the fence chain carries over; the completion is the last part's.
+// Not with GPU_TIMES, ERROR_ENCODERS or a capture. 13 Dec trace: ~2/3 of the GPU's idle time was it waiting for the
+// encoding of submissions 17-19 (11-16 ms at p90, up to 40 ms).
+static u64 early_commit_ns(void)
+{
+    static long long ns = -1;
+    if (ns < 0) {
+        const char *e = getenv("WINMAC_METAL_EARLY_COMMIT");
+        double ms = e ? atof(e) : 0;
+        ns = ms > 0 ? (long long)(ms * 1e6) : 0;
+        if (ns) fprintf(stderr, "winmac_metal: submissions are committed in parts every %.2f ms of encoding (WINMAC_METAL_EARLY_COMMIT)\n", ms);
+    }
+    return (u64)ns;
+}
+static _Atomic u64 ec_parts;
 #define SS_KINDS 64
 static const char *ss_name(int k)
 {
@@ -6637,11 +6655,23 @@ static NTSTATUS submit(void *p)
         u64 cur_begin[52], prev_begin[52];
         int have_cur = 0, adj = 0, adj_bar = 0;
         if (ss_t[0]) ss_t[2] = now_ns();
+        // WINMAC_METAL_EARLY_COMMIT: when the open command buffer was begun.
+        const u64 ec_ns = (gt_sb || enc_notes || cap_k >= 0) ? 0 : early_commit_ns();
+        u64 ec_began = ec_ns ? now_ns() : 0;
         while (at < a->words) {
             u64 header = w[at];
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
+            if (ec_ns && !merge_next && !accel && (kind == K_PASS || (!render && (kind == K_BARRIER || (!compute && !blit))))) {
+                u64 t = now_ns();
+                if (t - ec_began >= ec_ns) {
+                    FLUSH_PRE_MFX();
+                    ec_began = t;
+                    u64 parts = atomic_fetch_add(&ec_parts, 1);
+                    if (parts % 2000 == 0) fprintf(stderr, "winmac_metal: early commit: %llu parts committed ahead so far\n", parts + 1);
+                }
+            }
             if (ss_t[0]) {
                 u64 t = now_ns();
                 if (ss_pk >= 0) ss_kn[ss_pk] += t - ss_pt;
