@@ -240,3 +240,68 @@ and 0646/0651): be6ce5d8 615 → 254 and 594 → 107 µs a dispatch, 922e1d0e 97
 (night) the two ran in only 2–3 of ~24 five-second windows, so the frame's GPU time did not move (54.7 / 54.7 ms in the
 second pair). No GPU errors; the user found the picture normal (night). Desktop launcher default since 13 Dec
 (`WINMAC_HALVES_LOCAL_FOR=be6ce5d8,922e1d0e`); a daytime check is still to do.
+
+**More wave64 programs (13 Dec).** Of the top 40 compute programs (run 0646), ten wave64 ones translate smaller
+without the walk offline (`translate` with `game`). But the game leaves out the walk's LDS part except for the programs
+`WINMAC_HALVES_WHOLE_WAVE_LDS` lists, so fd465200, a25ed0e3 and bdf438d5 are already without it there: the switch
+left their containers unchanged (same FNV). Game pair 1502/1506 with d3e5b737, fd465200, a25ed0e3, bdf438d5 and
+2561af95 added: 2561af95 4.4 → 2.2 µs a dispatch, but d3e5b737's pipeline (made, no error) was then never dispatched
+(~87 dispatches a window before): most likely 2561af95's half-local counts feed d3e5b737's indirect dispatch. Not
+taken. Harness: 2f03a2df half-local differs (16 of 179k values, deterministic otherwise); bad01f53 and 71883e40
+differ run to run already (atomics), so the harness cannot judge them; 55679a05 and 17af15c4 write nothing on
+synthetic inputs. To compare offline what the game runs, translate with the game's LDS list in mind.
+
+## Guard branches (13 Dec 2026): exact, but no gain through the converter
+
+`bitcode/opt/guards.rs` (`Options::guard_branches`, clean bit `GUARDS`): work whose result only lane-guarded selects of one
+guard keep (`reg = select g, new, old`) moves behind a branch on `g`; selects of one guard in a row share the branch and
+become joins. Exact: `guarded_work_moves_behind_its_guard` (SSA check and the interpreter on every seed), and every
+harness run below gave equal outputs.
+
+| Program (harness, through the converter) | Moved | GPU time |
+|---|---|---|
+| be6ce5d8 (walked) | 12,975 instructions, 2,077 branches | −3 % |
+| 2f03a2df | 1,834 | +3.4 % |
+| d3e5b737 | 3,280 | ±0 |
+| bad01f53, 71883e40 | 1,134, 4,117 | +2.4 %, +1 % |
+
+The branches survive the converter (be6ce5d8's AIR: 1,833 conditional branches instead of 378). The same idea on the MSL
+path (`tools/direct-p0/ll2msl.py --guards`, where a moved value may serve several branches through a variable) gave
+be6ce5d8 −15 % and 922e1d0e −18 % against the converter, but that path is not what the game runs. Not switched on
+(`shader_cache.rs` leaves it `false`); kept for the MSL path and as a recorded result.
+
+## Ports from the srt54558 MacBox GDK fork (13 Dec 2026, all off until an A/B)
+
+- **`WINMAC_PAIRED_WAVES=1`** (`emit/lower/paired.rs`, `lockstep.rs`; MacBox commits 5bc9f7e, 976a74e, a651e22, the
+  VGPR cap of 06ba398, the shared uniform phis of f5a47d9, the walk-first order of ea0f700): a console wave64 runs in
+  one 32-lane host wave, each host thread carrying lanes `n` and `n + 32`; exact, no barriers or hand-overs. Harness:
+  be6ce5d8 and 922e1d0e paired were exact but 1.8–2× slower than walked (two lanes a thread, twice the registers), as
+  MacBox found too: there it is now only the fallback where the walk cannot lower a program, and programs of more than
+  64 VGPRs (`WINMAC_PAIRED_MAX_VGPRS`) are not paired. Same here. With the switch off every translation is
+  byte-identical to before (checked on five programs); 400 tests pass. Not taken: MacBox's synthetic-site check (no
+  `sites` module here) and its phi CSE in the clean-up's REUSE (that runs only with `shader_clean`).
+- **`WINMAC_METAL_REQ_TPG=1`, `WINMAC_METAL_FWD_PROGRESS=weak|simd`, `WINMAC_METAL_CONTENTION_RELIEF=none`**
+  (`metal-bridge.sh`): compute pipelines made with `requiredThreadsPerThreadgroup` (the reflection's thread group),
+  mesh pipelines with `requiredThreadsPerMeshThreadgroup`, and the macOS 27 compute hints.
+- **`WINMAC_METAL_DIRECT_INDIRECT_COMPUTE=3`**: like `2`, but the encoder is ended only after a barrier the title
+  asked for, not at pipeline changes (`2` was 11 ms slower a frame with `SERIAL_COMPUTE=direct`, runs 1710/1717).
+- **Not ported:** `WAVE_PLAN` (per-resource compute barrier planner: needs every dispatch's read/write set, which
+  heap-indexed programs, the rule in this title, leave unknown) and `MTL4_COMPILER` (Metal 4 compiler and archive: a
+  rewrite of the pipeline cache; load times, not frame time).
+
+**A/B of the ports** (13 Dec, two alternating pairs, launcher defaults both sides, no GPU_TIMES; runs 1738/1745 and
+1756/1803; on = `REQ_TPG=1 FWD_PROGRESS=weak CONTENTION_RELIEF=none DIRECT_INDIRECT_COMPUTE=3 PAIRED_WAVES=1`):
+off 41.4 / 42.2 ms GPU, 22.8 / 20.8 fps; on 42.0 / 40.7 ms, 20.9 / 22.3 fps. The pairs disagree, inside the noise; no
+GPU errors, no hangs, picture normal. Not made defaults: all stay off.
+
+## M5 package (13 Dec 2026): desktop launcher defaults
+
+`WINMAC_METAL_SERIAL_COMPUTE=direct`, `WINMAC_METAL_TBDR=1`, `WINMAC_METAL_TEXTURE_BARRIERS=1`, `WINMAC_LINK_MESH_OVER=0`
+(every mesh/pixel pair linked, outputs the pixel shader never reads left out), measured together: two alternating pairs
+without GPU_TIMES (runs 1607-1628), GPU 43.0 / 43.0 -> 42.2 / 41.7 ms, fps 21.2 / 22.0 -> 22.7 / 22.7, no GPU errors,
+picture checked by the user. `DIRECT_INDIRECT_COMPUTE=2` on top was 11 ms slower (runs 1710/1717).
+
+Findings behind the next steps: `WINMAC_METAL_GPU_TIMES=2` per-program times include waiting (3811b073: 30 µs alone in
+the harness, 870 µs a dispatch in the log); `LOOSE_MATH` on the next seven top programs gave 0-5.5 % offline, so shader
+ALU work is not the M5's limit here; the `GPU_TIMES=4` timeline (run 1635) shows submissions where most encoders are
+indirect dispatches that run no groups (446 of 578), with gaps of ~1.8 ms around them.

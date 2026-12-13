@@ -78,6 +78,8 @@ fn set(o: &mut Options, name: &str, on: bool) -> bool {
         "bool_hoist" => &mut o.bool_hoist,
         "handle_local" => &mut o.handle_local,
         "loose_math" => &mut o.loose_math,
+        "guard_branches" => &mut o.guard_branches,
+        "paired_waves" => &mut o.paired_waves,
         "no_read_marks" => &mut o.no_read_marks,
         "no_write_marks" => &mut o.no_write_marks,
         "host_read_marks" => &mut o.host_read_marks,

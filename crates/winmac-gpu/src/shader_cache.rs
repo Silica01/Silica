@@ -711,6 +711,23 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    // And the console's wave64 lanes paired in one host thread (`WINMAC_PAIRED_WAVES=1`); off, nothing.
+    let key = if options.paired_waves {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"paired waves");
+        if let Some(max_vgprs) = std::env::var("WINMAC_PAIRED_MAX_VGPRS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|&v| v != 64)
+        {
+            h.update(b"max vgprs");
+            h.update(&max_vgprs.to_le_bytes());
+        }
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     if key == *build {
         return build;
     }
@@ -802,6 +819,10 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         halves_order: crate::mac_switches::halves_order(),
         shader_clean: crate::mac_switches::shader_clean(),
         halves_coalesce: crate::mac_switches::halves_coalesce(),
+        // Guarded work behind branches (`bitcode/opt/guards.rs`): no gain through the converter
+        // (13 Dec, TRANSLATOR_PLAN.md "Guard branches"), so never on in the game.
+        guard_branches: false,
+        paired_waves: crate::mac_switches::paired_waves(),
         fast_math: crate::mac_switches::fast_math(),
         limit_exits: crate::mac_switches::limit_exits(),
         native_f16: crate::mac_switches::native_f16(),

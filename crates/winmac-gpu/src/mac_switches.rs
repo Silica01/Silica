@@ -349,6 +349,23 @@ pub(crate) fn whole_wave() -> bool {
     })
 }
 
+/// Whether multi-wave64 compute programs run each 64-lane console wave in one 32-thread host SIMD group,
+/// each host thread executing console lanes `n` and `n + 32` (`winmac_shader::emit::Options::paired_waves`,
+/// after the srt54558 MacBox GDK fork's `MACBOX_PAIRED_WAVES`): `WINMAC_PAIRED_WAVES=1`. Exact, with no group
+/// barriers or shared-memory hand-overs between the halves. Off unless set.
+pub(crate) fn paired_waves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_PAIRED_WAVES");
+        if on {
+            tracing::info!(
+                "WINMAC_PAIRED_WAVES=1: multi-wave64 compute programs pair console lanes n and n+32 in one 32-lane host wave"
+            );
+        }
+        on
+    })
+}
+
 /// Whether the program `container` keeps the LDS part of
 /// `WINMAC_HALVES_WHOLE_WAVE=1` (the walk opening the code round unsynced
 /// one-wave LDS, which barriers then order):

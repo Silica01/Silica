@@ -11,8 +11,9 @@
 #   tools/direct-p0/harness.sh OUT               builds the harness (x86_64: the converter D3DMetal
 #                                                ships is x86_64 only; Metal runs the same under Rosetta)
 #   OUT <c.rs.dxil> <d.metal | d.rs.dxil> <slots.jsonl> <fields.jsonl> [key=value ...]
-#       samplers=<jsonl> (samplers.py of the program's .host.txt; required when it samples), tg=XxY (its
-#       thread group, default 8x4), zero=UD:OFF (that raw buffer all zero), tile=WxH (pixels a tile-list entry covers, one group each; default
+#       samplers=<jsonl> (samplers.py of the program's .host.txt; required when it samples), tg=XxY[xZ] (its
+#       thread group, default 8x4), tg2=XxYxZ (the second program's, when it differs: paired waves halve
+#       it), zero=UD:OFF (that raw buffer all zero), tile=WxH (pixels a tile-list entry covers, one group each; default
 #       the group size), set=UD:OFF:DWORD=FLOAT (a raw-buffer dword), grid=WxH (pixels, default 1120x624), reps=N (timed rounds, default 15), batch=N (dispatches per
 #       command buffer, default 8), int=N (value of integer fields, default 0), seed=N, msc=<dylib>,
 #       fast=0|1 (direct MSL compiled with fast math; default 0), only=conv|direct|same (same: conv twice,
@@ -148,7 +149,7 @@ int main(int argc, char **argv)
 {
     @autoreleasepool {
         if (argc < 5) { fprintf(stderr, "usage: harness c.rs.dxil d.metal slots.jsonl fields.jsonl [key=value]\n"); return 2; }
-        int gw = 1120, gh = 624, reps = 15, batch = 8, intval = 0, fast = 0, tx = 8, ty = 4, kx = 0, ky = 0;
+        int gw = 1120, gh = 624, reps = 15, batch = 8, intval = 0, fast = 0, tx = 8, ty = 4, tz = 1, kx = 0, ky = 0, tx2 = 0, ty2 = 0, tz2 = 0;
         const char *msc = NULL, *only = "", *samplers_path = NULL;
         for (int i = 5; i < argc; i++) {
             if (!strncmp(argv[i], "grid=", 5)) sscanf(argv[i] + 5, "%dx%d", &gw, &gh);
@@ -162,7 +163,8 @@ int main(int argc, char **argv)
             else if (!strncmp(argv[i], "flat=", 5)) flat = atoi(argv[i] + 5);
             else if (!strncmp(argv[i], "flatkind=", 9)) flatkind = atoi(argv[i] + 9);
             else if (!strncmp(argv[i], "samplers=", 9)) samplers_path = argv[i] + 9;
-            else if (!strncmp(argv[i], "tg=", 3)) sscanf(argv[i] + 3, "%dx%d", &tx, &ty);
+            else if (!strncmp(argv[i], "tg=", 3)) sscanf(argv[i] + 3, "%dx%dx%d", &tx, &ty, &tz);
+            else if (!strncmp(argv[i], "tg2=", 4)) sscanf(argv[i] + 4, "%dx%dx%d", &tx2, &ty2, &tz2);
             else if (!strncmp(argv[i], "tile=", 5)) sscanf(argv[i] + 5, "%dx%d", &kx, &ky);
         }
         if (!kx) { kx = tx; ky = ty; }  // a tile is one thread group unless tile= says otherwise
@@ -261,6 +263,13 @@ int main(int argc, char **argv)
                 x->va = b.gpuAddress;
                 x->meta = bytes & 0xffffffff;
                 [keep addObject:b];
+            } else if (kind == 0x100B || kind == 0x100C) {
+                // A writable raw or structured buffer: an output, zero at the start of each run.
+                const size_t bytes = 4 << 20;
+                id<MTLBuffer> b = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+                x->va = b.gpuAddress;
+                x->meta = bytes & 0xffffffff;
+                [outbufs addObject:b];
             } else if (kind == 0x100A) {
                 // A writable typed buffer (integer view, as the program's stride entry says): an output, compared
                 // after the textures.
@@ -350,7 +359,7 @@ int main(int argc, char **argv)
             [enc useResource:strides usage:MTLResourceUsageRead];
             for (id<MTLBuffer> b in outbufs) [enc useResource:b usage:MTLResourceUsageRead | MTLResourceUsageWrite];
             for (id<MTLTexture> t in outs) [enc useResource:t usage:MTLResourceUsageRead | MTLResourceUsageWrite];
-            for (int i = 0; i < n; i++) [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(tx, ty, 1)];
+            for (int i = 0; i < n; i++) [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:(p == pd && tx2 ? MTLSizeMake(tx2, ty2 ? ty2 : 1, tz2 ? tz2 : 1) : MTLSizeMake(tx, ty, tz))];
             [enc endEncoding];
         };
         // Outputs of one run, every RW texture's bytes.
@@ -363,6 +372,7 @@ int main(int argc, char **argv)
                      bytesPerRow:t.width * 8 bytesPerImage:t.width * t.height * 8];
                 free(z);
             }
+            for (id<MTLBuffer> b in outbufs) memset(b.contents, 0, b.length);
             for (NSArray *oi in outinit) {
                 id<MTLBuffer> b = oi[0];
                 int tw = [oi[1] intValue], th = [oi[2] intValue];

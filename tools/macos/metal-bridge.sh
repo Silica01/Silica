@@ -4001,6 +4001,74 @@ static id<MTLFunction> direct_msl(u64 dxil, u64 len)
     return f;
 }
 
+// Pipeline hints (after the srt54558 MacBox GDK fork's MACBOX_METAL_REQ_TPG / FWD_PROGRESS / CONTENTION_RELIEF; each off
+// unless set). WINMAC_METAL_REQ_TPG=1: compute and mesh pipelines are made with their thread group's size as
+// `requiredThreadsPerThreadgroup` / `requiredThreadsPerMeshThreadgroup` (macOS 26+), so the compiler can plan registers
+// for exactly that size. WINMAC_METAL_FWD_PROGRESS=weak|simd (1|2) and WINMAC_METAL_CONTENTION_RELIEF=none (1): the
+// compute pipeline's `forwardProgressUsage` and `contentionRelief` hints (macOS 27+). Set where the SDK and the OS have
+// the property (`respondsToSelector:`), so an older system leaves them out.
+static int req_tpg_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_METAL_REQ_TPG");
+        on = e && atoi(e) > 0;
+        if (on) fprintf(stderr, "winmac_metal: pipelines made with their required thread group size (WINMAC_METAL_REQ_TPG=1)\n");
+    }
+    return on;
+}
+
+static int fwd_progress_mode(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("WINMAC_METAL_FWD_PROGRESS");
+        mode = !e || !e[0] ? 0 : (!strcmp(e, "1") || !strcasecmp(e, "weak")) ? 1 : (!strcmp(e, "2") || !strcasecmp(e, "simd")) ? 2 : 0;
+        if (mode) fprintf(stderr, "winmac_metal: compute pipelines with forward-progress usage %d (WINMAC_METAL_FWD_PROGRESS)\n", mode);
+    }
+    return mode;
+}
+
+static int contention_relief_mode(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("WINMAC_METAL_CONTENTION_RELIEF");
+        mode = e && (!strcmp(e, "1") || !strcasecmp(e, "none")) ? 1 : 0;
+        if (mode) fprintf(stderr, "winmac_metal: compute pipelines with contention relief %d (WINMAC_METAL_CONTENTION_RELIEF)\n", mode);
+    }
+    return mode;
+}
+
+static int compute_hints_on(void)
+{
+    return req_tpg_on() || fwd_progress_mode() || contention_relief_mode();
+}
+
+static void apply_compute_hints(MTLComputePipelineDescriptor *desc, u64 tx, u64 ty, u64 tz)
+{
+    if (!desc) return;
+    if (req_tpg_on() && tx && ty && tz && tx * ty * tz <= 1024 && [desc respondsToSelector:@selector(setRequiredThreadsPerThreadgroup:)]) {
+        MTLSize sz = MTLSizeMake((NSUInteger)tx, (NSUInteger)ty, (NSUInteger)tz);
+        ((void (*)(id, SEL, MTLSize))objc_msgSend)(desc, @selector(setRequiredThreadsPerThreadgroup:), sz);
+    }
+    int fwd = fwd_progress_mode();
+    if (fwd && [desc respondsToSelector:@selector(setForwardProgressUsage:)])
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(desc, @selector(setForwardProgressUsage:), (NSInteger)fwd);
+    int cr = contention_relief_mode();
+    if (cr && [desc respondsToSelector:@selector(setContentionRelief:)])
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(desc, @selector(setContentionRelief:), (NSInteger)cr);
+}
+
+static void apply_mesh_hints(MTLMeshRenderPipelineDescriptor *desc, const u64 *t)
+{
+    if (!desc || !req_tpg_on() || !t[0] || !t[1] || !t[2] || t[0] * t[1] * t[2] > 1024) return;
+    if ([desc respondsToSelector:@selector(setRequiredThreadsPerMeshThreadgroup:)]) {
+        MTLSize sz = MTLSizeMake((NSUInteger)t[0], (NSUInteger)t[1], (NSUInteger)t[2]);
+        ((void (*)(id, SEL, MTLSize))objc_msgSend)(desc, @selector(setRequiredThreadsPerMeshThreadgroup:), sz);
+    }
+}
+
 static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
@@ -4034,6 +4102,7 @@ static NTSTATUS make_pipeline(void *p)
             MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
             cd.computeFunction = function;
             if (immutable_args() >= 1) cd.buffers[2].mutability = MTLMutabilityImmutable;
+            apply_compute_hints(cd, a->threads_x, a->threads_y, a->threads_z);
             cd.binaryArchives = @[binary_archive];
             pthread_rwlock_rdlock(&archive_lock);
             pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
@@ -4050,10 +4119,11 @@ static NTSTATUS make_pipeline(void *p)
                     mark_archive_dirty();
                 }
             }
-        } else if (immutable_args() >= 1) {
+        } else if (immutable_args() >= 1 || compute_hints_on()) {
             MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
             cd.computeFunction = function;
-            cd.buffers[2].mutability = MTLMutabilityImmutable;
+            if (immutable_args() >= 1) cd.buffers[2].mutability = MTLMutabilityImmutable;
+            apply_compute_hints(cd, a->threads_x, a->threads_y, a->threads_z);
             pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
             RETRY_COMPILE("compute", pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error]);
         } else {
@@ -4230,6 +4300,7 @@ static NTSTATUS make_graphics(void *p)
                 MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
                 d.meshFunction = first;
                 d.fragmentFunction = fragment;
+                apply_mesh_hints(d, a->threads);
                 if (immutable_args() >= 2) {
                     d.meshBuffers[2].mutability = MTLMutabilityImmutable;
                     d.fragmentBuffers[2].mutability = MTLMutabilityImmutable;
@@ -6322,6 +6393,8 @@ static NTSTATUS submit(void *p)
         // dispatch of one record and no count buffer runs from the title's own arguments, with no clamp dispatch
         // ahead of it and no encoder ended for one. `1`: always. `2`: the encoder is ended first (a fence) where
         // work of this encoder may have written the arguments: after a barrier, or where the pipeline changes.
+        // `3` (after the srt54558 MacBox GDK fork, its default there): only after a barrier the title asked for
+        // (13 Dec: `2` with SERIAL_COMPUTE=direct was 11 ms slower a frame, from its splits at pipeline changes).
         // The clamp it leaves out caps a record's groups; a title's record of garbage is the GPU's to run.
         static int direct_ind_c = -1;
         if (direct_ind_c < 0) {
@@ -6595,7 +6668,9 @@ static NTSTATUS submit(void *p)
                     COMPUTE
                     int direct = direct_ind_c > 0 && o[5] == 0 && records == 1 && o[1];
                     if (direct) {
-                        if (direct_ind_c == 2 && compute_wrote_since_enc && (ind_c_saw_barrier || (cur_cpipe && cur_cpipe != o[8]))) {
+                        if (compute_wrote_since_enc
+                            && ((direct_ind_c == 2 && (ind_c_saw_barrier || (cur_cpipe && cur_cpipe != o[8])))
+                                || (direct_ind_c == 3 && ind_c_saw_barrier))) {
                             END_COMPUTE
                             COMPUTE
                             atomic_fetch_add(&ind_direct_splits, 1);

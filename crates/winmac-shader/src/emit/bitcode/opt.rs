@@ -42,6 +42,7 @@
 use std::collections::HashMap;
 
 mod barriers;
+mod guards;
 #[cfg(test)]
 pub(crate) mod check;
 
@@ -70,6 +71,9 @@ pub const ALL: u32 = MODULE;
 /// one of [`ALL`]: asked for by its own switch, and kept apart from the
 /// clean-up's checks.
 pub const BARRIERS: u32 = 32;
+/// Mac: guarded work behind a branch on its guard instead of thrown away by a select
+/// ([`guards`], `emit::Options::guard_branches`). Not one of [`ALL`]: asked for by its own switch.
+pub const GUARDS: u32 = 128;
 
 /// [`BARRIERS`]: modules it changed and barriers it left out, in this
 /// process.
@@ -1992,5 +1996,33 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    /// [`GUARDS`]: work whose result only selects of one guard keep moves behind a branch on
+    /// it, one branch for selects in a row; the module stays SSA and does the same.
+    #[test]
+    fn guarded_work_moves_behind_its_guard() {
+        let Kit {
+            mut m,
+            b,
+            pure,
+            reads,
+            writes,
+        } = kit();
+        let (one, two) = (m.i32(1), m.i32(2));
+        let x = m.call(b, reads, vec![one, two]);
+        let c = m.cmp(b, pred::IULT, x, two);
+        let work = m.call(b, pure, vec![x, one]);
+        let more = m.bin(b, Bin::Add, work, two);
+        let r = m.select(b, c, more, x);
+        let r2 = m.select(b, c, work, one);
+        m.call(b, writes, vec![r, r2]);
+        m.terminate(b, Term::Ret);
+        let before: Vec<_> = check::SEEDS.iter().map(|&s| check::run(&m, s)).collect();
+        assert_eq!(m.guard_branches(), (1, 2), "one branch, the call and the add behind it");
+        check::ssa(&m).unwrap();
+        let after: Vec<_> = check::SEEDS.iter().map(|&s| check::run(&m, s)).collect();
+        assert_eq!(before, after);
+        m.write();
     }
 }

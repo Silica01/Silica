@@ -19,7 +19,7 @@ pub(crate) struct CleanScope(u32);
 
 impl CleanScope {
     pub(crate) fn new(passes: u32) -> Self {
-        CleanScope(CLEAN.with(|c| c.replace(passes & (opt::MODULE | opt::BARRIERS))))
+        CleanScope(CLEAN.with(|c| c.replace(passes & (opt::MODULE | opt::BARRIERS | opt::GUARDS))))
     }
 }
 
@@ -734,6 +734,14 @@ impl Shader {
             .then(|| opt::check::before(&self.m));
         if passes != 0 {
             self.m.optimise(passes);
+        }
+        // Mac (`Options::guard_branches`): guarded work behind branches, after the clean-up
+        // (whose checks compare the module before and after it alone).
+        if self.clean & opt::GUARDS != 0 {
+            let (branches, moved) = self.m.guard_branches();
+            if std::env::var_os("WINMAC_GUARD_STATS").is_some() {
+                eprintln!("guard branches: {branches} branches, {moved} instructions moved");
+            }
         }
         // The flags of what lowering made, as the module writes it: what only
         // unread values or never-taken edges used is not written.

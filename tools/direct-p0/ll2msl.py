@@ -30,6 +30,7 @@ sys.path.insert(0, __import__('os').path.dirname(__file__))
 from llparse import parse  # noqa: E402
 
 FMA = '--fma' in sys.argv
+GUARDS = '--guards' in sys.argv
 STUB = next((tuple(map(int, a[7:].split('-'))) for a in sys.argv if a.startswith('--stub=')), None)
 
 TYPES = {'i1': 'bool', 'i8': 'uchar', 'i16': 'ushort', 'i32': 'uint', 'i64': 'ulong', 'half': 'half',
@@ -684,6 +685,150 @@ class Translator:
             return None
         return merge
 
+    # ---- guarded runs as branches (--guards) ---------------------------------------------------
+    PURE_OPS = {'bitcast', 'add', 'sub', 'mul', 'and', 'or', 'xor', 'shl', 'lshr', 'ashr', 'udiv', 'urem', 'fadd',
+                'fsub', 'fmul', 'fdiv', 'fneg', 'icmp', 'fcmp', 'select', 'zext', 'sext', 'trunc', 'sitofp', 'uitofp',
+                'fptosi', 'fptoui', 'fpext', 'fptrunc', 'extractvalue'}
+    PURE_CALLS = {'dx.op.unary.f32', 'dx.op.binary.f32', 'dx.op.tertiary.f32', 'dx.op.unaryBits.i32',
+                  'dx.op.legacyF16ToF32', 'dx.op.cbufferLoadLegacy.i32', 'dx.op.sampleLevel.f32',
+                  'dx.op.sampleCmpLevelZero.f32', 'dx.op.textureGather.f32'}
+    READS = {'dx.op.textureLoad.f32', 'dx.op.bufferLoad.f32', 'dx.op.bufferLoad.i32', 'dx.op.rawBufferLoad.f32'}
+
+    def uses(self):
+        """Every SSA value's using instructions (text), phis and terminators included."""
+        u = {}
+        for b in self.blocks:
+            for s in b.insts + ([b.term] if b.term else []):
+                m = re.match(r'(%\d+) = ', s)
+                for v in re.findall(r'%\d+', s[m.end():] if m else s):
+                    u.setdefault(v, []).append(s)
+        return u
+
+    def pure(self, s):
+        """Whether instruction s may run later, or not at all, without changing anything else: no memory
+        written or read that the program writes, no lane exchange, no barrier."""
+        m = re.match(r'%\d+ = (\w+)', s)
+        if not m:
+            return False
+        op = m.group(1)
+        if op in self.PURE_OPS:
+            return True
+        if op == 'getelementptr':
+            return '@code' in s
+        if op == 'load':
+            return 'addrspace(3)' not in s and self.ptrs_code(s)
+        if op != 'call':
+            return False
+        fn = re.search(r'@([\w.]+)\(', s).group(1)
+        if fn in self.PURE_CALLS:
+            return True
+        if fn in self.READS:
+            h = re.search(r'%dx.types.Handle (%\d+)', s).group(1)
+            hv = val(h)
+            if self.handles.get(hv, ('',))[0] == 'bind':
+                return True
+            return not self.kinds.get(hv, (0x1000,))[0] & 0x1000
+        return False
+
+    def ptrs_code(self, s):
+        m = re.search(r'i32\* (%\d+)', s)
+        return bool(m) and self.ptrs.get(val(m.group(1))) == 'code_'
+
+    def guarded(self, b, uses):
+        """Block b's lines with every pure instruction whose results only reach `select g, x, old` (as x)
+        moved into `if (g)`: lanes with g clear skip it (they kept `old`). The selects of one guard in a row
+        become `x = old;` and, in one `if (g) { ... }`, the moved work and `x = new;`."""
+        insts = b.insts
+        dest = {}
+        for i, s in enumerate(insts):
+            m = re.match(r'(%\d+) = ', s)
+            if m:
+                dest[m.group(1)] = i
+        sel = {}  # select index -> (guard, true value, false value)
+        for i, s in enumerate(insts):
+            m = re.match(r'(%\d+) = select i1 (%\d+), \S+ ([^,]+), \S+ (.+)$', s)
+            if m:
+                sel[i] = (m.group(2), m.group(3).strip(), m.group(4).strip())
+        guard = {}  # instruction index -> guard it serves
+        changed = True
+        while changed:
+            changed = False
+            for i in range(len(insts) - 1, -1, -1):
+                s = insts[i]
+                m = re.match(r'(%\d+) = ', s)
+                if not m or i in guard or not self.pure(s):
+                    continue
+                v = m.group(1)
+                gs = set()
+                ok = bool(uses.get(v))
+                for u in uses.get(v, []):
+                    j = insts.index(u) if u in insts else -1
+                    if j < 0:
+                        ok = False
+                        break
+                    if j in sel and sel[j][1] == v and sel[j][2] != v and sel[j][0] != v:
+                        gs.add(sel[j][0])
+                    elif j in guard:
+                        gs.add(guard[j])
+                    else:
+                        ok = False
+                        break
+                if ok and len(gs) == 1:
+                    g = gs.pop()
+                    if dest.get(g, -1) < i:  # the guard is known where the work stood
+                        guard[i] = g
+                        changed = True
+        lines_of = {}
+        for i, s in enumerate(insts):
+            o = Out()
+            o.depth = 0
+            self.inst(s, o)
+            lines_of[i] = o.lines
+        out, done = [], set()
+        group = None  # (guard, before lines, inside lines)
+
+        def chain(i, acc):
+            if i in done or i not in guard:
+                return
+            done.add(i)
+            m = re.match(r'%\d+ = (.*)$', insts[i])
+            for v in re.findall(r'%\d+', m.group(1)):
+                if v in dest:
+                    chain(dest[v], acc)
+            acc.extend(lines_of[i])
+
+        def flush():
+            nonlocal group
+            if group:
+                g, pre, ins = group
+                out.extend(pre)
+                out.append(f'if ({val(g)}) {{')
+                out.extend('    ' + line for line in ins)
+                out.append('}')
+                group = None
+
+        for i, s in enumerate(insts):
+            if i in guard:
+                continue
+            if i in sel and dest.get(sel[i][1], -1) in guard and guard[dest[sel[i][1]]] == sel[i][0]:
+                g, t, f = sel[i]
+                x = val(re.match(r'(%\d+) = ', s).group(1))
+                acc = []
+                chain(dest[t], acc)
+                if group and group[0] != g:
+                    flush()
+                if not group:
+                    group = (g, [], [])
+                group[1].append(f'{x} = {val(f)};')
+                group[2].extend(acc)
+                group[2].append(f'{x} = {val(t)};')
+                continue
+            flush()
+            out.extend(lines_of[i])
+        flush()
+        self.moved = getattr(self, 'moved', 0) + len(guard)
+        return out
+
     # ---- whole program ------------------------------------------------------------------------
     def run(self):
         self.analyse()
@@ -693,7 +838,11 @@ class Translator:
             for s in b.insts:
                 self.inst(s, o)
         self.collect = False
+        uses = self.uses()
         for b in self.blocks:
+            if GUARDS:
+                self.body[b.name] = self.guarded(b, uses)
+                continue
             o = Out()
             o.depth = 0
             for s in b.insts:
@@ -776,7 +925,8 @@ def main():
                               alts=''.join(f'    constant ERaw* heap_alt{k} = heap + {k}u * zero;\n' for k in range(1, t.alts + 1))))
         f.write('\n'.join(decl_lines) + '\n')
         f.write('\n'.join(body) + '\n}\n')
-    print(f'{len(t.blocks)} blocks, {len(t.loops)} loops, {len(body)} lines')
+    print(f'{len(t.blocks)} blocks, {len(t.loops)} loops, {len(body)} lines' +
+          (f', {getattr(t, "moved", 0)} instructions moved under their guards' if GUARDS else ''))
 
 
 if __name__ == '__main__':

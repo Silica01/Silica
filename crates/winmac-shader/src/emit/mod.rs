@@ -1008,6 +1008,9 @@ pub struct Options {
     /// consecutive hand-overs across the halves of a console wave share one
     /// group barrier (`bitcode/opt/barriers.rs`). The shader cache keys on it.
     pub halves_coalesce: bool,
+    /// Mac (`WINMAC_GUARD_BRANCHES`): work whose result only a lane-guarded select keeps runs
+    /// behind a branch on the guard (`bitcode/opt/guards.rs`). Exact. The shader cache keys on it.
+    pub guard_branches: bool,
     /// Exact shortcuts in the float lowering (`lower::fast_math`): a
     /// minimum or maximum of one value twice, or with a constant that is no
     /// zero after the flush, leaves out the fix-up for zeros of opposite
@@ -1110,6 +1113,13 @@ pub struct Options {
     /// [`VIEW_READS_VERIFY`], so the host can count reads it did not work
     /// out. The shader cache keys on it.
     pub read_marks_verify: bool,
+    /// Multi-wave64 compute shaders on a 32-lane host (`host_wave32`): run
+    /// each 64-lane console wave in one 32-thread host SIMD group, with each
+    /// host thread executing console lanes `n` and `n + 32` (`lower::paired`).
+    /// Makes cross-half ballots, lane reads, reductions and intra-wave LDS
+    /// exact with zero threadgroup barriers or shared-memory hand-overs.
+    /// The shader cache keys on it.
+    pub paired_waves: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1525,7 +1535,8 @@ fn emit_pruned(
     // Mac (`Options::shader_clean`): the modules made from here on get the
     // clean-up passes.
     let coalesce = if options.halves_coalesce { bitcode::opt::BARRIERS } else { 0 };
-    let _clean = shader::CleanScope::new(options.shader_clean | coalesce);
+    let guards = if options.guard_branches { bitcode::opt::GUARDS } else { 0 };
+    let _clean = shader::CleanScope::new(options.shader_clean | coalesce | guards);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     if keep.is_none() {
