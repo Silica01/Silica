@@ -49,6 +49,10 @@ pub(crate) struct Report {
     pub cut: bool,
     /// The bitcode's length and hash, to find the report of a container.
     pub bitcode: (usize, u64),
+    /// A hash of the effects of the module after the passes on every input
+    /// of [`SEEDS`]: two translations of one program that do the same have
+    /// the same.
+    pub effects: u64,
 }
 
 thread_local! {
@@ -107,8 +111,10 @@ pub(crate) fn after(m: &Module, before: Before, bitcode: &[u8], strict: bool) {
         bitcode: (bitcode.len(), fnv(bitcode)),
         ..Report::default()
     };
+    let mut effects = String::new();
     for (n, (&seed, (want, cut))) in SEEDS.iter().zip(&before.runs).enumerate() {
         let (got, cut_after) = run(m, seed);
+        effects.push_str(&format!("{got:?}{cut_after}"));
         report.cut |= *cut || cut_after;
         if &got != want || *cut != cut_after {
             let at = want
@@ -126,6 +132,7 @@ pub(crate) fn after(m: &Module, before: Before, bitcode: &[u8], strict: bool) {
             break;
         }
     }
+    report.effects = fnv(effects.as_bytes());
     if strict {
         assert!(
             report.differs.is_none(),

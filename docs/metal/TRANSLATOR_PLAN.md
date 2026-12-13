@@ -1,0 +1,204 @@
+# Translator GPU cost plan (12 Dec 2026)
+
+## Goal
+
+Make the translated game shaders cheaper on the GPU without changing the picture. After fullscreen, 60 Hz and
+NATIVE_F16, the GPU spends about 35.6 ms per frame (A/B runs 1345–1359). Most of that time is the title's own
+translated programs: in run 0245 compute was 29.4 ms per frame across 503 programs, and render was 15.2 ms.
+
+## What the counter trace showed
+
+The trace is `Metal System Trace` with the `winmac` template (Performance Limiters), 5 s in free play.
+
+| Counter | Mean | Reading |
+|---|---|---|
+| GPU bandwidth | 38 GB/s | Not memory-bound; the M5 does about 150. |
+| Texture read/write limiter | 12 % / 7 % | Not texture-bound. |
+| Integer and conditional limiter | 47 % | The largest ALU limiter. F32 is 22 % and F16 is 5 %. |
+| Instruction throughput | limiter 48 %, utilisation 18 % | Instructions are ready but wait. |
+| Compute shader launch limiter | 41 % | Many small threadgroups: 810 pipelines use 32 threads and 409 use 64. |
+| Stack L1 read bandwidth | 24 GB/s | More than buffer reads (16.5 GB/s). Apple's compiler spills registers. |
+| Total occupancy | 40 % | The occupancy manager's target was 55 %. |
+
+The translator emits no `alloca`. Stack traffic therefore comes from register spills in Apple's backend. Every
+register dword is an `i32` (`emit/lower.rs` header), and a value is bitcast for float math.
+
+## Where the integer work and the registers likely come from
+
+These are hypotheses that phase 0 has to confirm or reject.
+
+1. **Typed buffer loads with a dynamic format** (`emit/lower/buffer.rs::typed_buffer_load`). Each load becomes a
+   branch with two loads and phis, because the view's format is known only at run time.
+2. **Scalar (SALU) code run per lane.** Console address math, descriptor builds and loop counters run on Apple as
+   ordinary per-thread integer ops. If structurisation puts lane-dependent phis on scalar registers, the backend
+   loses uniformity and keeps one copy per lane, in registers.
+3. **Descriptors held live.** A buffer or image descriptor is 4–8 dwords. If the lowering keeps them as values
+   from their first load to their last use, they occupy registers across the whole program.
+4. **Wave64 and EXEC emulation** (`wave.rs`, `whole_wave`, `exchange`, lane masks). Ballots, cross-lane ops and
+   mask arithmetic are integer work that native code would not need.
+5. **Phis at joins.** Every register written on a path can get a phi at the join. In large programs this
+   lengthens live ranges and drives up register pressure.
+
+## Phase 0: measure before changing anything (1–2 sessions)
+
+1. **Per-program cost list.** Take the top 30 programs by GPU time from a `WINMAC_METAL_GPU_TIMES=2` run
+   (`shprof.py`). Check them against the Instruments shader timeline. The timeline can overstate cost that
+   overlaps with other work, as `ambient_gather` showed.
+2. **Static census per program**, a new tool modelled on `sp3dump`, over the DXIL the translator emits. Count
+   integer ops, float ops, branches, phis, typed dynamic-format loads, descriptor loads and wave-emulation ops,
+   and the peak number of live values (an estimate of register pressure).
+3. **Apple's view of the top programs.** Add `WINMAC_METAL_CAPTURE=<frame>`, which writes one frame through
+   `MTLCaptureManager` to a `.gputrace`. Xcode's GPU debugger shows per pipeline the registers, spills,
+   occupancy and instruction mix. This is the only way to see spills per shader.
+4. **Output:** a table in `SHADER_COST.md` with columns program | ms | int % | spills | cause (1–5). It decides the
+   order of phases 1–3.
+
+## Phase 0 results (12 Dec, runs 1418 and 1423)
+
+**Ranking** (`WINMAC_METAL_GPU_TIMES=2`, run 1418, 12 windows): compute is 26.3 ms per frame across 488
+programs. The top 10 take 7.6 ms and the top 30 take 12.6 ms. Order: 34fb51b8 (1.88 ms), 8bbcbda6 (1.32),
+776d835d (1.10), 922e1d0e (0.94), be6ce5d8 (0.54), 915ed81e (0.47), and then programs under 0.4 ms each.
+Translations of all 10,062 programs are in `target/shader-analysis/p0/`. The top 30 are disassembled there as
+`.dxil.ll` (not in git).
+
+**Census of the top 30** (`scratchpad/census.py`):
+
+- Integer ops are 34–46 % of instructions and float ops are about 13 %.
+- Bitcasts are about 30 % of the lines; they are free.
+- Estimated peak live values: 120–280 in the large programs. That matches the spills in the counter trace.
+
+**Where the integer ops come from:**
+
+- **The denormal flush** (`Lower::ftz`, five ops on the bits) is about **two thirds** of all integer ops,
+  weighted by GPU time.
+- The **±0 fix-up** of min and max (`max_min_flushed`) is about 10 %.
+- The flush is applied to the operands of min, max, med3, cube, `v_cvt_flr` and the output modifier.
+
+**The M5 itself, tested with Metal kernels** (`scratchpad/denorm*.m`, `zeros.m`), safe and fast math alike:
+
+- **These flush fp32 denormals to a zero of the same sign, on input and on output:** multiply, add, subtract,
+  FMA, divide, sqrt, rsqrt, exp2, floor, fract, saturate and the compares. That is exactly the console's rule
+  (read as zero, sign kept).
+- **These do not flush:** min, max, negate, abs and a value passed through. They keep the denormal bits.
+- min and max of +0 and −0 always give −0, so the ±0 fix-up stays necessary.
+
+**Where the flushed operands come from**, for the `0x7F800000` tests in the top 30, weighted by ms:
+
+| Source | Share |
+|---|---|
+| select (mostly the legacy multiply's `0 × x` select) | 34 % |
+| arithmetic result (fadd, fmul, FMA, ...) | 30 % |
+| load / texture | 13 % |
+| phi | 9 % |
+| constant | 8 % |
+| saturate | 3 % |
+| abs | 2 % |
+
+## Phase 1, first step: `WINMAC_HOST_FLUSH` (new, from phase 0)
+
+Mark as flushed (`note_flushed`) the result of every operation that the M5 flushes. Then `Lower::ftz` drops its
+five ops there:
+
+- arithmetic: fadd, fsub, fmul, fdiv, FMad, FMA;
+- unary ops: sqrt, rsqrt, exp, log, frc and the roundings;
+- a select whose arms are both flushed;
+- a phi whose incoming values are all flushed.
+
+This is **bit-exact on the M5**, as long as the path through Apple's IR converter keeps those operations as
+operations. One risk to test: the converter could turn `fsub -0, x` (our negate) into a plain `fneg`, which does
+not flush. So the first thing is a test from DXIL through the IR converter to the GPU, with denormal inputs, for
+every operation on the list.
+
+Expected: about 60–70 % of the flushes fall away. That is roughly 40 % of the integer ops and about 15 % of the
+instructions in the top programs. How much GPU time that saves only an A/B will show.
+
+**Still open from phase 0:** spills per shader. That needs a Xcode GPU capture (`WINMAC_METAL_CAPTURE`, not
+built yet) and a look at Xcode's pipeline statistics.
+
+## Steps 1–4 after the GPU capture (12 Dec, run 1651's counters)
+
+The capture of submits 5–6 named the costs: 34fb51b8 20 % of the ALU work (occupancy 24 %), be6ce5d8 15 % (252
+registers, the only spiller, stack traffic 101 GB/s), the integer share 62 % (be6ce5d8 73 %, f0c91b4d 76 %,
+bad01f53 86 %), the launch limiter at 59–92 %. Four steps were checked, offline with
+`crates/winmac-shader/examples/translate.rs` (the game's options, byte-identical to its translations) and Apple's
+converter (AIR counts):
+
+- **Lane booleans made once: `WINMAC_BOOL_HOIST` (steps 1 and 3).** Apple's AIR of be6ce5d8 held ~15.8k i1
+  instructions of 46.5k. Guards are few (958 of 11,622 instructions); the i1 code is the structurisation's
+  decision-diagram nodes, which `Lower::boolean` built again in every block that read them (the cache was per
+  block). With the switch a node is built once at the end of the block that defines its last atom
+  (`Bools::latest_born`) and read from there. AIR after the converter: be6ce5d8 44,199 → 41,729 instructions
+  (i1 11,068 → 8,682), bad01f53 8,709 → 7,115 (i1 2,215 → 1,397); 34fb51b8 unchanged. 365 sampled programs: all
+  convert, none grows, −0.6 % in total. `bool_hoist_tests.rs` (ignored, needs saved containers) runs 1,258 of the
+  title's programs with and without it through the clean-up checker's interpreter: the same effects, all in SSA.
+  Risk: values live longer; whether be6ce5d8's registers go up or down shows only on the GPU.
+- **34fb51b8 (step 2).** No threadgroup memory, 32 threads per group. 349 of its 433 float compares are the
+  legacy multiply's zero tests (214 `v_mul_legacy_f32`, 129 of them of two VGPRs). Those need both tests to stay
+  exact (the sign of zero, `0 × inf`); no cheaper exact form was found. A constant operand of size ≥ 1 would
+  allow `a × b + 0` (45 cases, about one instruction each): not worth it.
+- **Halves machinery (step 3).** In wave64 programs, turning off `halves_walk`, `halves_whole_wave` or
+  `halves_exchange` shrinks bad01f53 from 11,751 to 4,581 DXIL lines (be6ce5d8 52,418 → 42,295), but those make
+  the programs exact across the console wave's halves; they stay.
+- **Threadgroup merging (step 4).** A Metal microbenchmark on the M5 (`tg.m`: 140×156 groups of 8×4, as
+  34fb51b8, against 2, 4 and 8 of them per group, light to heavy register use) gave at most 1–4 % (0.1 ms on
+  34fb51b8). The launch limiter counter does not translate into time here: not worth the risk.
+
+## Phase 1: cheap, local changes (by phase 0's ranking)
+
+- **1a. Typed loads.** When a pipeline only ever sees one format class (float or integer), build it specialised:
+  one load, no branch. The format class joins the pipeline key, and the dynamic path stays as the fallback.
+  Before building, check how many programs and loads are affected.
+- **1b. Keep scalar code uniform.** Phis on scalar registers whose conditions are uniform get no lane condition.
+  Uniform values are formed from uniform sources (root data, group ID) so that Apple's compiler keeps them
+  scalar.
+- **1c. Rematerialise descriptors.** Load descriptors again near each use (cheap, cached reads) instead of
+  holding them live, but only in programs with spills in phase 0.
+
+## Phase 2: register pressure in the large programs
+
+- Emit phis only for registers that are actually written on a path and read later. Check this against
+  `live_edges`; part of it may already be done.
+- Shorten live ranges by moving loads to their first use. Recompute cheap values (constants, address offsets)
+  instead of keeping them live.
+- Goal: no stack traffic in the top 10 programs.
+
+## Phase 3: launch limiter and small dispatches (last, highest risk)
+
+- Run consecutive dispatches of the same pipeline with no dependency between them concurrently or merged.
+  `WINMAC_METAL_CONCURRENT_PIPES` already exists as a test switch.
+- Do not enlarge threadgroups: that changes the meaning of threadgroup memory, barriers and group IDs.
+
+## Rules for every change
+
+- Put each change behind its own `WINMAC_*` switch (`mac_switches.rs`), with a salt in the shader cache key
+  (`shader_cache.rs`). It stays off until its A/B is done.
+- Add a test in `crates/winmac-shader` next to the existing `*_tests.rs`. A change must not change what a
+  program computes, only how.
+- Measure with alternating A/B runs, 2× on and 2× off, 150 s each at the spawn (`abrun.sh`). The user then checks
+  the picture by eye.
+- Becomes a default only with the user's approval.
+
+## Expected gain
+
+Unknown until phase 0 is done. For a sense of scale: the top 10 programs took 9.0 ms per frame in run 0245. If
+phases 1–2 make them 20–30 % cheaper, that is about 2–3 ms. The integer and spill share suggests more is
+possible in single programs. Phase 0 also says where nothing can be gained.
+
+## `WINMAC_HANDLE_LOCAL` (13 Dec): built, slower, off
+
+Root-addressed descriptors made in each block that reads them (index from the entry block's root dword, add and
+shift per block) instead of once in the entry block (`Lower::handle`, `local_handles`, `local_index`). Offline:
+textual peak of live AIR values be6ce5d8 237 -> 195, 8bbcbda6 228 -> 197 (the 25/15 texture descriptors held
+through the program are gone), AIR +7 %. `bool_hoist_tests.rs` with `WINMAC_CHECK_OPTION=handle_local`: 629
+programs, same effects. In game, one pair measured after `pipelines_waiting` reached 0 (runs 0214/0221): on
+36.2 ms GPU / 26.7 fps, off 34.5 ms / 27.9 fps. Slower; off. Fewer live descriptors did not pay for the extra
+loads, so register pressure from descriptors is not the lever.
+
+## `WINMAC_LOOSE_MATH` (13 Dec): launcher default
+
+Per program (`shader_cache.rs` `loose_math_for`, `Options::loose_math`, `Mac::loose_math`): the legacy multiply
+as a plain multiply, `ftz` the identity, min/max without the signed-zero fix-up. Not exact. AIR: 8bbcbda6 and
+776d835d 9,304 -> 6,108, 940c2635 6,448 -> 4,902, be6ce5d8 and 922e1d0e -10 %. Two alternating pairs at the
+spawn, measured after `pipelines_waiting` reached 0: on 35.6 / 34.7 ms GPU, off 36.7 / 35.5 ms (about -1 ms),
+no GPU errors, picture checked by the user. Desktop launcher default for be6ce5d8, 8bbcbda6, 776d835d,
+922e1d0e, 940c2635.

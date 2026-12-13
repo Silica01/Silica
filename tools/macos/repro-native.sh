@@ -22,6 +22,12 @@ d WINMAC_METAL_MEMLOG 1
 # 1/15 s limit applies).
 d WINMAC_TIME_STEP_MAX ""
 d WINMAC_METAL_TEX_MIP_DROP 0
+# WINMAC_METAL_CAPTURE_AT=<present> captures one frame as a GPU trace for Xcode (the bridge's notes): Metal
+# allows a capture only with MTL_CAPTURE_ENABLED=1; the trace goes to the Desktop unless WINMAC_METAL_CAPTURE says.
+if [ -n "${WINMAC_METAL_CAPTURE_AT:-}" ]; then
+    export MTL_CAPTURE_ENABLED=1
+    d WINMAC_METAL_CAPTURE "$HOME/Desktop"
+fi
 cd "$REPO" || exit 1
 # WINMAC_CONSOLE=series-x plays the Series X profile (more memory and GPU load; not measured on 24 GB).
 exec bash tools/macos/play-main-mac.sh "$exe" --console "${WINMAC_CONSOLE:-series-s}" "$@"

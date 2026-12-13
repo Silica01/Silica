@@ -410,6 +410,11 @@ struct Lower<'a> {
     block: Vec<Option<usize>>,
     cur: usize,
     bools: Map<(usize, Bool), V>,
+    /// Lane booleans made at the end of the block that defines the last of
+    /// their atoms ([`Mac::bool_hoist`]): read by every block after it.
+    bools_hoisted: Map<Bool, V>,
+    /// IR block by reverse-postorder index.
+    by_rpo: Vec<usize>,
     lane_bits: Map<Value, V>,
     /// IR phi location by value.
     phi_at: Map<Value, (usize, usize)>,
@@ -448,6 +453,10 @@ struct Lower<'a> {
     /// term), by base value, byte offset, dword, offset register, sampler
     /// heap and properties ([`Lower::entry_address`]).
     entry_handles: Map<(EntryAddress, u8, bool, (u32, u32)), V>,
+    /// With [`Mac::handle_local`]: the same handles, made per block.
+    local_handles: Map<(usize, EntryAddress, u8, bool, (u32, u32)), V>,
+    /// Their heap indices, made in the entry block.
+    local_indices: Map<(EntryAddress, u8, bool, (u32, u32)), V>,
     /// Handles of descriptors chosen by control flow, made in their join
     /// block, by the choice (its `Debug` text), sampler heap and properties.
     join_handles: Map<(String, bool, (u32, u32)), V>,
@@ -1099,6 +1108,8 @@ impl<'a> Lower<'a> {
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: Map::default(),
+            bools_hoisted: Map::default(),
+            by_rpo: Vec::new(),
             lane_bits: Map::default(),
             phi_at,
             mask_phis: Map::default(),
@@ -1126,6 +1137,8 @@ impl<'a> Lower<'a> {
             waterfall_loads: x.res.waterfall.loads.iter().copied().collect(),
             handles: Map::default(),
             entry_handles: Map::default(),
+            local_handles: Map::default(),
+            local_indices: Map::default(),
             join_handles: Map::default(),
             edges: Map::default(),
             exported: vec![false; p.blocks.len()],
@@ -1835,6 +1848,7 @@ impl<'a> Lower<'a> {
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
+        self.by_rpo = order.clone();
         for (n, &b) in order.iter().enumerate() {
             self.block[b] = Some(if n == 0 {
                 self.s.entry
@@ -2990,6 +3004,10 @@ impl<'a> Lower<'a> {
     /// A 32-bit denormal as the console's float mode reads it: a zero of its
     /// sign, decided on the bits (the host's own denormal mode varies).
     fn ftz(&mut self, f: V) -> V {
+        // Mac, not exact (`Mac::loose_math`): the value as it is.
+        if self.x.mac.loose_math {
+            return f;
+        }
         if let Some(r) = self.ftz_known(f) {
             return r;
         }
@@ -3029,6 +3047,10 @@ impl<'a> Lower<'a> {
     fn max_min_flushed(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        // Mac, not exact (`Mac::loose_math`): either zero will do.
+        if self.x.mac.loose_math {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -3369,9 +3391,21 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        // Mac, not exact (`Mac::loose_math`): the plain product (`0 x inf` is
+        // then NaN, not 0).
+        if self.x.mac.loose_math {
+            return m;
+        }
         let exp = self.s.m.i32(0x7F80_0000);
         let izero = self.s.m.i32(0);
+        // Apple GPUs compare a denormal as zero themselves (`Mac::host_flush`,
+        // `lower::fast_math`, "Values the host flushed"): one float compare.
+        let host = self.x.mac.host_flush;
         let is_zero = |l: &mut Self, v: V| {
+            if host {
+                let fzero = l.s.m.f32(0);
+                return l.s.m.cmp(c, pred::OEQ, v, fzero);
+            }
             let bits = l.as_int(v);
             let e = l.s.m.bin(c, Bin::And, bits, exp);
             l.s.m.cmp(c, pred::EQ, e, izero)
@@ -3389,6 +3423,29 @@ impl<'a> Lower<'a> {
         if b == Bool::TRUE || b == Bool::FALSE {
             return Ok(self.s.m.bool(b == Bool::TRUE));
         }
+        if let Some(&v) = self.bools.get(&(at, b)) {
+            return Ok(v);
+        }
+        // Mac: made once at the end of the block that defines its last atom,
+        // where an earlier block than this one does (its end then dominates
+        // every block that can read the boolean).
+        if self.x.mac.bool_hoist {
+            if let Some(&v) = self.bools_hoisted.get(&b) {
+                return Ok(v);
+            }
+            let def = self.by_rpo.get(self.x.st.bools.latest_born(b)).copied();
+            if let Some(tail) = def.filter(|&d| d != self.cur_ir).and_then(|d| self.tail[d]) {
+                let v = self.boolean_at(b, tail)?;
+                self.bools_hoisted.insert(b, v);
+                return Ok(v);
+            }
+        }
+        self.boolean_at(b, at)
+    }
+
+    /// [`Lower::boolean`]'s node `b` made at `at` (its parts where they are
+    /// found or made).
+    fn boolean_at(&mut self, b: Bool, at: usize) -> Result<V, Why> {
         if let Some(&v) = self.bools.get(&(at, b)) {
             return Ok(v);
         }
@@ -6393,6 +6450,40 @@ impl<'a> Lower<'a> {
                 // (ActivateRays: 2,399 loads of one), and one handle made in
                 // the entry block serves them all.
                 let key = (address, *first, sampler, props);
+                // Made where it is read instead: short-lived, so not held in
+                // a register through the whole program.
+                if self.x.mac.handle_local {
+                    let local = (self.cur, address, *first, sampler, props);
+                    if let Some(&h) = self.local_handles.get(&local) {
+                        return Ok(h);
+                    }
+                    // The index (root data and the guard) once, in the entry
+                    // block as before: one register; the handle here.
+                    // Without a buffer guard the index is an add and a shift
+                    // of a root dword: made here too, so nothing per
+                    // descriptor stays live (`local_index`).
+                    let guarded = !sampler
+                        && (10..=12).contains(&(props.0 & 0xFF))
+                        && self.is_heap_direct(src);
+                    let index = if !guarded {
+                        self.local_index(address, *first, sampler)
+                    } else {
+                        match self.local_indices.get(&key) {
+                        Some(&i) => i,
+                        None => {
+                            let here = std::mem::replace(&mut self.cur, self.s.entry);
+                            let i = self.entry_heap_index(address, *first, sampler);
+                            let i = self.buffer_guard(src, i, sampler, props);
+                            self.cur = here;
+                            self.local_indices.insert(key, i);
+                            i
+                        }
+                        }
+                    };
+                    let h = self.s.heap_handle(self.cur, index, sampler, false, props);
+                    self.local_handles.insert(local, h);
+                    return Ok(h);
+                }
                 if let Some(&h) = self.entry_handles.get(&key) {
                     return Ok(h);
                 }
@@ -6637,6 +6728,25 @@ impl<'a> Lower<'a> {
         let addr = self.s.m.bin(entry, Bin::Add, base, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         self.s.m.bin(entry, Bin::LShr, addr, shift)
+    }
+
+    /// [`Lower::entry_heap_index`] in the current block, from the root
+    /// dword read in the entry block ([`Mac::handle_local`]).
+    fn local_index(&mut self, (param, offset): EntryAddress, first: u8, sampler: bool) -> V {
+        let base = match self.x.native.layout[param].root {
+            RootType::Table => {
+                let here = std::mem::replace(&mut self.cur, self.s.entry);
+                let b = self.user_dword(param, 0);
+                self.cur = here;
+                b
+            }
+            _ => self.s.m.i32(0),
+        };
+        let c = self.cur;
+        let k = self.s.m.i32(offset.wrapping_add(4 * u32::from(first)));
+        let addr = self.s.m.bin(c, Bin::Add, base, k);
+        let shift = self.s.m.i32(if sampler { 4 } else { 5 });
+        self.s.m.bin(c, Bin::LShr, addr, shift)
     }
 
     /// The heap index of a descriptor every lane shares, computed in the

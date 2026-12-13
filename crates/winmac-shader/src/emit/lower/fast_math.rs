@@ -60,6 +60,25 @@
 //! So `v_max3_f32` flushes its first result no more, nor does a minimum of
 //! a maximum (`min(max(x, 0), 1)` written as two instructions) or a
 //! median of a clamp.
+//!
+//! # Values the host flushed
+//!
+//! Mac ([`Mac::host_flush`], `emit::Options::host_flush`,
+//! `WINMAC_HOST_FLUSH=1`, with the fast flush). Apple GPUs read and write
+//! 32-bit denormals as zeros of their sign in their own arithmetic, the
+//! console's rule: measured on an M5, in Metal and through Apple's
+//! converter from DXIL (12 Dec 2026), for add, subtract, multiply, divide,
+//! `FMad`, square root, reciprocal square root, exponent, logarithm,
+//! fraction, the roundings and saturate; not for minimum, maximum, abs,
+//! negate or a value passed on. So the result of such an operation needs no
+//! flush ([`Module::host_flushed`](super::super::bitcode::Module::host_flushed)),
+//! nor does a select of two. Where an operand is ±0 or ±1 the converter may
+//! fold the operation away (`x * 1.0` came out as `x`, `-0 - x` as a
+//! negate, both keeping a denormal), so those still count as unknown.
+//!
+//! Its compares too read a denormal as a zero: `x == 0.0` holds for one,
+//! through Apple's converter as well. So the legacy multiply's zero test,
+//! on the exponent bits for the console's rule, is one float compare.
 
 use super::*;
 
@@ -106,6 +125,10 @@ impl Lower<'_> {
             return None;
         }
         if self.known.flushed.contains(&f) || self.known.from_int.contains(&f) {
+            return Some(f);
+        }
+        if self.x.mac.host_flush && self.s.m.host_flushed(f) {
+            self.known.flushed.insert(f);
             return Some(f);
         }
         let k = *self.known.consts.get(&f)?;

@@ -2639,6 +2639,11 @@ pub(crate) fn keep_all_mips(t: &MetalTexture) {
 }
 
 impl MetalTexture {
+    /// How many live descriptor-heap slots name it now (diagnostics).
+    pub(crate) fn live_slot_count(&self) -> usize {
+        self.live_slots.load(Ordering::Relaxed)
+    }
+
     /// Out of `TEXTURES`: a kept entry of a view of it is not used again.
     pub(crate) fn is_evicted(&self) -> bool {
         self.evicted.load(Ordering::Acquire)

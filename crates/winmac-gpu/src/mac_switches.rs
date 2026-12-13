@@ -260,6 +260,49 @@ pub(crate) fn fast_flush() -> bool {
     })
 }
 
+/// Whether, with [`fast_flush`], the results of operations Apple GPUs flush
+/// themselves (float arithmetic, square roots, roundings...) are not flushed
+/// again (`winmac_shader::emit::Options::host_flush`). Only with
+/// `WINMAC_HOST_FLUSH=1`. The same results, bit for bit, on Apple GPUs.
+pub(crate) fn host_flush() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_HOST_FLUSH").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_HOST_FLUSH=1: results the host flushed are not flushed again");
+        }
+        on
+    })
+}
+
+/// Whether descriptors at root-given addresses are made in the block that
+/// reads them (`winmac_shader::emit::Options::handle_local`). Only with
+/// `WINMAC_HANDLE_LOCAL=1`. The same results, bit for bit.
+pub(crate) fn handle_local() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_HANDLE_LOCAL").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_HANDLE_LOCAL=1: descriptors are made in the block that reads them");
+        }
+        on
+    })
+}
+
+/// Whether lane booleans are made once where their atoms are all defined
+/// (`winmac_shader::emit::Options::bool_hoist`). Only with
+/// `WINMAC_BOOL_HOIST=1`. The same results, bit for bit.
+pub(crate) fn bool_hoist() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_BOOL_HOIST").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_BOOL_HOIST=1: lane booleans are made once where their parts are defined");
+        }
+        on
+    })
+}
+
 /// Whether the analysis of values one per console wave in halves leaves out three
 /// lane-dependent inputs (`v_div_fmas`'s VCC, the inline sources 251-254
 /// and attributes, a MAC's accumulator and `v_swap_b32`'s other side;

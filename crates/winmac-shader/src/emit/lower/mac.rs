@@ -238,6 +238,8 @@ pub(crate) struct Mac {
     /// A compute program's groups take turns by frame ([`Lower::half_rate`],
     /// `emit::Options::half_rate`; 2: every group ends).
     pub half_rate: u8,
+    /// Not exact float rules for this program (`emit::Options::loose_math`).
+    pub loose_math: bool,
     /// In halves, three inputs that differ between lanes are not taken as
     /// one value per console wave ([`super::halves::lane_uniform`],
     /// `emit::Options::halves_uniform_strict`).
@@ -277,6 +279,16 @@ pub(crate) struct Mac {
     /// value clamped, a converted integer, a constant ([`super::fast_math`],
     /// "Values known flushed"; `emit::Options::fast_flush`).
     pub fast_flush: bool,
+    /// With [`Mac::fast_flush`]: the results of operations the host flushes
+    /// itself count as flushed ([`super::fast_math`], "Values the host
+    /// flushed"; `emit::Options::host_flush`).
+    pub host_flush: bool,
+    /// Lane booleans computed once where their atoms are all defined
+    /// (`Lower::boolean`; `emit::Options::bool_hoist`).
+    pub bool_hoist: bool,
+    /// Root-addressed descriptors made in the block that reads them, not in
+    /// the entry block (`Lower::handle`; `emit::Options::handle_local`).
+    pub handle_local: bool,
     /// With [`Parts::view_marks`](super::Parts): image reads of texture
     /// views taken from the heap set no read marks
     /// (`emit::Options::no_read_marks`; the module notes, "Read marks").

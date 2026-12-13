@@ -543,6 +543,15 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    // And float rules not kept (`WINMAC_LOOSE_MATH`); off, nothing.
+    let key = if options.loose_math {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"loose math");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And half the groups a frame (`WINMAC_HALF_RATE`); off, nothing.
     let key = if options.half_rate != 0 {
         let mut h = blake3::Hasher::new();
@@ -660,6 +669,35 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    // And no flush of results the host flushed (`WINMAC_HOST_FLUSH=1`, with
+    // the fast flush); off, nothing.
+    let key = if options.fast_flush && options.host_flush {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"host flush, legacy compare");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And lane booleans made once where their atoms are defined
+    // (`WINMAC_BOOL_HOIST=1`); off, nothing.
+    let key = if options.bool_hoist {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"bool hoist");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And descriptors made where they are read (`WINMAC_HANDLE_LOCAL=1`).
+    let key = if options.handle_local {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"handle local");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the marks left out or left to the host (mac, prep115:
     // `WINMAC_READ_MARKS=0|host|verify`, `WINMAC_WRITE_MARKS=0`); both
     // in the shader, as before, nothing.
@@ -756,6 +794,7 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         frame_seconds_at: None,
         // Per program (`host_shader_with`, `WINMAC_HALF_RATE`).
         half_rate: 0,
+        loose_math: false,
         // Only for the BVH builder's pipelines, which ask for it
         // (`crate::pipeline::builder`).
         thread_counts: false,
@@ -769,6 +808,9 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         halves_fast_first: crate::mac_switches::fast_first(),
         halves_exec_ballot: crate::mac_switches::exec_ballot(),
         fast_flush: crate::mac_switches::fast_flush(),
+        host_flush: crate::mac_switches::host_flush(),
+        bool_hoist: crate::mac_switches::bool_hoist(),
+        handle_local: crate::mac_switches::handle_local(),
         // mac (prep115): `WINMAC_READ_MARKS`, `WINMAC_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
         no_write_marks: !crate::marks::write_marks(),
@@ -829,6 +871,8 @@ pub(crate) fn host_shader_with(
     }
     // Half the groups a frame (mac, only the programs listed).
     options.half_rate = half_rate_for(container);
+    // Float rules not kept (mac, only the programs listed).
+    options.loose_math = loose_math_for(container);
     let translate =
         |c: &[u8]| winmac_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
     let build = translation_build(options);
@@ -885,6 +929,34 @@ fn half_rate_for(container: &[u8]) -> u8 {
         tracing::info!(hash, mode, "WINMAC_HALF_RATE: program translated with groups left out (1 half, 2 all)");
     }
     mode
+}
+
+/// mac: `WINMAC_LOOSE_MATH=<hash>[,<hash>...]` (prefixes of the 16 hex digits the log prints):
+/// those programs are translated without the console's float rules
+/// (`winmac_shader::emit::Options::loose_math`): not exact. Unset, none.
+fn loose_math_for(container: &[u8]) -> bool {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let list: Vec<String> = std::env::var("WINMAC_LOOSE_MATH")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        if !list.is_empty() {
+            tracing::info!(programs = %list.join(","), "WINMAC_LOOSE_MATH: these programs drop the console's float rules");
+        }
+        list
+    });
+    if list.is_empty() {
+        return false;
+    }
+    let hash = &blake3::hash(container).to_hex()[..16];
+    let on = list.iter().any(|h| hash.starts_with(h.as_str()));
+    if on {
+        tracing::info!(hash, "WINMAC_LOOSE_MATH: program translated without the console's float rules");
+    }
+    on
 }
 
 /// mac: `WINMAC_SHADER_SAVE=<folder>[;<hash>,<hash>...]` writes each program's translation, as the
@@ -1644,6 +1716,30 @@ mod tests {
         let fast = winmac_shader::emit::Options { fast_math: true, ..off };
         assert_ne!(translation_build(fast), translation_build(winmac_shader::emit::Options { fast_flush: true, ..fast }));
         assert_eq!(translation_build(off), translation_build(winmac_shader::emit::Options { fast_flush: false, ..off }));
+    }
+
+    /// Results the host flushed left unflushed (`Options::host_flush`)
+    /// change translations with the fast flush, so the cache keys on the
+    /// two together; without the fast flush the switch does nothing, and
+    /// the key is the one without it.
+    #[test]
+    fn the_cache_keys_on_host_flush() {
+        let off = winmac_shader::emit::Options::default();
+        let flush = winmac_shader::emit::Options { fast_flush: true, ..off };
+        let host = winmac_shader::emit::Options { host_flush: true, ..flush };
+        assert_ne!(translation_build(flush), translation_build(host));
+        let alone = winmac_shader::emit::Options { host_flush: true, ..off };
+        assert_eq!(translation_build(off), translation_build(alone));
+    }
+
+    /// Lane booleans made once (`Options::bool_hoist`) change translations,
+    /// so the cache keys on it; off, the key is the one without it.
+    #[test]
+    fn the_cache_keys_on_bool_hoist() {
+        let off = winmac_shader::emit::Options::default();
+        let on = winmac_shader::emit::Options { bool_hoist: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(translation_build(off), translation_build(winmac_shader::emit::Options { bool_hoist: false, ..off }));
     }
 
     /// Each kind of mark left out (mac, prep115: `WINMAC_READ_MARKS=0`,

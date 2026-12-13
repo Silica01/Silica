@@ -462,6 +462,8 @@ fn names_handles() -> bool {
     *ON.get_or_init(|| {
         std::env::var_os("WINMAC_METAL_GPU_TIMES").is_some()
             || std::env::var("WINMAC_METAL_FRAME_LEVELS").as_deref() == Ok("2")
+            // A GPU capture's encoder labels name pipeline handles: the log says whose they are.
+            || std::env::var_os("WINMAC_METAL_CAPTURE_AT").is_some()
     })
 }
 

@@ -331,6 +331,75 @@ impl Module {
         self.constant(ty, Const::Aggregate(ids))
     }
 
+    /// Whether `v` (a float, or an integer bitcast of one) is no 32-bit
+    /// denormal once an Apple GPU made it: a float add, subtract, multiply
+    /// or divide, a `FMad`, a `dx.op.unary.f32` square root, reciprocal
+    /// square root, exponent, logarithm, fraction, rounding or saturate (the
+    /// host reads and writes denormals as zeros of their sign there,
+    /// measured on an M5 through Apple's converter), a constant that is no
+    /// denormal, or a select of two such values; seen through bitcasts. An
+    /// operation with an operand of ±0 or ±1 does not count: the converter
+    /// may fold it away (`x * 1.0` and the negate `-0 - x` then pass a
+    /// denormal through). Mac (`emit::Options::host_flush`).
+    pub fn host_flushed(&self, v: V) -> bool {
+        self.host_flushed_at(v, 0)
+    }
+
+    fn host_flushed_at(&self, v: V, depth: u32) -> bool {
+        const EXP: u32 = 0x7F80_0000;
+        if depth > 8 {
+            return false;
+        }
+        let bits = |v: V| -> Option<u32> {
+            let mut v = v;
+            for _ in 0..4 {
+                match v {
+                    V::Const(i) => {
+                        return match self.consts[i as usize].1 {
+                            Const::Float(b) => Some(b),
+                            Const::Int(x) => Some(x as u32),
+                            _ => None,
+                        };
+                    }
+                    V::Inst(i) => match self.insts[i as usize].op {
+                        Op::Cast(Cast::Bitcast, x) => v = x,
+                        _ => return None,
+                    },
+                    _ => return None,
+                }
+            }
+            None
+        };
+        // ±0 and ±1: an operand the converter may fold an operation away for.
+        let foldable = |v: V| bits(v).is_some_and(|b| matches!(b & 0x7FFF_FFFF, 0 | 0x3F80_0000));
+        if let Some(b) = bits(v) {
+            return b & EXP != 0 || b & 0x7FFF_FFFF == 0;
+        }
+        let V::Inst(i) = v else {
+            return false;
+        };
+        let inst = &self.insts[i as usize];
+        let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
+        match &inst.op {
+            Op::Cast(Cast::Bitcast, x) => self.host_flushed_at(*x, depth + 1),
+            Op::Select(_, t, f) => self.host_flushed_at(*t, depth + 1) && self.host_flushed_at(*f, depth + 1),
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv, a, b) => float && !foldable(*a) && !foldable(*b),
+            Op::Call(f, args) if float => {
+                let name = self.funcs[*f as usize].name.as_str();
+                let Some(code) = args.first().and_then(|&a| self.int_value(a)) else {
+                    return false;
+                };
+                let host = match name {
+                    "dx.op.unary.f32" => matches!(code, 7 | 21..=29),
+                    "dx.op.tertiary.f32" => code == 46,
+                    _ => false,
+                };
+                host && !args[1..].iter().any(|&a| foldable(a))
+            }
+            _ => false,
+        }
+    }
+
     /// The value of an integer constant; `None` for anything else.
     pub fn int_value(&self, v: V) -> Option<i64> {
         match v {

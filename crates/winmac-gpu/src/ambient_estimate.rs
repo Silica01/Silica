@@ -131,6 +131,22 @@ fn left() -> f32 {
     *SET.get_or_init(|| set::left(var("WINMAC_AMBIENT_LEFT").as_deref()))
 }
 
+/// `WINMAC_SKIP_RESOLVE=1` (off unless set): with the estimate on and nothing of the title's resolve
+/// counting (`WINMAC_AMBIENT_LEFT` unset or 0), the resolve of the screen probes
+/// (`CS_ScreenProbes_TemporalResolve_*`, 34fb51b8 on this title) is not dispatched at all: the estimate
+/// replaces every texel of its light image right after it ([`raise`]). Its pipeline is register-bound
+/// (32 threads a group), so even with every group ending at once it took ~3 ms a frame.
+pub(crate) fn skip_resolve() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = on() && left() == 0.0 && std::env::var("WINMAC_SKIP_RESOLVE").is_ok_and(|v| !v.is_empty() && v != "0");
+        if on {
+            tracing::info!("WINMAC_SKIP_RESOLVE=1: the screen-probe resolve is not dispatched; the estimate replaces its light");
+        }
+        on
+    })
+}
+
 /// The most the air scatters, as a multiple of the light around
 /// (`WINMAC_AMBIENT_AIR`, `set::air`; 0: what the title has).
 fn air_bound() -> f32 {

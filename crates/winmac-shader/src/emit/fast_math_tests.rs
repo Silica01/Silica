@@ -438,3 +438,70 @@ fn values_known_flushed_are_not_flushed_again() {
     let body = [vop2(V_MAX_F32, 0, vg(2), 1)];
     assert_eq!(lowered(&body, flush()).dxil, lowered(&body, Mac::default()).dxil);
 }
+
+// ---- values the host flushed (`Mac::host_flush`) ----
+
+const V_MUL_F32: u32 = 0x08;
+
+fn host() -> Mac {
+    Mac { host_flush: true, ..flush() }
+}
+
+#[test]
+fn the_host_flush_test_programs_are_what_their_comments_say() {
+    let text = |words: &[u32]| {
+        let code: Vec<u8> = words.iter().chain(&[S_ENDPGM]).flat_map(|w| w.to_le_bytes()).collect();
+        let insts = gfx10::decode(&code).expect("decodes");
+        let n = insts.len() - 1;
+        insts[..n].iter().map(|i| i.text(true)).collect::<Vec<_>>().join("\n")
+    };
+    assert_eq!(
+        text(&[vop2(V_MUL_F32, 0, vg(1), 2), vop2(V_MAX_F32, 0, vg(0), 3)]),
+        "v_mul_f32 v0, v1, v2\nv_max_f32 v0, v0, v3"
+    );
+    assert_eq!(text(&[vop2(V_MUL_F32, 0, ONE, 1)]), "v_mul_f32 v0, 1.0, v1");
+}
+
+/// A maximum of a product: the host flushed the product, so only the other
+/// operand is flushed; a product by 1.0, which the converter may fold away,
+/// and a maximum of two inputs are translated as without the switch.
+#[test]
+fn results_the_host_flushed_are_not_flushed_again() {
+    let product = [vop2(V_MUL_F32, 0, vg(1), 2), vop2(V_MAX_F32, 0, vg(0), 3)];
+    let (with, without) = (lowered(&product, host()), lowered(&product, flush()));
+    assert!(
+        with.shape.instructions < without.shape.instructions,
+        "{} -> {}",
+        without.shape.instructions,
+        with.shape.instructions
+    );
+    let by_one = [vop2(V_MUL_F32, 0, ONE, 1), vop2(V_MAX_F32, 0, vg(0), 3)];
+    assert_eq!(lowered(&by_one, host()).dxil, lowered(&by_one, flush()).dxil);
+    let inputs = [vop2(V_MAX_F32, 0, vg(2), 1)];
+    assert_eq!(lowered(&inputs, host()).dxil, lowered(&inputs, flush()).dxil);
+}
+
+/// The switch acts only with the fast flush (`Options::host_flush` is
+/// passed on with `fast_flush`): without it, nothing changes.
+#[test]
+fn the_host_flush_needs_the_fast_flush() {
+    let product = [vop2(V_MUL_F32, 0, vg(1), 2), vop2(V_MAX_F32, 0, vg(0), 3)];
+    let alone = Mac { host_flush: true, ..Mac::default() };
+    let with = lowered(&product, alone);
+    let plain = lowered(&product, Mac::default());
+    assert_eq!(with.shape.instructions, plain.shape.instructions);
+}
+
+/// The legacy multiply tests its operands for zero with one float compare
+/// each where the host reads denormals as zeros: fewer instructions.
+#[test]
+fn the_legacy_multiply_compares_as_the_host_does() {
+    let body = [vop2(V_MUL_LEGACY_F32, 0, vg(1), 2)];
+    let (with, without) = (lowered(&body, host()), lowered(&body, flush()));
+    assert!(
+        with.shape.instructions < without.shape.instructions,
+        "{} -> {}",
+        without.shape.instructions,
+        with.shape.instructions
+    );
+}

@@ -264,6 +264,8 @@
 
 mod bitcode;
 #[cfg(test)]
+mod bool_hoist_tests;
+#[cfg(test)]
 mod census_tests;
 #[cfg(test)]
 mod capture_scan_tests;
@@ -964,6 +966,13 @@ pub struct Options {
     /// (a test of what the program costs without its code). Set per
     /// program. The shader cache keys on it. Mac.
     pub half_rate: u8,
+    /// Not exact, per program (`WINMAC_LOOSE_MATH`): the legacy multiply as
+    /// a plain multiply, no denormal flush on the bits, and minimum and
+    /// maximum without the console's order of -0 and +0. Fewer instructions
+    /// and registers in the programs listed; results can differ where the
+    /// console's float rules matter (`0 x inf`, signed zeros, denormals).
+    /// The shader cache keys on it. Mac.
+    pub loose_math: bool,
     /// In halves, the analysis of which values are the same in every lane
     /// of a console wave (`lower::halves::lane_uniform`, what a first-lane
     /// read is kept for) no longer takes three lane-dependent inputs as
@@ -1046,6 +1055,32 @@ pub struct Options {
     /// is a constant. The same results, bit for bit. Mac (in the spirit of
     /// [`Options::fast_math`]). The shader cache keys on it.
     pub fast_flush: bool,
+    /// With [`Options::fast_flush`]: the result of an operation the host
+    /// itself flushes (Apple GPUs read and write 32-bit denormals as zeros
+    /// of their sign in their arithmetic) is not flushed again: a float add,
+    /// subtract, multiply or divide, a `FMad`, a square root, reciprocal
+    /// square root, exponent, logarithm, fraction or rounding, and a select
+    /// of two such values. And the legacy multiply's zero test is a float
+    /// compare (Apple GPUs compare a denormal as zero). An operation the converter may fold away (an
+    /// operand of ±0 or ±1, a negate as `-0 - x`) does not count. The same
+    /// results, bit for bit, on Apple GPUs (`lower::fast_math`, "Values the
+    /// host flushed"). Mac. The shader cache keys on it.
+    pub host_flush: bool,
+    /// A lane boolean (a node of the structurisation's decision diagrams:
+    /// a guard, a lane mask read by `v_cndmask`, a branch condition) is
+    /// computed once, at the end of the block that defines the last of its
+    /// atoms, and read from there by every block after it, instead of again
+    /// in each block that reads it (`Lower::boolean`). The same values, bit
+    /// for bit; fewer instructions where siblings read the same masks. Mac.
+    /// The shader cache keys on it.
+    pub bool_hoist: bool,
+    /// A descriptor at an address the root parameters alone give is made
+    /// in each block that reads it, not once in the entry block for the
+    /// whole program (`Lower::handle`): handles are then not held live
+    /// across the program, which in the large programs keeps 30-50 of them
+    /// in registers. The same values, bit for bit. Mac. The shader cache
+    /// keys on it.
+    pub handle_local: bool,
     /// With [`Options::view_marks`]: no read marks (module notes, "Read
     /// marks"); write marks as before. The host then never learns which
     /// texture views a program takes from the heap reads, so views left
@@ -1628,6 +1663,7 @@ fn emit_form_with(
             cross_page_reads: options.cross_page_reads,
             frame_seconds_at: options.frame_seconds_at,
             half_rate: options.half_rate,
+            loose_math: options.loose_math,
             lds_rounds: options.lds_rounds,
             whole_wave: options.halves_whole_wave,
             whole_wave_no_lds: options.halves_whole_wave_no_lds,
@@ -1639,6 +1675,9 @@ fn emit_form_with(
             fast_first: options.halves_fast_first,
             exec_half_ballot: options.halves_exec_ballot,
             fast_flush: options.fast_flush,
+            host_flush: options.fast_flush && options.host_flush,
+            bool_hoist: options.bool_hoist,
+            handle_local: options.handle_local,
             no_read_marks: options.no_read_marks,
             no_write_marks: options.no_write_marks,
             host_read_marks: options.host_read_marks,

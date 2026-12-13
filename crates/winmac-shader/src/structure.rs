@@ -229,6 +229,13 @@ impl Bools {
         (v != TERMINAL).then(|| (self.atoms[v as usize], lo, hi))
     }
 
+    /// The latest reverse-postorder index of a block defining an atom `b`
+    /// tests (0 for a constant): every atom's value is available at the end
+    /// of that block, which dominates every place `b` is read.
+    pub fn latest_born(&self, b: Bool) -> usize {
+        self.vars(b).into_iter().map(|v| self.born[v as usize]).max().unwrap_or(0)
+    }
+
     /// The atoms `b` depends on, in variable order.
     pub fn support(&self, b: Bool) -> Vec<Atom> {
         let mut vars = self.vars(b);

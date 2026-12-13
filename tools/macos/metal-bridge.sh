@@ -131,6 +131,14 @@ static id<MTLBinaryArchive> binary_archive;
 static pthread_rwlock_t archive_lock = PTHREAD_RWLOCK_INITIALIZER;
 static dispatch_queue_t archive_save_queue;
 static _Atomic u64 archive_dirty_count, archive_save_scheduled;
+// Archive use, logged at each save: pipelines found in it, made without it, added, refused by it.
+static _Atomic u64 archive_hits, archive_misses, archive_added, archive_add_errors, kind_hits[4], kind_misses[4];
+static void archive_add_result(BOOL ok, NSError *err)
+{
+    if (ok) { atomic_fetch_add(&archive_added, 1); return; }
+    if (atomic_fetch_add(&archive_add_errors, 1) < 5)
+        fprintf(stderr, "winmac_metal: binary archive refused a pipeline: %s\n", err.localizedDescription.UTF8String ?: "?");
+}
 static int gpu_family;
 static id<MTLBuffer> ambient_cells, ambient_points;
 
@@ -165,6 +173,7 @@ static void init_cache(void)
     if ([[NSFileManager defaultManager] fileExistsAtPath:archive_path]) {
         bd.url = [NSURL fileURLWithPath:archive_path];
         binary_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
+        if (binary_archive) fprintf(stderr, "winmac_metal: binary archive loaded from %s\n", archive_path.UTF8String);
         if (!binary_archive) {
             fprintf(stderr, "winmac_metal: binary archive reload failed (%s), starting fresh\n",
                     err.localizedDescription.UTF8String ?: "?");
@@ -192,6 +201,13 @@ static void save_archive_now(void)
     } else {
         unlink(tmp.UTF8String);
     }
+    fprintf(stderr, "winmac_metal: binary archive %s: %llu found in it, %llu made without it, %llu added, %llu refused%s%s\n",
+            ok ? "saved" : "NOT saved", (unsigned long long)archive_hits, (unsigned long long)archive_misses,
+            (unsigned long long)archive_added, (unsigned long long)archive_add_errors,
+            ok ? "" : ": ", ok ? "" : (err.localizedDescription.UTF8String ?: "?"));
+    fprintf(stderr, "winmac_metal: binary archive by kind (found/made): compute %llu/%llu, render %llu/%llu, mesh %llu/%llu, mesh2 %llu/%llu\n",
+            (unsigned long long)kind_hits[0], (unsigned long long)kind_misses[0], (unsigned long long)kind_hits[1], (unsigned long long)kind_misses[1],
+            (unsigned long long)kind_hits[2], (unsigned long long)kind_misses[2], (unsigned long long)kind_hits[3], (unsigned long long)kind_misses[3]);
 }
 
 static void mark_archive_dirty(void)
@@ -1341,6 +1357,32 @@ static int host_attach(CGSize size)
     return 1;
 }
 
+// WINMAC_METAL_FULLSCREEN=1 (off unless set): the game's window goes to macOS full screen (its own space, the whole
+// display), so the window server can hand the opaque layer straight to the display instead of composing the desktop
+// at every refresh. The picture keeps its proportions (black bars); with WINMAC_METAL_DRAWABLE=<W>x<H> at the game's
+// output size the present pass no longer scales and the display path does. On the main thread.
+static void go_fullscreen_main(void)
+{
+    const char *e = getenv("WINMAC_METAL_FULLSCREEN");
+    if (!e || !strcmp(e, "0")) return;
+    layer.opaque = YES;
+    layer.contentsGravity = kCAGravityResizeAspect;
+    layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+    NSView *view = (__bridge NSView *)metal_view;
+    NSWindow *window = [view isKindOfClass:[NSView class]] ? view.window : nil;
+    if (!window) { fprintf(stderr, "winmac_metal: full screen: no window\n"); return; }
+    window.collectionBehavior = (window.collectionBehavior & ~NSWindowCollectionBehaviorFullScreenAuxiliary)
+                                | NSWindowCollectionBehaviorFullScreenPrimary;
+    if (!(window.styleMask & NSWindowStyleMaskFullScreen)) [window toggleFullScreen:nil];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        NSRect f = window.frame, s = window.screen.frame;
+        fprintf(stderr, "winmac_metal: full screen %s: window %.0fx%.0f, screen %.0fx%.0f, layer %.0fx%.0f pt, drawable %.0fx%.0f\n",
+                (window.styleMask & NSWindowStyleMaskFullScreen) ? "on" : "refused", f.size.width, f.size.height,
+                s.size.width, s.size.height, layer.bounds.size.width, layer.bounds.size.height,
+                layer.drawableSize.width, layer.drawableSize.height);
+    });
+}
+
 // 2: a Metal layer on window `hwnd`'s client area, through winemac.
 struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
 static NTSTATUS make_layer(void *p)
@@ -1377,6 +1419,7 @@ static NTSTATUS make_layer(void *p)
                 const char *ds = getenv("WINMAC_METAL_DISPLAY_SYNC");
                 if (ds && strcmp(ds, "0") == 0) layer.displaySyncEnabled = NO;
                 install_mouse_monitor_main();
+                go_fullscreen_main();
             });
         }
         CGSize size = fit_layer();
@@ -1397,6 +1440,9 @@ static NTSTATUS make_layer(void *p)
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
 // an optional live FPS HUD pill (disable with WINMAC_METAL_FPS_OVERLAY=0).
 static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline;
+// WINMAC_METAL_PRESENT_MERGE (on unless 0): the nearest present and the UI overlay drawn by one pass
+// (present_overlay_fragment) instead of a second, blended full-screen pass.
+static id<MTLRenderPipelineState> present_overlay_pipeline;
 // The counter's rows: 0 the frame rate and time,
 // 1 the Mac's CPU and the program's memory, 2 and 3 the shader queue while pipelines are being made, with a bar under
 // them. 32 glyphs a row; a glyph's top bit marks it dim (labels, units), the next one marks it on a chip of its own
@@ -1426,6 +1472,16 @@ static NSString *const PRESENT_SOURCE = @
     "fragment float4 present_linear_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
     "    return float4(plane.sample(s, v.uv).rgb, 1);\n"
+    "}\n"
+    // The plane and the overlay plane in one pass: what overlay_fragment's blend over present_fragment gives (lerp by the
+    // overlay's alpha, alpha 1), without writing and reading the drawable twice.
+    "fragment float4 present_overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]], texture2d<float> over [[texture(1)]]) {\n"
+    "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
+    "    uint2 at = min(uint2(v.uv * float2(size)), size - 1);\n"
+    "    uint2 osize = uint2(over.get_width(), over.get_height());\n"
+    "    uint2 oat = min(uint2(v.uv * float2(osize)), osize - 1);\n"
+    "    float4 o = over.read(oat);\n"
+    "    return float4(mix(plane.read(at).rgb, o.rgb, o.a), 1);\n"
     "}\n"
     "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
@@ -1847,6 +1903,12 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     present_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     d.fragmentFunction = [library newFunctionWithName:@"present_linear_fragment"];
     present_linear_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    const char *pm = getenv("WINMAC_METAL_PRESENT_MERGE");
+    if (!pm || strcmp(pm, "0")) {
+        d.fragmentFunction = [library newFunctionWithName:@"present_overlay_fragment"];
+        present_overlay_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        if (!present_overlay_pipeline) fprintf(stderr, "winmac_metal: merged present failed: %s\n", e.localizedDescription.UTF8String ?: "?");
+    }
     // The overlay plane over it: lerp by the overlay's alpha (composite.rs).
     d.fragmentFunction = [library newFunctionWithName:@"overlay_fragment"];
     d.colorAttachments[0].blendingEnabled = YES;
@@ -2484,6 +2546,8 @@ static void fp_frame(u64 seq)
 // (<folder>/burst-<frame>.gputrace) for Xcode: one lit frame and one dark one, every pass of both.
 static _Atomic int cap_state; // 0 waiting, 1 wanted, 2 capturing, 3 done
 static u64 cap_from;
+static u64 cap_frames = 2; // frames captured; 1 with WINMAC_METAL_CAPTURE_AT
+static const char *cap_name = "burst";
 static unsigned cap_w[8];
 static void cap_note(u64 seq, unsigned white)
 {
@@ -2516,22 +2580,126 @@ static void cap_present(u64 seq)
         MTLCaptureDescriptor *d = [MTLCaptureDescriptor new];
         d.captureObject = device;
         d.destination = MTLCaptureDestinationGPUTraceDocument;
-        d.outputURL = [NSURL fileURLWithPath:[NSString stringWithFormat:@"%s/burst-%llu.gputrace", dir, (unsigned long long)seq + 1]];
+        d.outputURL = [NSURL fileURLWithPath:[NSString stringWithFormat:@"%s/%s-%llu.gputrace", dir, cap_name, (unsigned long long)seq + 1]];
         NSError *e = nil;
         if ([m startCaptureWithDescriptor:d error:&e]) {
             cap_from = seq;
             atomic_store(&cap_state, 2);
-            fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: the lamps alternate; frames %llu and %llu are captured to %s\n",
-                    (unsigned long long)seq + 1, (unsigned long long)seq + 2, d.outputURL.path.UTF8String);
+            fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: frames %llu to %llu are captured to %s\n",
+                    (unsigned long long)seq + 1, (unsigned long long)(seq + cap_frames), d.outputURL.path.UTF8String);
         } else {
             fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: the capture did not start: %s\n", e.localizedDescription.UTF8String ?: "?");
             atomic_store(&cap_state, 3);
         }
-    } else if (st == 2 && seq >= cap_from + 2) {
+    } else if (st == 2 && seq >= cap_from + cap_frames) {
         [[MTLCaptureManager sharedCaptureManager] stopCapture];
         atomic_store(&cap_state, 3);
         fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: the capture ended after frame %llu\n", (unsigned long long)seq);
     }
+}
+
+// mac: WINMAC_METAL_CAPTURE_AT=<n> (the launcher then sets MTL_CAPTURE_ENABLED=1, and WINMAC_METAL_CAPTURE to the
+// Desktop unless set): the frame after present n is captured as a GPU trace (<folder>/frame-<n+1>.gputrace) for
+// Xcode, without the frame levels; compute pipelines' functions are labelled "c <FNV-1a of the DXIL>" (the saved
+// translation's .cdxil has the same hash) and compute encoders carry the pipeline handles (WINMAC_METAL_LABELS).
+// Count a minute in the world as about 1300 presents.
+static long long cap_at(void)
+{
+    static long long at = -2;
+    if (at == -2) {
+        const char *e = getenv("WINMAC_METAL_CAPTURE_AT"), *dir = getenv("WINMAC_METAL_CAPTURE");
+        at = e && *e && dir && dir[0] == '/' ? atoll(e) : -1;
+    }
+    return at;
+}
+// WINMAC_METAL_CAPTURE_SUBMITS=<a>-<b> (with WINMAC_METAL_CAPTURE_AT=<n>): only the title's submits a to b of the
+// frame after present n go into the trace (counted from 0), small enough for Xcode's full profile (a whole frame
+// gets only the lite one); every submit of that frame logs its index and GPU time.
+static long long cap_sub_a = -2, cap_sub_b = -1;
+static _Atomic int cap_sub_frame; // 1 while the frame after present n is submitted
+static int cap_sub_next;          // the next submit's index in it
+static int cap_sub_on(void)
+{
+    if (cap_sub_a == -2) {
+        const char *e = getenv("WINMAC_METAL_CAPTURE_SUBMITS");
+        cap_sub_a = -1;
+        if (e && *e) {
+            char *end = NULL;
+            cap_sub_a = strtoll(e, &end, 10);
+            cap_sub_b = end && *end == '-' ? strtoll(end + 1, NULL, 10) : cap_sub_a;
+        }
+    }
+    return cap_sub_a >= 0;
+}
+// Before a submit's command buffer (under the submit lock): its index in the frame, or -1; starts the capture at a.
+static int cap_sub_begin(void)
+{
+    if (!atomic_load(&cap_sub_frame)) return -1;
+    int k = cap_sub_next++;
+    if (k == cap_sub_a) {
+        MTLCaptureManager *m = [MTLCaptureManager sharedCaptureManager];
+        MTLCaptureDescriptor *d = [MTLCaptureDescriptor new];
+        d.captureObject = device;
+        d.destination = MTLCaptureDestinationGPUTraceDocument;
+        d.outputURL = [NSURL fileURLWithPath:[NSString stringWithFormat:@"%s/submits-%lld-%lld.gputrace", getenv("WINMAC_METAL_CAPTURE"), cap_sub_a, cap_sub_b]];
+        NSError *e = nil;
+        if ([m startCaptureWithDescriptor:d error:&e]) fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: submits %lld to %lld are captured to %s\n", cap_sub_a, cap_sub_b, d.outputURL.path.UTF8String);
+        else fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: the capture did not start: %s\n", e.localizedDescription.UTF8String ?: "?");
+    }
+    return k;
+}
+// After the submit's last commit: stops the capture at b.
+static void cap_sub_end(int k)
+{
+    if (k >= 0 && k == cap_sub_b && [MTLCaptureManager sharedCaptureManager].isCapturing) {
+        [[MTLCaptureManager sharedCaptureManager] stopCapture];
+        fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: the capture ended after submit %d\n", k);
+    }
+}
+static void cap_at_present(void)
+{
+    static u64 n;
+    long long at = cap_at();
+    if (at < 0) return;
+    u64 seq = n++;
+    // WINMAC_METAL_CAPTURE_TRIGGER=<file> (with WINMAC_METAL_CAPTURE_AT, e.g. a far frame): when the file appears it
+    // is read and deleted, and the frame after this present is the one: "a-b" captures its submits a to b, "list"
+    // only logs every submit's index and GPU time (nothing captured), anything else the whole frame. Checked every
+    // 8 presents.
+    { static const char *trig = (const char *)-1; static long long trig_at = -1;
+      if (trig == (const char *)-1) { trig = getenv("WINMAC_METAL_CAPTURE_TRIGGER"); if (trig && !*trig) trig = NULL; }
+      if (trig && seq % 8 == 0 && !atomic_load(&cap_sub_frame) && ![MTLCaptureManager sharedCaptureManager].isCapturing) {
+          FILE *f = fopen(trig, "r");
+          if (f) {
+              char buf[32] = {0};
+              size_t got = fread(buf, 1, sizeof buf - 1, f); (void)got;
+              fclose(f); unlink(trig);
+              char *end = NULL;
+              long long a = strtoll(buf, &end, 10);
+              if (strncmp(buf, "list", 4) == 0) { cap_sub_a = 1000000; cap_sub_b = 1000000; }
+              else if (end != buf && end && *end == '-') { cap_sub_a = a; cap_sub_b = strtoll(end + 1, NULL, 10); }
+              else { cap_sub_a = -1; cap_sub_b = -1; }
+              trig_at = (long long)seq;
+              fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE_TRIGGER: the frame after present %llu (%s)\n", (unsigned long long)seq,
+                      cap_sub_a >= 1000000 ? "submit list" : cap_sub_a >= 0 ? "submits" : "whole frame");
+          }
+      }
+      if (trig) at = trig_at; }
+    if (cap_sub_on()) {
+        if ((long long)seq == at) { cap_sub_next = 0; atomic_store(&cap_sub_frame, 1); }
+        else if (atomic_exchange(&cap_sub_frame, 0)) {
+            fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: the frame had %d submits\n", cap_sub_next);
+            if ([MTLCaptureManager sharedCaptureManager].isCapturing) [[MTLCaptureManager sharedCaptureManager] stopCapture];
+        }
+        return;
+    }
+    if ((long long)seq == at) {
+        int z = 0;
+        cap_frames = 1;
+        cap_name = "frame";
+        atomic_compare_exchange_strong(&cap_state, &z, 1);
+    }
+    cap_present(seq);
 }
 
 static void frame_levels(id<MTLCommandBuffer> commands, id<MTLTexture> plane)
@@ -2831,10 +2999,13 @@ static NTSTATUS present(void *p)
                                 ipass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
                                 id<MTLRenderCommandEncoder> ienc = [cb_interp renderCommandEncoderWithDescriptor:ipass];
                                 [ienc waitForFence:qfence beforeStages:MTLRenderStageFragment];
-                                [ienc setRenderPipelineState:(filter == 1 && present_linear_pipeline) ? present_linear_pipeline : pipeline];
+                                int imerge = a->overlay && present_overlay_pipeline && !(filter == 1 && present_linear_pipeline);
+                                [ienc setRenderPipelineState:imerge ? present_overlay_pipeline
+                                                            : (filter == 1 && present_linear_pipeline) ? present_linear_pipeline : pipeline];
                                 [ienc setFragmentTexture:out_c atIndex:0];
+                                if (imerge) [ienc setFragmentTexture:ov_tex atIndex:1];
                                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                                if (a->overlay && overlay_pipeline) {
+                                if (!imerge && a->overlay && overlay_pipeline) {
                                     [ienc setRenderPipelineState:overlay_pipeline];
                                     [ienc setFragmentTexture:ov_tex atIndex:0];
                                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -2940,10 +3111,13 @@ static NTSTATUS present(void *p)
         // overwrites the presented texture (all untracked).
         [encoder waitForFence:pqf beforeStages:MTLRenderStageFragment];
         if (pipeline) {
-            [encoder setRenderPipelineState:(filter == 1 && present_linear_pipeline && !scaled) ? present_linear_pipeline : pipeline];
+            int merge = a->overlay && present_overlay_pipeline && !scaled && !(filter == 1 && present_linear_pipeline);
+            [encoder setRenderPipelineState:merge ? present_overlay_pipeline
+                                         : (filter == 1 && present_linear_pipeline && !scaled) ? present_linear_pipeline : pipeline];
             [encoder setFragmentTexture:scaled ?: plane atIndex:0];
+            if (merge) [encoder setFragmentTexture:ov_tex atIndex:1];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            if (a->overlay && overlay_pipeline) {
+            if (!merge && a->overlay && overlay_pipeline) {
                 [encoder setRenderPipelineState:overlay_pipeline];
                 [encoder setFragmentTexture:ov_tex atIndex:0];
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -2977,7 +3151,8 @@ static NTSTATUS present(void *p)
         if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
         else [commands presentDrawable:drawable];
         [commands commit];
-        if (lv_frame) cap_present(lv_next - 1);
+        if (cap_at() >= 0) cap_at_present();
+        else if (lv_frame) cap_present(lv_next - 1);
         pthread_mutex_unlock(&submit_lock);
         a->width = target.width;
         a->height = target.height;
@@ -3774,6 +3949,7 @@ static void conc_drop(u64 handle)
     os_unfair_lock_unlock(&conc_lock);
 }
 
+static int labels_on(void);
 static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
@@ -3787,6 +3963,16 @@ static NTSTATUS make_pipeline(void *p)
         id<MTLFunction> function = convert(a->dxil, a->len, a->err, sizeof(a->err), &json);
         a->convert_us = (now_ns() - t) / 1000;
         if (!function) return 0;
+        // Labelled with the FNV-1a hash of the DXIL, which names the saved translation (WINMAC_SHADER_SAVE's
+        // .cdxil) the pipeline runs: the handle is not known yet. Only with WINMAC_METAL_FUNCTION_LABELS=1: in a
+        // capture run (13 Dec) pipelines were then made at ~2 a second instead of the cache's pace.
+        static int fn_labels = -1;
+        if (fn_labels < 0) { const char *e = getenv("WINMAC_METAL_FUNCTION_LABELS"); fn_labels = e && strcmp(e, "0") != 0; }
+        if (fn_labels && labels_on()) {
+            u64 h = 1469598103934665603ull;
+            for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)HOST_AT(a->dxil))[i]) * 1099511628211ull;
+            function.label = [NSString stringWithFormat:@"c %016llx", h];
+        }
         three(json, "tg_size", &a->threads_x);
         t = now_ns();
         NSError *error = nil;
@@ -3799,13 +3985,14 @@ static NTSTATUS make_pipeline(void *p)
             pthread_rwlock_rdlock(&archive_lock);
             pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
             pthread_rwlock_unlock(&archive_lock);
+            atomic_fetch_add(pipeline ? &archive_hits : &archive_misses, 1); atomic_fetch_add(pipeline ? &kind_hits[0] : &kind_misses[0], 1);
             if (!pipeline) {
                 cd.binaryArchives = nil;
                 pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
                 RETRY_COMPILE("compute", pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error]);
                 if (pipeline) {
                     pthread_rwlock_wrlock(&archive_lock);
-                    [binary_archive addComputePipelineFunctionsWithDescriptor:cd error:nil];
+                    { NSError *ae = nil; archive_add_result([binary_archive addComputePipelineFunctionsWithDescriptor:cd error:&ae], ae); }
                     pthread_rwlock_unlock(&archive_lock);
                     mark_archive_dirty();
                 }
@@ -3966,13 +4153,17 @@ static NTSTATUS make_graphics(void *p)
                     pthread_rwlock_rdlock(&archive_lock);
                     pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
+                    atomic_fetch_add(pipeline ? &archive_hits : &archive_misses, 1); atomic_fetch_add(pipeline ? &kind_hits[1] : &kind_misses[1], 1);
                     if (!pipeline) {
                         d.binaryArchives = nil;
                         pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error];
                         RETRY_COMPILE("render", pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error]);
                         if (pipeline) {
                             pthread_rwlock_wrlock(&archive_lock);
-                            [binary_archive addRenderPipelineFunctionsWithDescriptor:d error:nil];
+                            // A pipeline with no fragment stage breaks the whole archive's serialization ("expecting 'fragment'
+                            // stage", 13 Dec): such pipelines are not kept.
+                            if (d.fragmentFunction) { NSError *ae = nil; archive_add_result([binary_archive addRenderPipelineFunctionsWithDescriptor:d error:&ae], ae); }
+                            else atomic_fetch_add(&archive_add_errors, 1);
                             pthread_rwlock_unlock(&archive_lock);
                             mark_archive_dirty();
                         }
@@ -4002,13 +4193,17 @@ static NTSTATUS make_graphics(void *p)
                     pthread_rwlock_rdlock(&archive_lock);
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
+                    atomic_fetch_add(pipeline ? &archive_hits : &archive_misses, 1); atomic_fetch_add(pipeline ? &kind_hits[2] : &kind_misses[2], 1);
                     if (!pipeline) {
                         d.binaryArchives = nil;
                         pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
                         RETRY_COMPILE("mesh", pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error]);
                         if (pipeline) {
                             pthread_rwlock_wrlock(&archive_lock);
-                            [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
+                            // A pipeline with no fragment stage breaks the whole archive's serialization ("expecting 'fragment'
+                            // stage", 13 Dec): such pipelines are not kept.
+                            if (d.fragmentFunction) { NSError *ae = nil; archive_add_result([binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:&ae], ae); }
+                            else atomic_fetch_add(&archive_add_errors, 1);
                             pthread_rwlock_unlock(&archive_lock);
                             mark_archive_dirty();
                         }
@@ -4043,13 +4238,17 @@ static NTSTATUS make_graphics(void *p)
                     pthread_rwlock_rdlock(&archive_lock);
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
+                    atomic_fetch_add(pipeline ? &archive_hits : &archive_misses, 1); atomic_fetch_add(pipeline ? &kind_hits[3] : &kind_misses[3], 1);
                     if (!pipeline) {
                         d.binaryArchives = nil;
                         pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
                         RETRY_COMPILE("mesh", pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error]);
                         if (pipeline) {
                             pthread_rwlock_wrlock(&archive_lock);
-                            [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
+                            // A pipeline with no fragment stage breaks the whole archive's serialization ("expecting 'fragment'
+                            // stage", 13 Dec): such pipelines are not kept.
+                            if (d.fragmentFunction) { NSError *ae = nil; archive_add_result([binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:&ae], ae); }
+                            else atomic_fetch_add(&archive_add_errors, 1);
                             pthread_rwlock_unlock(&archive_lock);
                             mark_archive_dirty();
                         }
@@ -4992,7 +5191,9 @@ static id<MTLComputePipelineState> expand_rects_pipeline(int rewrite)
     return made[rewrite ? 1 : 0];
 }
 
-// Compute kernels for WINMAC_AMBIENT=estimate (exact MSL mirror of ambient_estimate_set.rs::SOURCE).
+// Compute kernels for WINMAC_AMBIENT=estimate (MSL mirror of ambient_estimate_set.rs::SOURCE). Two speedups over the
+// mirror, both within 2e-6 of it: ambient_gather divides by rsqrt and fast::divide (3.5x faster, 12 Dec), and
+// ambient_raise's occlusion samples use seen_fast (no IEEE divisions; 12 % faster, 24 of 700k pixels move < 0.4 %).
 static const char *AMBIENT_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -5092,8 +5293,8 @@ static const char *AMBIENT_SOURCE =
     "        float3 L = cells[i].xyz;\n"
     "        float3 d = c.xyz - p;\n"
     "        float dd = dot(d, d);\n"
-    "        float w = c.w / (dd + r2);\n"
-    "        float3 dir = d / sqrt(dd + 0.25f * r2);\n"
+    "        float w = c.w * fast::divide(1.0f, dd + r2);\n"
+    "        float3 dir = d * rsqrt(dd + 0.25f * r2);\n"
     "        whole += w; toward += w * dir; light += w * L;\n"
     "        red += w * L.x * dir; green += w * L.y * dir; blue += w * L.z * dir;\n"
     "    }\n"
@@ -5102,6 +5303,13 @@ static const char *AMBIENT_SOURCE =
     "    points[at0]      = float4(red / whole - light.x * toward, light.x);\n"
     "    points[at0 + 1u] = float4(green / whole - light.y * toward, light.y);\n"
     "    points[at0 + 2u] = float4(blue / whole - light.z * toward, light.z);\n"
+    "}\n"
+    "static inline float3 seen_fast(texture2d<float, access::read> depth, int2 p, float2 size, float2 inv_size, float near_z, float tan_y) {\n"
+    "    int2 c = clamp(p, int2(0, 0), int2(size) - 1);\n"
+    "    float d = depth.read(uint2(c)).x;\n"
+    "    float z = min(near_z * fast::divide(1.0f, max(d, 1e-7f)), 1000.0f);\n"
+    "    float2 ndc = (float2(p) + 0.5f) * inv_size * 2.0f - 1.0f;\n"
+    "    return float3(ndc.x * tan_y * size.x * inv_size.y * z, -ndc.y * tan_y * z, z);\n"
     "}\n"
     "kernel void ambient_raise(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
     "                          constant AmbientSet &s [[buffer(2)]], texture2d<uint, access::read_write> light [[texture(0)]],\n"
@@ -5126,14 +5334,15 @@ static const char *AMBIENT_SOURCE =
     "        float noise = fract(52.9829189f * fract(dot(float2(p), float2(0.06711056f, 0.00583715f))));\n"
     "        if (s.strength > 0.0f && px >= 1.5f && c.z < 400.0f) {\n"
     "            float shut = 0.0f;\n"
+    "            float2 inv_size = 1.0f / size; float inv_r2 = 1.0f / (s.radius * s.radius);\n"
     "            const int N = 12;\n"
     "            for (int i = 0; i < N; i++) {\n"
     "                float a = float(i) * 2.399963f + noise * 6.2831853f;\n"
     "                float2 o = float2(cos(a), sin(a)) * (sqrt((float(i) + 0.5f) / float(N)) * px);\n"
-    "                float3 v = seen(depth, p + int2(round(o)), size, s.near_z, s.tan_y) - c;\n"
+    "                float3 v = seen_fast(depth, p + int2(round(o)), size, inv_size, s.near_z, s.tan_y) - c;\n"
     "                float vv = dot(v, v);\n"
     "                float over = dot(v, n) - 0.004f * c.z - 0.005f;\n"
-    "                shut += max(over, 0.0f) / sqrt(vv + 1e-6f) * saturate(1.0f - vv / (s.radius * s.radius));\n"
+    "                shut += max(over, 0.0f) * rsqrt(vv + 1e-6f) * saturate(1.0f - vv * inv_r2);\n"
     "            }\n"
     "            open = saturate(1.0f - s.strength * 2.0f * shut / float(N));\n"
     "        }\n"
@@ -5696,7 +5905,9 @@ static id<MTLCounterSet> gt_set;
 #define GT_MAX 1024
 struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz; u64 pipe; uint32_t pipes; u64 last_pipe;
                 // What was encoded untimed since the encoder ahead: buffer copies, fills, texture copies (uploads, downloads), and the buffers' bytes.
-                uint32_t pre_copies, pre_fills, pre_tex; u64 pre_bytes; };
+                uint32_t pre_copies, pre_fills, pre_tex; u64 pre_bytes;
+                // A render pass's first eight render pipelines, in the order bound (`nrp` counts every bind of another).
+                u64 rp[8]; uint32_t nrp; };
 static int gt_enabled(void)
 {
     static int on = -1;
@@ -5714,12 +5925,35 @@ static os_unfair_lock gt_lock = OS_UNFAIR_LOCK_INIT;
 static struct {
     int clock_set; u64 cpu0, gpu0; double ns_per_tick;
     double ms[2]; u64 enc[2], calls[2], submits, last_ns;
+    // Exclusive time: of each encoder's interval, the part after every encoder ahead of it in the submission ended
+    // (the encoders run one after another behind the fence; an encoder's start sample comes before its fence wait,
+    // so its plain interval also holds the time it waited for the ones ahead).
+    double excl[2];
     double top_ms[5]; struct gt_rec top[5];
     // Render passes summed per size (the top five hide how many small ones add up).
-    struct { uint32_t w, h; u64 passes, draws; double ms; } sz[12];
+    struct { uint32_t w, h; u64 passes, draws; double ms, excl; } sz[12];
     // Compute encoders summed by their first pipeline: encoders, dispatches, those with more than one pipeline, ms.
-    struct { u64 pipe, enc, calls, mixed; double ms; uint32_t gx, gy, gz, tx, ty, tz; } pp[2048];
+    struct { u64 pipe, enc, calls, mixed; double ms, excl; uint32_t gx, gy, gz, tx, ty, tz; } pp[2048];
+    // Render passes summed by size and first pipeline (one of the title's passes, frame after frame), with the
+    // pipelines the first of them bound.
+    struct { u64 first, passes, draws; uint32_t w, h, nrp; double ms, excl; u64 rp[8]; } rpp[512];
 } gt;
+// WINMAC_METAL_LABELS=1 (off unless set): compute encoders are labelled with the handles of the pipelines they
+// run, in order, and render encoders with their size, for reading a Metal System Trace (xctrace).
+static int labels_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_METAL_LABELS");
+        on = (e && strcmp(e, "0") != 0) || (getenv("WINMAC_METAL_CAPTURE_AT") && getenv("WINMAC_METAL_CAPTURE"));
+    }
+    return on;
+}
+static void label_pipe(id<MTLCommandEncoder> enc, u64 pipe)
+{
+    NSString *l = enc.label;
+    enc.label = l.length ? [l stringByAppendingFormat:@" %llx", pipe] : [NSString stringWithFormat:@"c %llx", pipe];
+}
 static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n)
 {
     NSData *data = [sb resolveCounterRange:NSMakeRange(0, 2 * (NSUInteger)n)];
@@ -5762,17 +5996,31 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                   }
               }
           } }
+        uint64_t prev_end = 0;
         for (int i = 0; i < n; i++) {
             uint64_t a = t[2 * i], b = t[2 * i + 1];
             if (a == ~0ull || b == ~0ull || b < a) continue;
             double ms = (double)(b - a) * gt.ns_per_tick / 1e6;
+            uint64_t from = a > prev_end ? a : prev_end;
+            double ex = b > from ? (double)(b - from) * gt.ns_per_tick / 1e6 : 0.0;
+            if (b > prev_end) prev_end = b;
             int k = rec[i].kind;
-            gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
+            gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls; gt.excl[k] += ex;
             if (k == 1) {
                 int b = -1;
                 for (int j = 0; j < 12; j++) if (gt.sz[j].passes && gt.sz[j].w == rec[i].w && gt.sz[j].h == rec[i].h) { b = j; break; }
                 if (b < 0) for (int j = 0; j < 12; j++) if (!gt.sz[j].passes) { b = j; gt.sz[j].w = rec[i].w; gt.sz[j].h = rec[i].h; break; }
-                if (b >= 0) { gt.sz[b].passes++; gt.sz[b].draws += rec[i].calls; gt.sz[b].ms += ms; }
+                if (b >= 0) { gt.sz[b].passes++; gt.sz[b].draws += rec[i].calls; gt.sz[b].ms += ms; gt.sz[b].excl += ex; }
+                u64 first = rec[i].nrp ? rec[i].rp[0] : 0;
+                int r = -1;
+                for (unsigned j = 0, at = (unsigned)(((first >> 4) ^ rec[i].w * 31u ^ rec[i].h) * 0x9E3779B1u) & 511; j < 512; j++, at = (at + 1) & 511) {
+                    if (!gt.rpp[at].passes || (gt.rpp[at].first == first && gt.rpp[at].w == rec[i].w && gt.rpp[at].h == rec[i].h)) { r = (int)at; break; }
+                }
+                if (r >= 0) {
+                    if (!gt.rpp[r].passes) { gt.rpp[r].first = first; gt.rpp[r].w = rec[i].w; gt.rpp[r].h = rec[i].h; gt.rpp[r].nrp = rec[i].nrp;
+                                             memcpy(gt.rpp[r].rp, rec[i].rp, sizeof rec[i].rp); }
+                    gt.rpp[r].passes++; gt.rpp[r].draws += rec[i].calls; gt.rpp[r].ms += ms; gt.rpp[r].excl += ex;
+                }
             }
             if (k == 0 && rec[i].pipe) {
                 int b = -1;
@@ -5782,7 +6030,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 if (b >= 0) {
                     if (!gt.pp[b].pipe) { gt.pp[b].pipe = rec[i].pipe; gt.pp[b].gx = rec[i].gx; gt.pp[b].gy = rec[i].gy; gt.pp[b].gz = rec[i].gz;
                                           gt.pp[b].tx = rec[i].tx; gt.pp[b].ty = rec[i].ty; gt.pp[b].tz = rec[i].tz; }
-                    gt.pp[b].enc++; gt.pp[b].calls += rec[i].calls; gt.pp[b].ms += ms; if (rec[i].pipes > 1) gt.pp[b].mixed++;
+                    gt.pp[b].enc++; gt.pp[b].calls += rec[i].calls; gt.pp[b].ms += ms; gt.pp[b].excl += ex; if (rec[i].pipes > 1) gt.pp[b].mixed++;
                 }
             }
             int worst = 0;
@@ -5796,6 +6044,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
         if (gt.last_ns) {
             fprintf(stderr, "winmac_metal: gpu times (5 s, %llu submits): compute %.0f ms in %llu encoders (%llu dispatches), render %.0f ms in %llu passes (%llu draws)\n",
                     gt.submits, gt.ms[0], gt.enc[0], gt.calls[0], gt.ms[1], gt.enc[1], gt.calls[1]);
+            fprintf(stderr, "winmac_metal: gpu times exclusive (5 s): compute %.0f ms, render %.0f ms\n", gt.excl[0], gt.excl[1]);
             for (int j = 0; j < 5; j++) {
                 const struct gt_rec *r = &gt.top[j];
                 if (gt.top_ms[j] <= 0) continue;
@@ -5806,7 +6055,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
         if (gt.last_ns) {
             char line[400]; int n = snprintf(line, sizeof line, "winmac_metal: render passes by size (5 s):");
             for (int j = 0; j < 12; j++) if (gt.sz[j].passes && n < (int)sizeof line - 70)
-                n += snprintf(line + n, sizeof line - n, " %ux%u %llu passes %llu draws %.0f ms;", gt.sz[j].w, gt.sz[j].h, gt.sz[j].passes, gt.sz[j].draws, gt.sz[j].ms);
+                n += snprintf(line + n, sizeof line - n, " %ux%u %llu passes %llu draws %.0f ms (excl %.0f);", gt.sz[j].w, gt.sz[j].h, gt.sz[j].passes, gt.sz[j].draws, gt.sz[j].ms, gt.sz[j].excl);
             fprintf(stderr, "%s\n", line);
         }
         if (gt.last_ns) {
@@ -5818,15 +6067,29 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                 int best = -1;
                 for (int j = 0; j < 2048; j++) if (gt.pp[j].pipe && (best < 0 || gt.pp[j].ms > gt.pp[best].ms)) best = j;
                 if (best < 0 || gt.pp[best].ms <= 0) break;
-                fprintf(stderr, "winmac_metal:   by pipeline %#llx: %.*f ms in %llu encoders (%llu with other pipelines too), %llu dispatches, first %ux%ux%u groups of %ux%ux%u\n",
-                        gt.pp[best].pipe, gt_rows == 40 ? 0 : 1, gt.pp[best].ms, gt.pp[best].enc, gt.pp[best].mixed, gt.pp[best].calls,
+                fprintf(stderr, "winmac_metal:   by pipeline %#llx: %.*f ms (exclusive %.*f) in %llu encoders (%llu with other pipelines too), %llu dispatches, first %ux%ux%u groups of %ux%ux%u\n",
+                        gt.pp[best].pipe, gt_rows == 40 ? 0 : 1, gt.pp[best].ms, gt_rows == 40 ? 0 : 1, gt.pp[best].excl, gt.pp[best].enc, gt.pp[best].mixed, gt.pp[best].calls,
                         gt.pp[best].gx, gt.pp[best].gy, gt.pp[best].gz, gt.pp[best].tx, gt.pp[best].ty, gt.pp[best].tz);
                 gt.pp[best].ms = 0;
             }
         }
+        if (gt.last_ns) {
+            // The twelve render passes (by size and first pipeline) that took most, with their pipelines.
+            for (int shown = 0; shown < 12; shown++) {
+                int best = -1;
+                for (int j = 0; j < 512; j++) if (gt.rpp[j].passes && (best < 0 || gt.rpp[j].ms > gt.rpp[best].ms)) best = j;
+                if (best < 0 || gt.rpp[best].ms <= 0) break;
+                char pl[220]; int n = 0; pl[0] = 0;
+                for (uint32_t q = 0; q < gt.rpp[best].nrp && q < 8; q++) n += snprintf(pl + n, sizeof pl - n, " %#llx", gt.rpp[best].rp[q]);
+                fprintf(stderr, "winmac_metal:   by render pass %ux%u: %.1f ms (exclusive %.1f) in %llu passes, %llu draws, %u pipeline binds, first:%s\n",
+                        gt.rpp[best].w, gt.rpp[best].h, gt.rpp[best].ms, gt.rpp[best].excl, gt.rpp[best].passes, gt.rpp[best].draws, gt.rpp[best].nrp, pl);
+                gt.rpp[best].ms = 0;
+            }
+        }
+        memset(gt.rpp, 0, sizeof gt.rpp);
         memset(gt.pp, 0, sizeof gt.pp);
         memset(gt.sz, 0, sizeof gt.sz);
-        memset(gt.ms, 0, sizeof gt.ms); memset(gt.enc, 0, sizeof gt.enc); memset(gt.calls, 0, sizeof gt.calls);
+        memset(gt.ms, 0, sizeof gt.ms); memset(gt.excl, 0, sizeof gt.excl); memset(gt.enc, 0, sizeof gt.enc); memset(gt.calls, 0, sizeof gt.calls);
         memset(gt.top_ms, 0, sizeof gt.top_ms); gt.submits = 0; gt.last_ns = now;
     }
     os_unfair_lock_unlock(&gt_lock);
@@ -5932,6 +6195,7 @@ static NTSTATUS submit(void *p)
         // waits are ordered as encoded (see `present`).
         pthread_mutex_lock(&submit_lock);
         if (ss_t[0]) ss_t[1] = now_ns();
+        int cap_k = cap_sub_begin();
         id<MTLCommandBuffer> commands = nil;
         // WINMAC_METAL_ERROR_ENCODERS: the encoders' states kept for an error, and what is noted for a labelled one.
         NSMutableDictionary<NSString *, NSMutableString *> *enc_notes = nil;
@@ -6376,7 +6640,7 @@ static NTSTATUS submit(void *p)
                         atomic_fetch_add(&bar_auto, 1);
                         compute_dirty = 0;
                     }
-                    if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
+                    if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; if (labels_on()) label_pipe(compute, o[8]); }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
                     if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
@@ -6480,7 +6744,7 @@ static NTSTATUS submit(void *p)
                         gt_cur->pipes = 1; gt_cur->last_pipe = o[0];
                     } else if (gt_cur->last_pipe != o[0]) { gt_cur->pipes++; gt_cur->last_pipe = o[0]; }
                 }
-                if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; }
+                if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; if (labels_on()) label_pipe(compute, o[0]); }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
                 if (tlab_ptr && o[4] && tlab_used + o[4] <= tlab_cap) {
@@ -7254,6 +7518,24 @@ static NTSTATUS submit(void *p)
                     sa.storeAction = (dead >> 9 & 1) ? MTLStoreActionDontCare : stores[(st[2] >> 8 & 0xff) % 2];
                     sa.clearStencil = (uint32_t)st[3];
                 }
+                // WINMAC_METAL_GPU_TIMES=3: a pass on a target 3840 wide or more, with its attachments (the first 4,
+                // then one every 600), for finding whose the title's 4K passes are.
+                { static int big_on = -1; static unsigned big_n;
+                  if (big_on < 0) { const char *e = getenv("WINMAC_METAL_GPU_TIMES"); big_on = e && atoi(e) == 3; }
+                  if (big_on && o[48] >= 3840 && (big_n++ < 4 || big_n % 600 == 0)) {
+                      for (int i = 0; i < 8; i++) {
+                          id<MTLTexture> t = pass.colorAttachments[i].texture;
+                          if (!t) continue;
+                          fprintf(stderr, "winmac_metal: 4k pass %u colour %d: texture %p %lux%lu format %lu usage %lu storage %lu, load %lu store %lu, label %s\n",
+                                  big_n, i, (__bridge void *)t, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat,
+                                  (unsigned long)t.usage, (unsigned long)t.storageMode, (unsigned long)pass.colorAttachments[i].loadAction,
+                                  (unsigned long)pass.colorAttachments[i].storeAction, t.label ? t.label.UTF8String : "-");
+                      }
+                      if (pass.depthAttachment.texture)
+                          fprintf(stderr, "winmac_metal: 4k pass %u depth: texture %p format %lu load %lu store %lu\n", big_n,
+                                  (__bridge void *)pass.depthAttachment.texture, (unsigned long)pass.depthAttachment.texture.pixelFormat,
+                                  (unsigned long)pass.depthAttachment.loadAction, (unsigned long)pass.depthAttachment.storeAction);
+                  } }
                 if (pa_on()) {
                     void *loads_t[10]; int nl = 0;
                     void *stores_t[10]; int ns = 0;
@@ -7312,6 +7594,7 @@ static NTSTATUS submit(void *p)
                 }
                 u64 ss_p2 = ss_t[0] ? now_ns() : 0;
                 render = [commands renderCommandEncoderWithDescriptor:pass];
+                if (labels_on()) render.label = [NSString stringWithFormat:@"r %lux%lu", (unsigned long)pass.renderTargetWidth, (unsigned long)pass.renderTargetHeight];
                 ENC_LABEL(render, 'R')
                 if (!render) { ok = 0; break; }
                 RESET_RENDER_CACHE();
@@ -7352,6 +7635,10 @@ static NTSTATUS submit(void *p)
             case K_RENDER_PIPELINE:
                 if (len != 3 || !render) { ok = 0; break; }
                 fp_rp = o[0];
+                if (gt_cur && gt_cur->kind == 1 && (!gt_cur->nrp || gt_cur->rp[gt_cur->nrp < 8 ? gt_cur->nrp - 1 : 7] != o[0])) {
+                    if (gt_cur->nrp < 8) gt_cur->rp[gt_cur->nrp] = o[0];
+                    gt_cur->nrp++;
+                }
                 if (cur_rpipe != o[0]) { [render setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; }
                 if (cur_rdstate != o[1]) { [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth]; cur_rdstate = o[1]; }
                 break;
@@ -7985,8 +8272,15 @@ static NTSTATUS submit(void *p)
             }
             raise_completion(serial);
         }];
+        if (cap_k >= 0) {
+            [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: submit %d: last command buffer %.2f ms on the GPU\n", cap_k,
+                        (done.GPUEndTime - done.GPUStartTime) * 1e3);
+            }];
+        }
         atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns());
         [commands commit];
+        cap_sub_end(cap_k);
         pthread_mutex_unlock(&submit_lock);
         if (ss_t[0]) { ss_t[6] = now_ns(); ss_report(ss_t, ss_kn, ss_kc, a->words); }
         a->serial = serial;

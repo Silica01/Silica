@@ -351,6 +351,25 @@ fn big_clear_log() -> bool {
     *ON
 }
 
+/// `WINMAC_METAL_GPU_TIMES=3`: a clear of 1280 pixels' width or more that runs as a pass of its own (or shares
+/// one, `batched`), with its texture and the descriptor-heap slots naming it: the first 24, then one every 600
+/// frames.
+fn big_clear_note(c: &PendingClear, why: &'static str, batched: bool) {
+    if c.size.0 < 1280 || !big_clear_log() {
+        return;
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::frame::current();
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let last = LAST.load(Ordering::Relaxed);
+    if n < 24 || frame >= last + 600 {
+        LAST.store(frame, Ordering::Relaxed);
+        tracing::info!(why, batched, depth = c.depth, size = ?c.size, format = c.tex.format, frame,
+            resource = c.tex.resource_id, usage = c.tex.usage, slots = c.tex.live_slot_count(), "metal: a large clear ran as a pass");
+    }
+}
+
 /// One list's recording.
 #[derive(Default)]
 pub(crate) struct Recording {
@@ -565,12 +584,7 @@ impl Recording {
 
     fn emit_clear(&mut self, c: PendingClear, why: &'static str) {
         clear_count(why, c.depth, c.size);
-        if c.size.0 >= 1280 && big_clear_log() {
-            static N: AtomicU64 = AtomicU64::new(0);
-            if N.fetch_add(1, Ordering::Relaxed) < 24 {
-                tracing::info!(why, depth = c.depth, size = ?c.size, format = c.tex.format, frame = crate::frame::current(), "metal: a large clear ran as its own pass");
-            }
-        }
+        big_clear_note(&c, why, false);
         let mut a = c.a;
         let first = a.slice;
         let layered = c.slice_count > 1 && c.tex.kind != crate::metal::texture::kind::THREE;
@@ -652,6 +666,7 @@ impl Recording {
                 continue;
             }
             clear_count(why, c.depth, c.size);
+            big_clear_note(&c, why, true);
             let key = (c.size, c.tex.samples.max(1));
             let same = |a: &Attachment| a.texture == c.a.texture && a.level == c.a.level && a.slice == c.a.slice;
             let fits = |g: &Group| {
@@ -2442,6 +2457,16 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
                 r.arg_fixes = arg_fixes;
                 return;
             }
+        }
+        // `WINMAC_SKIP_RESOLVE`: the resolve whose light the estimate replaces is left out.
+        if crate::ambient_estimate::skip_resolve()
+            && crate::pipeline::ambient_role(r.pipeline as This) & crate::ambient::RESOLVES != 0
+        {
+            r.arg_buf = args;
+            r.arg_fixes = arg_fixes;
+            r.ambient(p);
+            r.alpha_light(p);
+            return;
         }
         r.apply_pending_twin_uses();
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
