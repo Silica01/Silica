@@ -173,6 +173,62 @@ fn print_native(container: &[u8]) {
     }
 }
 
+/// `TRANSLATE_HOST=1`, for a compute program: `<out>.rs.dxil`, the container with the root signature the
+/// Metal backend gives it (`winmac_gpu::pipeline::layout`'s order: user data, root CBVs, SRVs, UAVs, the
+/// memory tables, static samplers), and `<out>.host.txt`, what the host binds. For the direct-backend
+/// harness (docs/metal/DIRECT_BACKEND_PLAN.md, phase 0), which converts the first as the bridge does.
+fn write_host(output: &str, shader: &winmac_shader::emit::HostShader) {
+    use winmac_shader::emit::root::{Param, ParamKind, RootLayout, RootSampler, Visibility, with_root_signature};
+    use winmac_shader::emit::{MEMORY_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+    let mut params = Vec::new();
+    let mut push = |kind, register, space| params.push(Param { kind, register, space, visibility: Visibility::All });
+    let dwords = shader.user_data_dwords();
+    if dwords > 0 {
+        push(ParamKind::Constants { dwords }, 0, USER_DATA_SPACE);
+    }
+    for (slots, kind) in [(&shader.root_cbvs, ParamKind::Cbv), (&shader.root_srvs, ParamKind::Srv), (&shader.root_uavs, ParamKind::Uav)] {
+        for &slot in slots {
+            push(kind, u32::from(slot), ROOT_CBV_SPACE);
+        }
+    }
+    for (used, kind, register) in [
+        (shader.memory, ParamKind::Srv, 0),
+        (shader.memory_writes, ParamKind::Uav, 0),
+        (shader.view_addresses, ParamKind::Srv, 1),
+    ] {
+        if used {
+            push(kind, register, MEMORY_SPACE);
+        }
+    }
+    let samplers = shader
+        .static_samplers
+        .iter()
+        .enumerate()
+        .map(|(n, s)| RootSampler {
+            sampler: *s,
+            filter: s.filter_for_host(true),
+            register: n as u32,
+            space: SAMPLER_SPACE,
+            visibility: Visibility::All,
+        })
+        .collect();
+    let layout = RootLayout { params, samplers, flags: RootLayout::flags_for(true) };
+    let container = with_root_signature(&shader.dxil, &layout.serialize()).expect("takes the root signature");
+    std::fs::write(format!("{output}.rs.dxil"), container).expect("writes the container");
+    let text = format!(
+        "params: {:?}\nuser_data: {:?}\nsamplers: {:?}\nstatic_samplers: {:?}\nroot_srv_bytes: {:?}\nheap: {} heap_writes: {} view_marks: {}\n",
+        layout.params,
+        shader.user_data,
+        shader.samplers,
+        shader.static_samplers,
+        shader.root_srv_bytes,
+        shader.heap,
+        shader.heap_writes,
+        shader.view_marks
+    );
+    std::fs::write(format!("{output}.host.txt"), text).expect("writes the host text");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [input, output, switches @ ..] = args.as_slice() else {
@@ -193,7 +249,12 @@ fn main() {
     let container = std::fs::read(input).expect("reads the container");
     print_native(&container);
     match translate_with(&container, options) {
-        Ok(shader) => std::fs::write(output, &shader.dxil).expect("writes the translation"),
+        Ok(shader) => {
+            std::fs::write(output, &shader.dxil).expect("writes the translation");
+            if std::env::var("TRANSLATE_HOST").is_ok() {
+                write_host(output, &shader);
+            }
+        }
         Err(e) => {
             eprintln!("not translated: {e}");
             std::process::exit(1);

@@ -3950,6 +3950,57 @@ static void conc_drop(u64 handle)
 }
 
 static int labels_on(void);
+
+// WINMAC_DIRECT_MSL=<folder> (off unless set; docs/metal/DIRECT_BACKEND_PLAN.md): a compute program whose
+// converter input (the container with its root signature) has the FNV-1a hash h runs `<folder>/<h>.metal`
+// (entry `main0`, tools/direct-p0/ll2msl.py) in place of the converter's function. The MSL binds as the
+// converter's output does (heap at 0, top-level arguments at 2), so nothing else changes; the converter still
+// runs for the reflection. A container that changed has another hash, so a stale file is never used. Compiled
+// in safe math mode (the converter's own float forms are in the MSL). A file that does not compile is logged
+// and the converter's function is kept.
+static id<MTLFunction> direct_msl(u64 dxil, u64 len)
+{
+    static NSString *dir;
+    static int state = -1;
+    if (state < 0) {
+        const char *raw = getenv("WINMAC_DIRECT_MSL");
+        state = 0;
+        if (raw && raw[0]) {
+            char buf[1024];
+            size_t i = 0, o = 0;
+            if ((raw[0] == 'Z' || raw[0] == 'z') && raw[1] == ':') i = 2;
+            for (; raw[i] && o + 1 < sizeof(buf); i++) buf[o++] = raw[i] == '\\' ? '/' : raw[i];
+            buf[o] = 0;
+            if (buf[0] == '/') {
+                dir = [NSString stringWithUTF8String:buf];
+                state = 1;
+                fprintf(stderr, "winmac_metal: compute programs from MSL where %s has one (WINMAC_DIRECT_MSL)\n", buf);
+            }
+        }
+    }
+    if (!state) return nil;
+    u64 h = 1469598103934665603ull;
+    for (u64 i = 0; i < len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)HOST_AT(dxil))[i]) * 1099511628211ull;
+    NSString *path = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%016llx.metal", h]];
+    NSString *src = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    if (!src) return nil;
+    MTLCompileOptions *co = [MTLCompileOptions new];
+    co.mathMode = MTLMathModeSafe;
+    co.languageVersion = MTLLanguageVersion3_2;
+    NSError *err = nil;
+    u64 t = now_ns();
+    id<MTLLibrary> lib = [device newLibraryWithSource:src options:co error:&err];
+    id<MTLFunction> f = lib ? [lib newFunctionWithName:@"main0"] : nil;
+    if (!f) {
+        fprintf(stderr, "winmac_metal: WINMAC_DIRECT_MSL: %s not used: %s\n", path.UTF8String,
+                err ? err.localizedDescription.UTF8String : "no main0");
+        return nil;
+    }
+    fprintf(stderr, "winmac_metal: WINMAC_DIRECT_MSL: compute program fnv %016llx from %s (%.0f ms)\n", h, path.UTF8String,
+            (now_ns() - t) / 1e6);
+    return f;
+}
+
 static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
@@ -3963,6 +4014,8 @@ static NTSTATUS make_pipeline(void *p)
         id<MTLFunction> function = convert(a->dxil, a->len, a->err, sizeof(a->err), &json);
         a->convert_us = (now_ns() - t) / 1000;
         if (!function) return 0;
+        id<MTLFunction> direct = direct_msl(a->dxil, a->len);
+        if (direct) function = direct;
         // Labelled with the FNV-1a hash of the DXIL, which names the saved translation (WINMAC_SHADER_SAVE's
         // .cdxil) the pipeline runs: the handle is not known yet. Only with WINMAC_METAL_FUNCTION_LABELS=1: in a
         // capture run (13 Dec) pipelines were then made at ~2 a second instead of the cache's pace.

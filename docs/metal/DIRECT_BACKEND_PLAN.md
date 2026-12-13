@@ -217,3 +217,104 @@ receives:
 
 - A section appended to this file: what was built, the numbers, and the gate's result.
 - Switches documented where they are read (`mac_switches.rs` or `shader_cache.rs`).
+
+## Phase 0 result (13 Dec 2026): gate not met
+
+**Built** (tools only, no game code; in `tools/direct-p0/`):
+
+- `ll2msl.py`: the program's DXIL disassembly as MSL, mechanically. Control flow is structured without
+  `goto` (MSL has none) from post-dominators of the forward graph: `if`/`else`, `while (true)` loops with
+  `break`/`continue`, an exit variable for loops with several exits. Bindings are the converter's own, so
+  the unchanged host could bind it (this is also most of the phase 1 contract):
+  - resource heap at buffer 0 in the constant address space, entries as `IRDescriptorTableEntry`; textures
+    read through structs with the texture at offset 8, raw buffers through the integer address;
+  - top-level argument buffer at 2: root constants, then the root SRV's address (view-stride table), then
+    the static-sampler table's address (offset 40; the converter reads static samplers from there, not
+    as constexpr samplers);
+  - Texture1D is a one-row 2D texture sampled at y = 0.5, as the converter takes it.
+- `slots.py`, `fields.py`: the heap slots the program reads, and which raw-buffer dwords it uses as
+  integers (for synthetic inputs).
+- `harness.sh`: a standalone x86_64 harness (D3DMetal's converter is x86_64 only) that converts the
+  container as the bridge does (launcher defaults, `WINMAC_METAL_FAST_IR=1`) and runs both on the same
+  synthetic inputs: output comparison texel by texel, GPU time with alternating command buffers.
+- `crates/winmac-shader/examples/translate.rs`: `TRANSLATE_HOST=1` also writes the container with the
+  root signature the Metal backend gives it, and the host's bindings as text.
+
+**Program:** 8bbcbda6008eaa37 translated with the game's options and `loose_math` (its launcher default).
+With loose math the module is already lean: 112 `and` and 125 `icmp` (1726 and 1451 without it).
+
+**Exactness:** bit-equal to the converter on all ten outputs. The only differences are texels of the two
+3D outputs that also differ between two runs of the converter's own pipeline (the program races on
+those writes). Getting there needed the converter's forms: FMad as `fma`, intrinsics as `fast::`, plain
+arithmetic and compares without fast-math, samplers from the table.
+
+**Speed** (M5, 1120x624 grid, median of 15–21 alternating runs, ms per dispatch):
+
+| Inputs | Converter | MSL | Gain |
+|---|---|---|---|
+| seed default, int fields 0 | 4.49 | 4.29 | 4.5 % |
+| seed 7 | 2.47 | 2.29 | 7.5 % |
+| seed 99 | 2.72 | 2.51 | 7.7 % |
+| int fields 1 | 4.86 | 4.59 | 5.7 % |
+| int fields 3 | 4.83 | 4.67 | 3.3 % |
+| MSL with `MTLMathModeFast` (not exact: 14k texels differ) | 4.49 | 4.12 | 8.1 % |
+
+Constexpr samplers instead of the table: the same time.
+
+**Gate (≥ 25 % with equal outputs): not met.** 3–8 % exact, 8 % with fast math. For this program the
+converter's descriptor ABI and code shapes cost little; Apple's backend compiles both to nearly the same.
+The plan's estimate (3–6 ms for the top programs) does not hold for 8bbcbda6: its ~1.3 ms in the game
+would give ~0.05–0.1 ms.
+
+**Limits of the measurement:** synthetic inputs (random textures, random floats in the constant buffers,
+a full-screen tile list), so the game's real paths (shadow maps, light counts) may weigh differently; the
+ratio was stable over five input sets. Register and spill counts were not measured (no tool for that
+offline; an Xcode capture of both pipelines would show them).
+
+**Lessons for anyone trying again:**
+- Apple's backend crashes (`MTLCompilerService` abort, "unable to legalize instruction ... inttoptr")
+  when the heap is read through a struct with a pointer-typed field and also through texture structs:
+  keep addresses as `ulong` and cast.
+- Two texture types read from one heap slot (8bbcbda6 reads one slot as float and as integer typed
+  buffer, another as `depth2d` and `texture2d`) get their handle loads merged; reading the second type
+  through `heap + gid.z` (zero, but opaque) keeps them apart.
+- The converter's AIR can be read and changed: take `MODULE_LIST` out of the metallib, `metal-opt -S`,
+  edit, `metal-as`, `metallib`; the harness takes it with `conv=`.
+
+Next, if the direct backend is to be tried again: a program whose converter output is known to be poor
+(heavy waterfalls, many descriptors per pixel), measured the same way first.
+
+## Phase 1 and a first game A/B (13 Dec 2026)
+
+**Host:** `WINMAC_DIRECT_MSL=<folder>` in `metal-bridge.sh` (`direct_msl`), off unless set. A compute program
+whose converter input has the FNV-1a hash h (the hash `WINMAC_METAL_GPU_TIMES` logs per pipeline) runs
+`<folder>/<h>.metal` (entry `main0`) in place of the converter's function; the converter still runs for the
+reflection. Nothing else changes: the MSL binds as the converter's output. A changed container has another
+hash, so a stale file is never used; a file that does not compile is logged and skipped.
+
+**Gate 1 (unchanged host binds a hand-made program in the game): met.** The containers `translate`
+(`TRANSLATE_HOST=1`) makes offline are byte-equal to the game's (`WINMAC_METAL_DUMP_COMPUTE`), for all five
+loose-math programs. The three MSL programs loaded (0.6–1.2 s compile each) and ran without GPU errors.
+
+**Translator:** `ll2msl.py` now also covers the wave64 programs be6ce5d8 and 922e1d0e (threadgroup arrays,
+barriers, ballots, wave min/max, typed-buffer stores, structured buffers, f16 conversion). They compile
+(6 and 9 s) but are not checked: with synthetic inputs they write almost nothing.
+
+**Game A/B** (one pair, spawn, `ab-run.sh warm`, `WINMAC_METAL_GPU_TIMES=2`; `tools/direct-p0/gputimes.py`
+over the last 24 five-second windows; runs 0606 off, 0613 on):
+
+| Program | Converter, µs per dispatch | MSL | Change |
+|---|---|---|---|
+| 8bbcbda6 | 474 | 438 | −7.6 % |
+| 776d835d | 501 | 435 | −13.1 % |
+| 940c2635 | 253 | 361 | +43 % (slower) |
+
+Frame GPU time with the timing overhead: 56.1 → 54.8 ms (one pair, within noise). The two faster programs
+save ~0.1 ms a frame together. 940c2635 is taken out (`target/direct-p0/msl-off`). Suspected cause: the
+opaque zero that keeps two-typed heap reads apart was `tid.z`, which made those heap loads per thread; it
+is now `simd_broadcast_first(tid.z)` (uniform). That is not measured in the game yet.
+
+**Assessment:** in the game the mechanical MSL is 8–13 % faster on the programs where it is exact and was
+measured. For the top compute programs that is a few tenths of a millisecond a frame. Most of the remaining
+cost in the large wave64 programs (be6ce5d8, 922e1d0e: ~8,000 selects and ~6,000 `and`s each) is the
+translator's wave64-on-32-lanes emulation in the module, which an MSL backend copies as it is.

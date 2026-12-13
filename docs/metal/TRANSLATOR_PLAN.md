@@ -202,3 +202,41 @@ as a plain multiply, `ftz` the identity, min/max without the signed-zero fix-up.
 spawn, measured after `pipelines_waiting` reached 0: on 35.6 / 34.7 ms GPU, off 36.7 / 35.5 ms (about -1 ms),
 no GPU errors, picture checked by the user. Desktop launcher default for be6ce5d8, 8bbcbda6, 776d835d,
 922e1d0e, 940c2635.
+
+## Halves walk (13 Dec 2026)
+
+**Measured** with the phase 0 harness of `DIRECT_BACKEND_PLAN.md` (`tools/direct-p0/harness.sh`, two containers through
+the converter, synthetic inputs that run the whole program: 2.1 M pixels of each output written; be6ce5d8 and
+922e1d0e, game options with loose math):
+
+| Translation | be6ce5d8 | 922e1d0e | Outputs |
+|---|---|---|---|
+| without `halves_walk` | −44 % | | equal |
+| without `halves_whole_wave` | −44 % | | equal |
+| without `halves_exchange` | −41 % | | equal |
+| `halves_local`, no walk, whole wave or exchange (3 seeds) | −36 to −43 % | −42 to −46 % | equal |
+| without `halves_coalesce`, `halves_exec_ballot` or `halves_local` alone | ±0.5 % | | equal |
+
+**Why:** the walk makes every lane run all the code round a hand-over with its EXEC bit clear, so the whole program
+runs predicated (`select`s on every write: ~4,200 `select i32` and ~9,000 i1 ops in be6ce5d8). The reads across the
+halves that need it are few (console disassembly, `TRANSLATE_DUMP=1`):
+
+- block 108 (twice more alike): `v_readfirstlane` + `v_cmp_eq` + `s_bcnt1`: "is this value the same in every lane",
+  the choice of a fast path that computes the same;
+- block 198 (and three more): `s_bcnt1 vcc` → `s_cbranch_scc0`: "does any lane need this block";
+- block 356: min and max over the wave's 64 lanes (DPP, `v_permlanex16`, `v_readlane` 32 and 0), then a branch on
+  their ratio;
+- blocks 360 and 725: the first lane loads or sets the tile's flag (the tile is the group's: the same in both halves).
+
+Half-local answers differ from the console's only where the two halves would decide differently (an "any lane" test
+true in one half only; the min/max ratio near its threshold).
+
+**Switch:** `WINMAC_HALVES_LOCAL_FOR=<hash,...>` (`crates/winmac-gpu/src/shader_cache.rs`, `halves_local_for`): the
+programs listed get `halves_local` and no exchange, walk or whole-wave code. Keyed like the global settings (the
+options are part of `translation_build`). Off unless set.
+
+**Game A/B** (13 Dec, two alternating pairs, `WINMAC_METAL_GPU_TIMES=2`, `tools/direct-p0/gputimes.py`; runs 0633/0639
+and 0646/0651): be6ce5d8 615 → 254 and 594 → 107 µs a dispatch, 922e1d0e 977 → 269 and 941 → 390 µs. At the spawn
+(night) the two ran in only 2–3 of ~24 five-second windows, so the frame's GPU time did not move (54.7 / 54.7 ms in the
+second pair). No GPU errors; the user found the picture normal (night). Desktop launcher default since 13 Dec
+(`WINMAC_HALVES_LOCAL_FOR=be6ce5d8,922e1d0e`); a daytime check is still to do.

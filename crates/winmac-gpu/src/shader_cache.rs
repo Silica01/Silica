@@ -873,6 +873,14 @@ pub(crate) fn host_shader_with(
     options.half_rate = half_rate_for(container);
     // Float rules not kept (mac, only the programs listed).
     options.loose_math = loose_math_for(container);
+    // Each 32-lane half its own wave instead of the walk and hand-overs (mac, only the programs listed).
+    if options.host_wave32 && halves_local_for(container) {
+        options.halves_local = true;
+        options.halves_exchange = false;
+        options.halves_walk = false;
+        options.halves_whole_wave = false;
+        options.halves_whole_wave_no_lds = false;
+    }
     let translate =
         |c: &[u8]| winmac_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
     let build = translation_build(options);
@@ -955,6 +963,39 @@ fn loose_math_for(container: &[u8]) -> bool {
     let on = list.iter().any(|h| hash.starts_with(h.as_str()));
     if on {
         tracing::info!(hash, "WINMAC_LOOSE_MATH: program translated without the console's float rules");
+    }
+    on
+}
+
+/// mac: `WINMAC_HALVES_LOCAL_FOR=<hash>[,<hash>...]` (prefixes of the 16 hex digits the log prints):
+/// those wave64 programs run with each 32-lane half answering reads across the console wave from its
+/// own lanes (`winmac_shader::emit::Options::halves_local`) in place of the hand-overs through
+/// group-shared memory and the walk that makes every lane run the code round them (`halves_exchange`,
+/// `halves_walk`, `halves_whole_wave`). Not exact where the console's wave reads across its halves
+/// (a whole-wave "any lane" test, a min/max over 64 lanes); the walk ran every lane through all of
+/// such a program, predicated. be6ce5d8 and 922e1d0e: 36–46 % less GPU time offline, outputs equal on
+/// synthetic inputs (docs/metal/TRANSLATOR_PLAN.md, "Halves walk"). Unset, none.
+fn halves_local_for(container: &[u8]) -> bool {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let list: Vec<String> = std::env::var("WINMAC_HALVES_LOCAL_FOR")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        if !list.is_empty() {
+            tracing::info!(programs = %list.join(","), "WINMAC_HALVES_LOCAL_FOR: these programs run each half as its own wave");
+        }
+        list
+    });
+    if list.is_empty() {
+        return false;
+    }
+    let hash = &blake3::hash(container).to_hex()[..16];
+    let on = list.iter().any(|h| hash.starts_with(h.as_str()));
+    if on {
+        tracing::info!(hash, "WINMAC_HALVES_LOCAL_FOR: program translated with half-local reads, no walk");
     }
     on
 }
