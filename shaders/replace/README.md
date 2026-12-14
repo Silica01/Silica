@@ -1,6 +1,25 @@
 # Replacement shaders
 
-**WinMac ships no replacement shaders.** This folder holds only the format description below and
+## Included compute shaders
+
+Eight `.compute.hlsl` files here come from [skuza-oss](https://github.com/skuza-oss) and upstream contributors (revision
+`b41937665944205050d39aca516887a53b2796c9`), GPL-3.0-or-later, as integrated in sahib453/WinMac `1f59afa` (2026-12-13).
+They run only for the programs `WINMAC_SHADER_REPLACE` names (the desktop launcher names all eight). Standing, 1080p
+balanced, M5 (2026-12-14): GPU 40.3 -> 38.1 ms a frame, 0 GPU errors. The timing comments in the files are upstream's.
+
+| Program | Work |
+|---|---|
+| `2dc364df5d3278b8`, `940c2635dc1312f4` | Radiance probe sampling |
+| `34fb51b8a0312e82` | Temporal indirect lighting |
+| `f0c91b4d2578f5bf` | Material masks |
+| `0908c3a85098c08c` | Cloud density |
+| `a25ed0e3d4d521ba` | Fluid projection |
+| `eae3498e6553afa8` | Raster classification |
+| `b1317a69b11072be` | Radix sort |
+
+## Other replacements
+
+Beyond these eight, WinMac ships no replacement shaders. This folder otherwise holds the format description below and
 `view_heap_layout.hlsli`, the heap layout include a replacement uses. Without replacements every program runs as
 translated, and the ray-traced lighting (`tools/macos/rays.sh`) stays off: it needs tracing replacements for the
 title's lighting programs. To use replacements of your own, put them here (or anywhere, with
