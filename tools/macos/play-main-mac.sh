@@ -75,6 +75,9 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # under a busy CPU was heard as a dropout. Measured upstream on a 24 GB M5 Pro only. It adds 20 ms of latency.
   # Rosetta keeps Wine's own behaviour. 0 turns it off.
   if [ "${WINMAC_WINE_ARM64:-0}" = 1 ]; then d WINMAC_AUDIO_CUSHION_MS 20; fi
+  # The title's Sleep without Wine's yield: with every core busy the yield held the mixer's pacing thread back for
+  # 10 ms at a time and the sound stuttered (docs/tuning.md). 0 gives Wine's own Sleep back.
+  d WINMAC_SLEEP_DIRECT 1
   # Off unless set: WINMAC_METAL_NATIVE_SAMPLES=1 leaves compute shaders' biased samples to Apple's converter (the
   # rewrite as gradient samples, WINMAC_BIAS_AS_GRADIENTS, is for D3DMetal, and its DerivFineX/Y are wrong where compute
   # threads are not quads and across a cube's faces) and the bridge keeps the converter's sample-NaN-to-zero flag on
