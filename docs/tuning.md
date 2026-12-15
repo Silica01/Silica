@@ -115,7 +115,7 @@ The pressure throttle reads which seat the player is in, for the one supported b
 
 | Mac | What to do |
 |---|---|
-| 16 GB | `WINMAC_SET=16gb` (reads `tools/macos/sets/16gb.txt`: textures given up earlier, shader containers kept on disk). Use 1280x720 and the performance upscaler mode |
+| 16 GB | `WINMAC_SET=16gb` (reads `tools/macos/sets/16gb.txt`: unused textures given up near the device's working set with `WINMAC_METAL_GOVERNOR=1`, shader containers kept on disk). Use 1280x720 and the performance upscaler mode |
 | 24 GB | Nothing; the launcher sets a Metal budget of 45 % of memory and logs memory every 5 s |
 | 32 GB | Nothing; as 24 GB |
 | 48 GB and more | Nothing. If runs slow down partway, see [SLOW-RUNS.md](SLOW-RUNS.md) for the wire limit |
@@ -126,7 +126,7 @@ If memory is tight or textures turn to coloured noise:
 |---|---|
 | `WINMAC_METAL_TEX_MIP_DROP=0..3` | Leaves out the finest levels of large textures (saves memory, less sharp). Default 0 |
 | `WINMAC_METAL_BUDGET_GB=<n>` | Above this the device gives empty heaps back at once |
-| `WINMAC_METAL_GOVERNOR=1` | Frees unused textures when the device nears its working set |
+| `WINMAC_METAL_GOVERNOR=1` | Frees unused textures when the device nears its working set, and refuses a settings change that resets the frame with less than 1.5 GiB of room. The `16gb` set turns it on (`0` turns it off). Its line once a minute says how much of the use is outside the residency set: that part is counted, and no pass can free it |
 
 ---
 
