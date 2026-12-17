@@ -183,6 +183,13 @@ fn main() -> Result<()> {
     winmac_core::logging::init("info");
     #[cfg(all(windows, feature = "heap-count", not(feature = "diagnostics")))]
     winmac_gpu::heap_count::log_every_30_s();
+    struct LogShutdown;
+    impl Drop for LogShutdown {
+        fn drop(&mut self) {
+            winmac_core::logging::shutdown();
+        }
+    }
+    let _log_shutdown = LogShutdown;
     // The audio recorder `run` starts for `WINMAC_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if winmac_hle::modules::audio::capture::child() {
