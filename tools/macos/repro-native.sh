@@ -7,13 +7,69 @@ set -u
 [ -n "${1:-}" ] || { echo "usage: $0 <the game's executable> [winmac arguments]" >&2; exit 2; }
 exe="$1"; shift
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-BRIDGE_DIR="${BRIDGE_DIR:-metal}"                       # a folder under target/ made by tools/macos/metal-bridge.sh
+WINE_IS_ARM64=0
+if [ "${WINMAC_WINE_ARM64:-0}" = 1 ]; then
+    WINE_IS_ARM64=1
+elif [ -n "${WINE:-}" ] && file -bL "$WINE" 2>/dev/null | head -n 1 | grep -q 'arm64'; then
+    WINE_IS_ARM64=1
+fi
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 d WINMAC_GPU metal
 d WINMAC_OUTPUT 1280x720
-d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\x86_64-windows\\winmac_metal.dll"
-export WINEDLLPATH="$REPO/target/$BRIDGE_DIR:${WINEDLLPATH:-}"
-d WINMAC_MSC_LIB "$REPO/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+if [ "$WINE_IS_ARM64" = 1 ]; then
+    BRIDGE_DIR="${BRIDGE_DIR:-metal-arm64}"
+    WIN_SUB=aarch64-windows
+    UNIX_SUB=aarch64-unix
+    bridge_root="$REPO/target/$BRIDGE_DIR"
+    if [ "$BRIDGE_DIR" = metal-arm64 ] && { [ ! -f "$bridge_root/$WIN_SUB/winmac_metal.dll" ] ||
+       [ ! -f "$bridge_root/$UNIX_SUB/winmac_metal.so" ] ||
+       [ "$REPO/tools/macos/metal-bridge.sh" -nt "$bridge_root/$UNIX_SUB/winmac_metal.so" ] ||
+       [ "$REPO/tools/metal/bridge/arm64-wine.h" -nt "$bridge_root/$UNIX_SUB/winmac_metal.so" ]; }; then
+        if [ -n "${WINMAC_METAL_CC:-}" ]; then
+            CC_WIN="$WINMAC_METAL_CC"
+        elif [ -n "${WINMAC_LLVM_MINGW:-}" ] && [ -x "$WINMAC_LLVM_MINGW/bin/arm64ec-w64-mingw32-clang" ]; then
+            CC_WIN="$WINMAC_LLVM_MINGW/bin/arm64ec-w64-mingw32-clang"
+        elif [ -x "$REPO/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang" ]; then
+            CC_WIN="$REPO/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang"
+        elif [ -n "${HOME:-}" ] && [ -x "$HOME/Library/Caches/winmac-macos-arm64/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang" ]; then
+            CC_WIN="$HOME/Library/Caches/winmac-macos-arm64/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang"
+        else
+            CC_WIN="arm64ec-w64-mingw32-clang"
+        fi
+        WINMAC_BRIDGE_ARCH=arm64 sh "$REPO/tools/macos/metal-bridge.sh" "$bridge_root" "$CC_WIN" || exit 1
+    fi
+    d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\$WIN_SUB\\winmac_metal.dll"
+    d WINMAC_METAL_DYLIB "$bridge_root/arm64-unix/winmac_metal.dylib"
+    export WINEDLLPATH="$bridge_root:${WINEDLLPATH:-}"
+    if [ -z "${WINMAC_MSC_LIB:-}" ]; then
+        if [ -f /usr/local/lib/libmetalirconverter.dylib ] && file -bL /usr/local/lib/libmetalirconverter.dylib 2>/dev/null | head -n 1 | grep -q 'arm64'; then
+            export WINMAC_MSC_LIB=/usr/local/lib/libmetalirconverter.dylib
+        else
+            for _cx_app in "/Applications/CrossOver Preview.app" "${HOME:+$HOME/Applications/CrossOver Preview.app}"; do
+                [ -n "$_cx_app" ] || continue
+                _cx_msc="$_cx_app/Contents/SharedSupport/CrossOver/lib/apple_gptk/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+                if [ -f "$_cx_msc" ] && file -bL "$_cx_msc" 2>/dev/null | head -n 1 | grep -q 'arm64'; then
+                    export WINMAC_MSC_LIB="$_cx_msc"
+                    break
+                fi
+            done
+            d WINMAC_MSC_LIB /usr/local/lib/libmetalirconverter.dylib
+        fi
+    fi
+else
+    BRIDGE_DIR="${BRIDGE_DIR:-metal}"                       # a folder under target/ made by tools/macos/metal-bridge.sh
+    d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\x86_64-windows\\winmac_metal.dll"
+    d WINMAC_METAL_DYLIB "$REPO/target/$BRIDGE_DIR/arm64-unix/winmac_metal.dylib"
+    export WINEDLLPATH="$REPO/target/$BRIDGE_DIR:${WINEDLLPATH:-}"
+    if [ -z "${WINMAC_MSC_LIB+x}" ]; then
+        _msc_default="$REPO/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+        if [ -n "${WINE:-}" ]; then
+            _msc_wine="$(dirname "$WINE")/../lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+            [ -f "$_msc_wine" ] && _msc_default="$_msc_wine"
+        fi
+        export WINMAC_MSC_LIB="$_msc_default"
+    fi
+fi
 d WINMAC_NATIVE_CLEAR_LOOPS 1
 d WINMAC_NATIVE_SSE4A 1
 d WINMAC_METAL_MEMLOG 1
