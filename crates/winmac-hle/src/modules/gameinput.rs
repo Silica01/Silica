@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -837,7 +837,20 @@ impl Hub {
         };
         // The settings menu's share: while it takes the input
         // The title gets pads at rest and no keys.
-        let (pads, keys, taken) = menu_input(pads, keys);
+        let (pads, mut keys, taken) = menu_input(pads, keys);
+        if !taken {
+            // F11 (VK_F11 = 0x7A) shows or hides the Metal Performance Advisor (from sahib453/WinMac 68b0f32).
+            static F11_HELD: AtomicBool = AtomicBool::new(false);
+            let f11 = keys.iter().any(|k| k.virtual_key == 0x7A);
+            if f11 && !F11_HELD.swap(true, Ordering::AcqRel) {
+                winmac_gpu::advisor::toggle();
+            } else if !f11 {
+                F11_HELD.store(false, Ordering::Release);
+            }
+            if f11 {
+                keys.retain(|k| k.virtual_key != 0x7A);
+            }
+        }
         let scripted: &[KeyState] = if taken { &[] } else { &scripted };
         let mouse = if taken { PadState::default() } else { mouse };
         let events = self
