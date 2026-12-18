@@ -147,6 +147,38 @@ if [ "$WINE_IS_ARM64" = 0 ]; then
         codesign --verify "$loader" 2> /dev/null || codesign -f -s - "$loader" > /dev/null 2>&1 ||
             echo "winmac.sh: could not sign $loader; MetalFX temporal upscaling will fall back to spatial" >&2
     done
+else
+    arm64_unix="$(dirname "$WINE")/../lib/wine/aarch64-unix"
+    arm64_app="$arm64_unix/wine.app"
+    if [ ! -x "$arm64_app/Contents/MacOS/wine" ]; then
+        echo "native ARM64 Wine loader is missing at $arm64_app: run tools/macos/setup-arm64.sh first (or unset WINMAC_WINE_ARM64 to run with Rosetta 2)" >&2
+        exit 1
+    fi
+    if ! codesign --verify "$arm64_app" 2> /dev/null; then
+        echo "native ARM64 Wine loader at $arm64_app is not validly signed: run tools/macos/setup-arm64.sh first (or unset WINMAC_WINE_ARM64 to run with Rosetta 2)" >&2
+        exit 1
+    fi
+    if [ -f "$arm64_unix/ntdll.so" ] && ! grep -a -q 'winmac-legacy-x18' "$arm64_unix/ntdll.so" &&
+        nm -u "$arm64_unix/ntdll.so" 2> /dev/null | grep -q '_os_set_custom_x18_abi_enabled'; then
+        for loader in "$WINE" "$arm64_app/Contents/MacOS/wine"; do
+            [ -f "$loader" ] || continue
+            sdk="$(otool -arch arm64 -l "$loader" 2> /dev/null | awk '
+                $1 == "Load" && $2 == "command" { in_ver = 0 }
+                $1 == "cmd" && ($2 == "LC_BUILD_VERSION" || $2 == "LC_VERSION_MIN_MACOSX") { in_ver = 1 }
+                in_ver && $1 == "sdk" { print $2; exit }
+            ')"
+            sdk_major="${sdk%%.*}"
+            case "$sdk_major" in
+                ''|*[!0-9]*) ;;
+                *)
+                    if [ "$sdk_major" -gt 0 ] && [ "$sdk_major" -lt 13 ]; then
+                        echo "native ARM64 Wine loader at $loader was linked against macOS SDK $sdk (< 13.0), which conflicts with ntdll.so's os_set_custom_x18_abi_enabled on macOS 26.4+: rebuild ARM64 Wine with tools/macos/setup-arm64.sh or use a loader linked against macOS SDK 13.0+" >&2
+                        exit 1
+                    fi
+                    ;;
+            esac
+        done
+    fi
 fi
 if [ "${WINMAC_DIAGNOSTICS:-0}" = 1 ]; then
     cargo build --quiet --release -p winmac --features diagnostics --target "$TARGET"
