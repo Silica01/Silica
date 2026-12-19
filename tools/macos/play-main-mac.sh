@@ -70,6 +70,11 @@ case " $* " in *series-s*) d WINMAC_PRESENT_PLANE 0; d WINMAC_PRESENT_COMPOSITE 
 # Native Metal (WINMAC_GPU=metal). On Macs with 32 GB or less: empty Metal heaps go back once the device holds more
 # than 45% of the Mac's memory, and memory is logged every 5 s.
 if [ "${WINMAC_GPU:-}" = metal ]; then
+  # Native ARM64 Wine (WINMAC_WINE_ARM64=1): a 20 ms reserve in front of CoreAudio for the title's output stream
+  # (coreaudio-underrun-cushion.patch, from sahib453/WinMac 09c0048). The stream holds one period, so one late wake
+  # under a busy CPU was heard as a dropout. Measured upstream on a 24 GB M5 Pro only. It adds 20 ms of latency.
+  # Rosetta keeps Wine's own behaviour. 0 turns it off.
+  if [ "${WINMAC_WINE_ARM64:-0}" = 1 ]; then d WINMAC_AUDIO_CUSHION_MS 20; fi
   # Off unless set: WINMAC_METAL_NATIVE_SAMPLES=1 leaves compute shaders' biased samples to Apple's converter (the
   # rewrite as gradient samples, WINMAC_BIAS_AS_GRADIENTS, is for D3DMetal, and its DerivFineX/Y are wrong where compute
   # threads are not quads and across a cube's faces) and the bridge keeps the converter's sample-NaN-to-zero flag on
