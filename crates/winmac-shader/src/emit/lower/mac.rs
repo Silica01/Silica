@@ -283,6 +283,9 @@ pub(crate) struct Mac {
     /// itself count as flushed ([`super::fast_math`], "Values the host
     /// flushed"; `emit::Options::host_flush`).
     pub host_flush: bool,
+    /// Shorter exact f16 roundings ([`super::f16_lean`],
+    /// `emit::Options::f16_lean`).
+    pub f16_lean: bool,
     /// Lane booleans computed once where their atoms are all defined
     /// (`Lower::boolean`; `emit::Options::bool_hoist`).
     pub bool_hoist: bool,

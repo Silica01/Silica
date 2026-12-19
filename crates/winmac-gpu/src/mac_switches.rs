@@ -275,6 +275,22 @@ pub(crate) fn host_flush() -> bool {
     })
 }
 
+/// Whether exact shorter f16 roundings apply
+/// (`winmac_shader::emit::Options::f16_lean`, `lower::f16_lean`): only with
+/// `WINMAC_F16_LEAN=1`. Produces the same bits as the default exact forms.
+pub(crate) fn f16_lean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_F16_LEAN").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "WINMAC_F16_LEAN=1: f16 narrowing by f32 addition, fused f16 multiply-adds through a round-to-odd sum"
+            );
+        }
+        on
+    })
+}
+
 /// Whether descriptors at root-given addresses are made in the block that
 /// reads them (`winmac_shader::emit::Options::handle_local`). Only with
 /// `WINMAC_HANDLE_LOCAL=1`. The same results, bit for bit.

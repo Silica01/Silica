@@ -505,3 +505,21 @@ fn the_legacy_multiply_compares_as_the_host_does() {
         with.shape.instructions
     );
 }
+
+#[test]
+fn f16_lean_reduces_instruction_count() {
+    // With WINMAC_F16_LEAN=1 forced for the whole suite, "off" cannot be had.
+    if std::env::var("WINMAC_F16_LEAN").is_ok_and(|v| v == "1") {
+        return;
+    }
+    // v_fma_f16 v0, v1, v2, v3 (VOP3 0x34B)
+    let fma_f16: [u32; 2] = [0xD74B_0000, 0x101 | (0x102 << 9) | (0x103 << 18)];
+    let base = lowered(&fma_f16, Mac::default());
+    let lean = lowered(&fma_f16, Mac { f16_lean: true, ..Mac::default() });
+    assert!(
+        lean.shape.instructions < base.shape.instructions,
+        "f16_lean should shrink v_fma_f16: {} -> {}",
+        base.shape.instructions,
+        lean.shape.instructions
+    );
+}

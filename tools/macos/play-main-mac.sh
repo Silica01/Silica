@@ -76,6 +76,11 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # Apple 10. This is a launcher default rather than a change in crates/winmac-gpu/src/shader_cache.rs, whose source is
   # part of the translation cache's key. WINMAC_BIAS_AS_GRADIENTS=1 still overrides.
   [ "${WINMAC_METAL_NATIVE_SAMPLES:-}" = 1 ] && d WINMAC_BIAS_AS_GRADIENTS 0
+  # The translator's shorter 16-bit float roundings, the same bits as its default ones (from sahib453/WinMac 63ebb66,
+  # a7069b4). Measured upstream on a 24 GB M5 Pro (18 Dec 2026): GPU time 30.4 -> 27.6 ms a frame standing still and
+  # 43.9 -> 41.2 ms looking at a crowd, no GPU error. The first launch with it translates every shader again.
+  # 0 turns it off.
+  d WINMAC_F16_LEAN 1
   mem=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
   if [ "$mem" -gt 0 ] && [ "$mem" -le 34359738368 ]; then
     d WINMAC_METAL_BUDGET_GB "$(awk -v m="$mem" 'BEGIN{printf "%.1f", m/1073741824*0.45}')"

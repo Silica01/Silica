@@ -1069,6 +1069,11 @@ pub struct Options {
     /// results, bit for bit, on Apple GPUs (`lower::fast_math`, "Values the
     /// host flushed"). Mac. The shader cache keys on it.
     pub host_flush: bool,
+    /// Shorter exact f16 roundings (`lower::f16_lean`; `WINMAC_F16_LEAN=1`):
+    /// nearest-even narrowing via f32 addition and fused `v_fma_f16` through a
+    /// round-to-odd sum. Produces the same bits. The shader cache keys on it.
+    /// Mac.
+    pub f16_lean: bool,
     /// A lane boolean (a node of the structurisation's decision diagrams:
     /// a guard, a lane mask read by `v_cndmask`, a branch condition) is
     /// computed once, at the end of the block that defines the last of its
@@ -1687,6 +1692,7 @@ fn emit_form_with(
             exec_half_ballot: options.halves_exec_ballot,
             fast_flush: options.fast_flush,
             host_flush: options.fast_flush && options.host_flush,
+            f16_lean: options.f16_lean,
             bool_hoist: options.bool_hoist,
             handle_local: options.handle_local,
             no_read_marks: options.no_read_marks,

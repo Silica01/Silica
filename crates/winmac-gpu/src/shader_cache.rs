@@ -679,6 +679,15 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    // And the shorter exact f16 roundings (`WINMAC_F16_LEAN=1`); off, nothing.
+    let key = if options.f16_lean {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"f16 lean");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And lane booleans made once where their atoms are defined
     // (`WINMAC_BOOL_HOIST=1`); off, nothing.
     let key = if options.bool_hoist {
@@ -830,6 +839,7 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         halves_exec_ballot: crate::mac_switches::exec_ballot(),
         fast_flush: crate::mac_switches::fast_flush(),
         host_flush: crate::mac_switches::host_flush(),
+        f16_lean: crate::mac_switches::f16_lean(),
         bool_hoist: crate::mac_switches::bool_hoist(),
         handle_local: crate::mac_switches::handle_local(),
         // mac (prep115): `WINMAC_READ_MARKS`, `WINMAC_WRITE_MARKS`.

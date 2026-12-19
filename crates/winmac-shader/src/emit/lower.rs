@@ -30,6 +30,7 @@ mod bvh;
 mod code_table;
 mod pages;
 mod exchange;
+mod f16_lean;
 mod f64_cvt;
 mod f64_sum;
 mod fast_math;
@@ -3187,6 +3188,9 @@ impl<'a> Lower<'a> {
         if self.f16_host() {
             return self.narrow16_host(f);
         }
+        if self.mode16 == Some(0) && self.f16_lean() {
+            return self.narrow16_rne(f);
+        }
         let rtz = self.mode16 == Some(3);
         let c = self.cur;
         let x = self.as_int(f);
@@ -3265,6 +3269,9 @@ impl<'a> Lower<'a> {
     /// of two finite f16s is exact in f32. TwoSum recovers the error of the
     /// f32 addition so a rounded sum at an f16 midpoint can be resolved.
     fn fma_f16(&mut self, a: V, b: V, addend: V, clamp: bool) -> V {
+        if self.f16_lean() {
+            return self.fma_f16_odd(a, b, addend, clamp);
+        }
         let c = self.cur;
         let m = &mut self.s.m;
         let product = m.bin(c, Bin::Mul, a, b);

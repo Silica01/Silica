@@ -51,6 +51,7 @@ const ORDER: Mac = Mac {
     exec_half_ballot: false,
     fast_flush: false,
     host_flush: false,
+    f16_lean: false,
     bool_hoist: false,
         handle_local: false,
     no_read_marks: false,
