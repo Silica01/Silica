@@ -15,7 +15,13 @@ fn main() {
         panic!("libdeflate: no sources at {} (set WINMAC_DEFLATE_SRC)", root.display());
     }
     let lib = root.join("lib");
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    // arm64ec (native ARM64 Wine): clang defines `__x86_64__` there too, and libdeflate would take its x86
+    // intrinsics, which do not build for ARM64EC. Without it libdeflate uses its portable C paths.
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("arm64ec") {
+        build.flag("-U__x86_64__");
+    }
+    build
         .include(&root)
         // (Its atomics, `stdatomic.h`, need C11: `/std:c11` under MSVC.)
         .std("c11")

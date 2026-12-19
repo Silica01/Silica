@@ -49,6 +49,8 @@
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
 
+#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code, unused_imports))]
+
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
@@ -247,6 +249,7 @@ extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     view
 }
 
+#[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     fn winmac_shadow_view_r12();
     fn winmac_shadow_view_r15();
@@ -258,6 +261,7 @@ unsafe extern "C" {
     fn winmac_track_clear_first();
 }
 
+#[cfg(target_arch = "x86_64")]
 // One routine for each of the six instructions (`track_slots`), called in
 // its place: the instruction itself for a slot below five, else the same
 // on the cell `track_cell` gives. `winmac_track_cell` takes the record,
@@ -491,6 +495,7 @@ winmac_track_clear_first:
 /// `frame_run_render_phases` as it was.
 static RUN_PHASES: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(target_arch = "x86_64")]
 /// In place of `frame_run_render_phases(list)`, whose first call makes the
 /// recording threads: before that call, the added threads' elements of the
 /// arrays marked so become copies of the build's last one (which no thread
@@ -724,6 +729,7 @@ fn asked(most: usize) -> Option<usize> {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 /// Gives the title in the image at `base` the recording threads
 /// [`asked`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
@@ -776,6 +782,14 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     }
 }
 
+/// arm64ec (native ARM64 Wine): the recording-thread patches are x86-64 routines, so the title keeps
+/// the five recording threads it was built for.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn recording_threads(_blake3_hex: &str, _base: usize) {
+    tracing::info!("recording threads: the title's {BUILT} on ARM64 (the extra ones need x86-64 routines)");
+}
+
+#[cfg(target_arch = "x86_64")]
 /// Steps 3 to 5, the count last: with any of them missing the title keeps
 /// its five threads.
 fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<usize, String> {

@@ -1,4 +1,5 @@
 //! A title function run again for threads the title was not built for.
+#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code, unused_imports, unused_macros))]
 //!
 //! The title keeps a copy of its render state per recording thread ("slot")
 //! and its state setters have two ways through them: on a recording thread
@@ -76,6 +77,7 @@ struct Entry {
     dirty: u32,
 }
 
+#[cfg(target_arch = "x86_64")]
 /// The calling thread's block of the title's static TLS.
 fn block() -> usize {
     let array: usize;
@@ -85,6 +87,7 @@ fn block() -> usize {
     unsafe { ((array + TLS_SLOT.load(Ordering::Relaxed)) as *const usize).read() }
 }
 
+#[cfg(target_arch = "x86_64")]
 /// Called by the thunk with the flag 0, before the function's first run:
 /// how many more runs follow it.
 extern "C" fn begin(entry: *const Entry) -> u32 {
@@ -102,6 +105,7 @@ extern "C" fn begin(entry: *const Entry) -> u32 {
     ADDED_COUNT.load(Ordering::Relaxed) as u32
 }
 
+#[cfg(target_arch = "x86_64")]
 /// Before each added run (`left` of them still to make, this one counted):
 /// the thread's bytes say it records for that slot.
 extern "C" fn pass(_entry: *const Entry, left: u32) {
@@ -122,6 +126,7 @@ extern "C" fn pass(_entry: *const Entry, left: u32) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 /// After the added runs, before the function runs as the title called it
 /// (last, so what it leaves in the calling thread's own state is what the
 /// title left there): the thread's two bytes as they were.
@@ -137,6 +142,7 @@ extern "C" fn restore(_entry: *const Entry) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 extern "C" fn end(entry: *const Entry) {
     // SAFETY: an entry of `replay_install`, never freed.
     let dirty = unsafe { (*entry).dirty };
@@ -177,6 +183,7 @@ macro_rules! run {
     };
 }
 
+#[cfg(target_arch = "x86_64")]
 // In: r11 = the function's `Entry`; everything else as the function's
 // caller left it. rax and r11 carry nothing between functions in the
 // title's calling convention.
@@ -264,6 +271,7 @@ std::arch::global_asm!(
     end = sym end,
 );
 
+#[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     fn winmac_replay_thunk();
 }
@@ -364,6 +372,7 @@ pub fn replayed() -> usize {
     REPLAYED.load(Ordering::Relaxed)
 }
 
+#[cfg(target_arch = "x86_64")]
 /// Detours each function of `functions` (its start, its end, and the dirty
 /// bits it sets in the added slots instead of running again, or 0) to the
 /// replay thunk. Returns the ones that could not be detoured, with why.
@@ -411,4 +420,11 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
         }
     }
     failed
+}
+
+/// Without x86-64 thunks (arm64ec, native ARM64 Wine) no function is run again: each is reported
+/// as not placed, and the title's recording threads draw as it was built for.
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, DetourError)> {
+    functions.iter().map(|&(target, ..)| (target, DetourError::NoRoom(target))).collect()
 }

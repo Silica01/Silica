@@ -62,6 +62,13 @@ fn main() {
     common.extend(listed(&root, "silk_sources.mk", "SILK_SOURCES_FLOAT"));
     common.extend(listed(&root, "opus_sources.mk", "OPUS_SOURCES"));
     common.extend(listed(&root, "opus_sources.mk", "OPUS_SOURCES_FLOAT"));
+    if arch == "arm64ec" {
+        let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+        let fatal = out.join("celt_fatal.c");
+        std::fs::write(&fatal, "#include <stdlib.h>\nvoid celt_fatal(const char *str, const char *file, int line)\n{ (void)str; (void)file; (void)line; abort(); }\n")
+            .expect("celt_fatal.c");
+        common.push(fatal);
+    }
     let mut avx2: Vec<PathBuf> = Vec::new();
     let mut sse41: Vec<PathBuf> = Vec::new();
     if x86 {
@@ -89,6 +96,11 @@ fn main() {
             .define("ENABLE_HARDENING", None)
             .warnings(false)
             .opt_level(2);
+        // arm64ec (native ARM64 Wine): its C runtime has no `fprintf` to link, which libopus's own
+        // `celt_fatal` calls; ours (`celt_fatal.c` below) aborts without a message.
+        if arch == "arm64ec" {
+            b.define("OVERRIDE_celt_fatal", None);
+        }
         if x86 {
             b.define("OPUS_HAVE_RTCD", None)
                 .define("CPU_INFO_BY_C", None)

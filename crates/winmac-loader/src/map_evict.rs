@@ -205,7 +205,7 @@ mod live {
     static STATE: Mutex<Option<Evict>> = Mutex::new(None);
 
     /// Called by the trampoline on the title's thread, once a frame.
-    extern "win64" fn tick() {
+    extern "system" fn tick() {
         // Nothing here may unwind into the title's code.
         let _ = std::panic::catch_unwind(|| {
             if let Ok(mut state) = STATE.try_lock()
@@ -283,9 +283,9 @@ mod live {
             // at the point of the frame where its box streamer is updated.
             let (unrequire, remove, busy) = unsafe {
                 (
-                    std::mem::transmute::<usize, unsafe extern "win64" fn(u32, u32)>(base + UNREQUIRE as usize),
-                    std::mem::transmute::<usize, unsafe extern "win64" fn(usize, u32) -> u32>(base + REMOVE as usize),
-                    std::mem::transmute::<usize, unsafe extern "win64" fn(usize, u32) -> u32>(base + BUSY as usize),
+                    std::mem::transmute::<usize, unsafe extern "system" fn(u32, u32)>(base + UNREQUIRE as usize),
+                    std::mem::transmute::<usize, unsafe extern "system" fn(usize, u32) -> u32>(base + REMOVE as usize),
+                    std::mem::transmute::<usize, unsafe extern "system" fn(usize, u32) -> u32>(base + BUSY as usize),
                 )
             };
             let due = self.waits.pass(&pieces, now, AGE, MOST);

@@ -309,6 +309,7 @@ static HOOK_TRAFFIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 
 /// A detour that calls the getter as it was and multiplies its `xmm0` by `$scale`. The flags are
 /// kept as they were; the stack stays 16-byte aligned for the call (8 at entry, + 8 + 0x20).
+#[cfg(target_arch = "x86_64")]
 macro_rules! pop_density_hook {
     ($name:ident, $orig:ident, $scale:ident) => {
         #[unsafe(naked)]
@@ -328,11 +329,80 @@ macro_rules! pop_density_hook {
     };
 }
 
+#[cfg(target_arch = "x86_64")]
 pop_density_hook!(ped_desired_scale_hook, ORIG_PED_DESIRED_SCALE, HOOK_CROWD_CAP);
+#[cfg(target_arch = "x86_64")]
 pop_density_hook!(ped_density_hook, ORIG_PED_DENSITY, HOOK_CROWD);
+#[cfg(target_arch = "x86_64")]
 pop_density_hook!(ped_scenario_density_hook, ORIG_PED_SCENARIO_DENSITY, HOOK_CROWD);
+#[cfg(target_arch = "x86_64")]
 pop_density_hook!(vehicle_density_hook, ORIG_VEHICLE_DENSITY, HOOK_TRAFFIC);
+#[cfg(target_arch = "x86_64")]
 pop_density_hook!(vehicle_parked_density_hook, ORIG_VEHICLE_PARKED_DENSITY, HOOK_TRAFFIC);
+
+/// The five detours' addresses, in the order of the macro uses above.
+#[cfg(target_arch = "x86_64")]
+fn pop_density_hook_addrs() -> [usize; 5] {
+    [
+        ped_desired_scale_hook as *const () as usize,
+        ped_density_hook as *const () as usize,
+        ped_scenario_density_hook as *const () as usize,
+        vehicle_density_hook as *const () as usize,
+        vehicle_parked_density_hook as *const () as usize,
+    ]
+}
+
+/// arm64ec (native ARM64 Wine): the title's callers are x86-64 code, and arm64ec builds no x86-64
+/// naked functions, so the same five detours are written as x86-64 bytes into executable memory
+/// (the approach of sahib453/WinMac f788711): `pushfq; sub rsp, 0x20; mov rax, &orig; call [rax];
+/// mov rax, &scale; mulss xmm0, [rax]; add rsp, 0x20; popfq; ret`.
+#[cfg(not(target_arch = "x86_64"))]
+fn pop_density_hook_addrs() -> [usize; 5] {
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicU32;
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(addr: *const core::ffi::c_void, size: usize, ty: u32, prot: u32) -> *mut core::ffi::c_void;
+        fn VirtualProtect(addr: *const core::ffi::c_void, size: usize, prot: u32, old: *mut u32) -> i32;
+    }
+    const STRIDE: usize = 64;
+    static SLAB: OnceLock<usize> = OnceLock::new();
+    let base = *SLAB.get_or_init(|| {
+        let pairs: [(&AtomicUsize, &AtomicU32); 5] = [
+            (&ORIG_PED_DESIRED_SCALE, &HOOK_CROWD_CAP),
+            (&ORIG_PED_DENSITY, &HOOK_CROWD),
+            (&ORIG_PED_SCENARIO_DENSITY, &HOOK_CROWD),
+            (&ORIG_VEHICLE_DENSITY, &HOOK_TRAFFIC),
+            (&ORIG_VEHICLE_PARKED_DENSITY, &HOOK_TRAFFIC),
+        ];
+        let size = pairs.len() * STRIDE;
+        // SAFETY: a private slab for five 64-byte stubs, written, then made executable and read-only.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+            assert!(!mem.is_null(), "VirtualAlloc failed for the population density stubs");
+            for (i, &(orig, scale)) in pairs.iter().enumerate() {
+                let mut stub = [0xCCu8; STRIDE];
+                stub[0..5].copy_from_slice(&[0x9C, 0x48, 0x83, 0xEC, 0x20]);
+                stub[5..7].copy_from_slice(&[0x48, 0xB8]);
+                stub[7..15].copy_from_slice(&(orig as *const AtomicUsize as u64).to_le_bytes());
+                stub[15..17].copy_from_slice(&[0xFF, 0x10]);
+                stub[17..19].copy_from_slice(&[0x48, 0xB8]);
+                stub[19..27].copy_from_slice(&(scale as *const AtomicU32 as u64).to_le_bytes());
+                stub[27..31].copy_from_slice(&[0xF3, 0x0F, 0x59, 0x00]);
+                stub[31..37].copy_from_slice(&[0x48, 0x83, 0xC4, 0x20, 0x9D, 0xC3]);
+                std::ptr::copy_nonoverlapping(stub.as_ptr(), mem.add(i * STRIDE), STRIDE);
+            }
+            let mut old = 0;
+            VirtualProtect(mem.cast(), size, PAGE_EXECUTE_READ, &mut old);
+            mem as usize
+        }
+    });
+    [base, base + STRIDE, base + 2 * STRIDE, base + 3 * STRIDE, base + 4 * STRIDE]
+}
 
 /// Detours the title's population density getters in the image at `base`, so the crowd and
 /// traffic density options scale spawns live. A group whose detours are not all placed stays at
@@ -357,14 +427,15 @@ pub fn population(blake3_hex: &str, base: usize) {
             }
         }
     };
+    let hook_addrs = pop_density_hook_addrs();
     let crowd = [
-        ("ped desired scale", &p.ped_desired_scale, ped_desired_scale_hook as *const () as usize, &ORIG_PED_DESIRED_SCALE),
-        ("ped density", &p.ped_density, ped_density_hook as *const () as usize, &ORIG_PED_DENSITY),
-        ("ped scenario density", &p.ped_scenario_density, ped_scenario_density_hook as *const () as usize, &ORIG_PED_SCENARIO_DENSITY),
+        ("ped desired scale", &p.ped_desired_scale, hook_addrs[0], &ORIG_PED_DESIRED_SCALE),
+        ("ped density", &p.ped_density, hook_addrs[1], &ORIG_PED_DENSITY),
+        ("ped scenario density", &p.ped_scenario_density, hook_addrs[2], &ORIG_PED_SCENARIO_DENSITY),
     ];
     let traffic = [
-        ("vehicle density", &p.vehicle_density, vehicle_density_hook as *const () as usize, &ORIG_VEHICLE_DENSITY),
-        ("vehicle parked density", &p.vehicle_parked_density, vehicle_parked_density_hook as *const () as usize, &ORIG_VEHICLE_PARKED_DENSITY),
+        ("vehicle density", &p.vehicle_density, hook_addrs[3], &ORIG_VEHICLE_DENSITY),
+        ("vehicle parked density", &p.vehicle_parked_density, hook_addrs[4], &ORIG_VEHICLE_PARKED_DENSITY),
     ];
     let crowd_placed = crowd.iter().take_while(|&&(n, f, h, o)| place(n, f, h, o)).count();
     let traffic_placed = traffic.iter().take_while(|&&(n, f, h, o)| place(n, f, h, o)).count();

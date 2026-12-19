@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(all(test, winmac_dxc_metal))]
 use bridge::RegionArgs;
+use bridge::{HostMemoryArgs, VmDetachArgs, VmRemapArgs};
 use bridge::{
     Bridge, Call, InitArgs, LayerArgs, NewBufferArgs, PanelArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs,
     WaitArgs, ResidentArgs, WrapArgs,
@@ -299,6 +300,50 @@ impl Metal {
         let mut a = ReleaseArgs { handle };
         // SAFETY: the entry's struct; the handle is no longer used.
         unsafe { self.bridge.call(Call::Release, &mut a) };
+    }
+
+    /// Aliases `[src, src + size)` onto `[target, target + size)` in this task
+    /// via native `mach_vm_remap` on the Unix side.
+    ///
+    /// # Safety
+    /// Both ranges must be page-aligned and owned by the caller.
+    pub(crate) unsafe fn vm_remap(&self, target: u64, src: u64, size: u64, flags: i32) -> (bool, i32, u64) {
+        let mut a = VmRemapArgs {
+            target,
+            src,
+            size,
+            flags: flags as u64,
+            ..Default::default()
+        };
+        // SAFETY: the entry's struct; caller upholds alignment and ownership.
+        unsafe { self.bridge.call(Call::VmRemap, &mut a) };
+        (a.ok != 0, a.kr as u32 as i32, a.out_addr)
+    }
+
+    /// Detaches `[target, target + size)` back to fresh zeroed anonymous RW pages
+    /// via native `mmap(MAP_PRIVATE | MAP_FIXED | MAP_ANON)` on the Unix side.
+    ///
+    /// # Safety
+    /// The caller must own `[target, target + size)`.
+    pub(crate) unsafe fn vm_detach(&self, target: u64, size: u64) -> bool {
+        let mut a = VmDetachArgs { target, size, ok: 0 };
+        // SAFETY: the entry's struct; caller owns the mapping.
+        unsafe { self.bridge.call(Call::VmDetach, &mut a) };
+        a.ok != 0
+    }
+
+    /// Queries macOS host memory counters (`hw.memsize`, `kern.memorystatus_level`,
+    /// `vm.compressor_bytes_used`, `vm.swapusage`) via native `sysctlbyname`.
+    pub(crate) fn host_memory(&self) -> Option<(u64, u64, Option<u64>, Option<u64>)> {
+        let mut a = HostMemoryArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::HostMemory, &mut a) };
+        (a.ok != 0).then_some((
+            a.total,
+            a.level,
+            (a.has_compressor != 0).then_some(a.compressor),
+            (a.has_swap != 0).then_some(a.swap),
+        ))
     }
 
     /// A compute pipeline from a DXIL container that carries its root
