@@ -846,6 +846,8 @@ impl Metal {
             crate::texback::log(frames);
             // mac: `WINMAC_METAL_HSYNC_AHEAD`'s side this window and its counts.
             let (hsync_ahead, ahead) = crate::descriptor::told_ahead::window_ended(frames);
+            crate::descriptor::metal::shadow_log(frames);
+            crate::descriptor::metal::buffer_cache_log(frames);
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),

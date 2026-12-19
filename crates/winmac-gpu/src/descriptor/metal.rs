@@ -100,6 +100,14 @@ struct SlotMeta {
     /// view of (0: none). Such an entry is never kept: the handle's texture
     /// changes under it.
     mip: u64,
+    /// mac: the shadow typed view the entry names, counted as shown by this slot ([`ShadowHold`]); none unless
+    /// the shadows' uses are counted ([`shadow_uses_on`]).
+    shadow: Option<ShadowHold>,
+    /// mac: a buffer entry's wrap handle (its pin) and the range named for computed addresses
+    /// (`pages::name_holding`), for a kept buffer entry ([`buffer_cache_on`]); whether the entry must not be kept.
+    wrap_handle: u64,
+    named: (u64, u64),
+    no_cache: bool,
 }
 
 /// `WINMAC_METAL_VIEW_CACHE=1`: the entries made
@@ -137,6 +145,18 @@ struct CachedMetalView {
     owner: Option<Weak<crate::metal::texture::MetalTexture>>,
     texture: Option<Weak<crate::metal::texture::MetalTexture>>,
     depth: Option<(Weak<crate::metal::texture::MetalTexture>, bool)>,
+    /// mac: a buffer entry's wrap ([`buffer_cache_on`]); none for the others.
+    wrap: Option<BufferWrap>,
+}
+
+/// mac: what a kept buffer entry needs besides the entry: its wrap's id and handle, the wraps' move epoch it was
+/// made in (it is not used once that moves), and the range it named.
+#[derive(Clone, Copy)]
+struct BufferWrap {
+    wrap_id: u64,
+    handle: u64,
+    epoch: u64,
+    named: (u64, u64),
 }
 
 /// A kept entry whose textures are all still live.
@@ -148,6 +168,131 @@ struct ResolvedCachedView {
     level: u8,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
+    wrap: Option<BufferWrap>,
+}
+
+/// mac: `WINMAC_METAL_BUFFER_CACHE=1` (off unless set): entries of buffer views (constant, table and placed) are
+/// kept by record while the wraps' move epoch (`crate::metal::memory::move_epoch`) stays where it was when they
+/// were made: a heap sync made the same buffer view record ~25,000 times a frame in the city, for slots the title
+/// copies it to (76 % of buffer entries made had been made that frame, 12 % 1-3 frames before). A slot written
+/// from one pins its wrap, names its range and notes its use as a making does. Not kept: views cut short, typed
+/// views of shadows (their slots count their shadows), and any with a texture. Kept per thread: the recording
+/// threads write the same hot records, and a shared cache's lock on them cost as much as the making it saved.
+/// Measured (16 GB M5, city): ~29,000 slots a frame written from kept entries, heap mirroring's thread time
+/// 5-15 % lower, standing still 12.2 / 20.3 fps against 12.2 / 19.5 off, no GPU errors.
+fn buffer_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_METAL_BUFFER_CACHE");
+        if on {
+            tracing::info!("WINMAC_METAL_BUFFER_CACHE=1: buffer view entries are kept by record while no wrap moves");
+        }
+        on
+    })
+}
+
+/// Kept buffer entries a thread holds at most: past it its cache is emptied.
+const BUFFER_CACHE_CAP: usize = 8192;
+
+/// A hasher for record keys (64 bits already spread over generation and index): one multiply.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (n ^ (n >> 29)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type KeyMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<KeyHasher>>;
+
+struct BufferShard {
+    epoch: u64,
+    entries: KeyMap<CachedMetalView>,
+}
+
+thread_local! {
+    /// Each thread's kept buffer entries: the recording threads write the same records into many slots at
+    /// once, and a shared cache's lock on a hot record was most of a lookup's time.
+    static BUFFER_CACHE: std::cell::RefCell<Option<BufferShard>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Slots written from a kept buffer entry, and thread caches emptied because the epoch moved or the cap was reached.
+static BUFFER_HITS: AtomicU64 = AtomicU64::new(0);
+static BUFFER_CLEARS: AtomicU64 = AtomicU64::new(0);
+
+fn lookup_buffer_cache(key: u64) -> Option<ResolvedCachedView> {
+    let now = crate::metal::memory::move_epoch();
+    BUFFER_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let shard = c.as_mut()?;
+        if shard.epoch != now {
+            if !shard.entries.is_empty() {
+                BUFFER_CLEARS.fetch_add(1, Ordering::Relaxed);
+            }
+            shard.entries.clear();
+            shard.epoch = now;
+            return None;
+        }
+        let c = shard.entries.get(&key)?;
+        let wrap = c.wrap.filter(|w| w.epoch == now)?;
+        Some(ResolvedCachedView {
+            entry: c.entry,
+            words: c.words,
+            stride_val: c.stride_val,
+            null_view: c.null_view,
+            level: 0,
+            texture: None,
+            depth: None,
+            wrap: Some(wrap),
+        })
+    })
+}
+
+fn insert_buffer_cache(entries: &mut Vec<(u64, CachedMetalView)>) {
+    if entries.is_empty() {
+        return;
+    }
+    let now = crate::metal::memory::move_epoch();
+    BUFFER_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let shard = c.get_or_insert_with(|| BufferShard { epoch: now, entries: KeyMap::default() });
+        for (key, e) in entries.drain(..) {
+            if e.wrap.is_none_or(|w| w.epoch != now) {
+                continue;
+            }
+            if shard.epoch != now || shard.entries.len() >= BUFFER_CACHE_CAP {
+                if !shard.entries.is_empty() {
+                    BUFFER_CLEARS.fetch_add(1, Ordering::Relaxed);
+                }
+                shard.entries.clear();
+                shard.epoch = now;
+            }
+            shard.entries.insert(key, e);
+        }
+    });
+}
+
+/// mac: the buffer cache's line with the frame summary ([`buffer_cache_on`]).
+pub(crate) fn buffer_cache_log(frames: f64) {
+    if !buffer_cache_on() {
+        return;
+    }
+    let hits = BUFFER_HITS.swap(0, Ordering::Relaxed);
+    let clears = BUFFER_CLEARS.swap(0, Ordering::Relaxed);
+    tracing::info!(
+        "metal buffer cache: {:.0} slots a frame written from a kept buffer entry; {:.1} thread caches emptied a frame (a wrap moved or full)",
+        hits as f64 / frames.max(1.0),
+        clears as f64 / frames.max(1.0)
+    );
 }
 
 /// Kept entries by view index: shard `i % 64`, place `i / 64`.
@@ -186,6 +331,7 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
         level: cached.level,
         texture,
         depth,
+        wrap: None,
     })
 }
 
@@ -207,8 +353,11 @@ fn keep_cached(entries: &mut Vec<(u32, u32, CachedMetalView)>, forgot_before: u6
     }
     let mut table = Vec::with_capacity(entries.len());
     let mut placed = Vec::new();
+    let mut buffers = Vec::new();
     for (i, generation, c) in entries.drain(..) {
-        if super::inline::kind(generation) == 0 {
+        if c.wrap.is_some() {
+            buffers.push((u64::from(generation) << 32 | u64::from(i), c));
+        } else if super::inline::kind(generation) == 0 {
             table.push((i, c));
         } else {
             placed.push((u64::from(generation) << 32 | u64::from(i), c));
@@ -216,6 +365,7 @@ fn keep_cached(entries: &mut Vec<(u32, u32, CachedMetalView)>, forgot_before: u6
     }
     insert_view_cache_batch(&mut table, forgot_before);
     insert_placed_cache_batch(&mut placed);
+    insert_buffer_cache(&mut buffers);
 }
 
 /// Keeps `entries`, unless a view was let go since `forgot_before`
@@ -410,6 +560,10 @@ pub(crate) struct MetalHeap {
     texback_bits: Box<[AtomicU64]>,
     /// Slots with entries the GPU has yet to write ([`MetalHeap::set`]).
     late_bits: Box<[AtomicU64]>,
+    /// mac: the shadow typed view each slot shows, as a [`ShadowHold`]'s raw pointer (0: none); empty unless the
+    /// shadows' uses are counted ([`shadow_uses_on`]). Written under the slot's stripe lock, by [`forget_uses`]
+    /// and when the heap goes.
+    slot_shadows: Box<[std::sync::atomic::AtomicUsize]>,
 }
 
 // SAFETY: the entries are plain memory written slot by slot; the handle is a
@@ -484,6 +638,11 @@ impl MetalHeap {
             texback_slots: RwLock::new(HashMap::new()),
             texback_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             late_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            slot_shadows: if !sampler && (cfg!(test) || shadow_uses_on()) {
+                (0..count).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect()
+            } else {
+                Box::default()
+            },
         };
         if !sampler {
             // The null views shaders read where a slot holds no buffer view:
@@ -589,6 +748,24 @@ impl MetalHeap {
             return None;
         }
         self.texback_slots.read().unwrap_or_else(|e| e.into_inner()).get(&index).map(|&r| r as This)
+    }
+
+    /// mac: slot `index` shows shadow typed view `hold` from here (none: no shadow), and no longer the one it
+    /// showed: that one is released, after the new one was taken, so a slot written again with a view of the same
+    /// shadow never leaves it unshown in between.
+    #[inline]
+    fn show_shadow(&self, index: usize, hold: Option<ShadowHold>) {
+        let Some(slot) = self.slot_shadows.get(index) else {
+            return;
+        };
+        if hold.is_none() && slot.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let old = slot.swap(hold.map_or(0, ShadowHold::into_raw), Ordering::AcqRel);
+        if old != 0 {
+            // SAFETY: a slot holds what `ShadowHold::into_raw` gave, and the swap took it out of the slot.
+            drop(unsafe { ShadowHold::from_raw(old) });
+        }
     }
 
     /// Makes every slot's entry again where its record changed: slot `i`'s
@@ -743,8 +920,9 @@ impl MetalHeap {
                     drop_item = self.clear_in_stripe(&mut stripe, idx);
                     None
                 } else if let Some(hit) = self.cached_view(cache, i, generation, frame) {
-                    drop_item = self.write_cached_in_stripe(&mut stripe, idx, key, hit);
-                    None
+                    let (d, n) = self.write_cached_in_stripe(&mut stripe, idx, key, hit);
+                    drop_item = d;
+                    n
                 } else {
                     forgot_before = super::views_forgot();
                     let view = view_at(i, generation);
@@ -794,8 +972,12 @@ impl MetalHeap {
                             drops.push(d);
                         }
                     } else if let Some(hit) = self.cached_view(cache, i, generation, frame) {
-                        if let Some(d) = self.write_cached_in_stripe(&mut stripe, idx, key, hit) {
+                        let (d, n) = self.write_cached_in_stripe(&mut stripe, idx, key, hit);
+                        if let Some(d) = d {
                             drops.push(d);
+                        }
+                        if let Some(u) = n {
+                            noted.push(u);
                         }
                     } else {
                         stripe_live.push((idx, key));
@@ -886,6 +1068,7 @@ impl MetalHeap {
         }
         self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(0, Ordering::Relaxed);
+        self.show_shadow(idx_u, None);
         self.set(index, unwritten(self.sampler), false, old_tex.as_ref());
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
@@ -926,6 +1109,7 @@ impl MetalHeap {
         let mut old_depth = None;
         let mut meta = SlotMeta::default();
         let epoch_before = crate::metal::memory::wrap_epoch();
+        let move_before = crate::metal::memory::move_epoch();
         // The slot stops showing its texture before the new entry is made, so
         // that a texture this slot alone showed from a finer level can be
         // made smaller for it (`WINMAC_METAL_TEX_VIEW_LEVELS`).
@@ -947,6 +1131,8 @@ impl MetalHeap {
             Some(v) => entry(v, self.sampler, &mut meta),
             None => unwritten(self.sampler),
         };
+        let had_shadow = meta.shadow.is_some();
+        self.show_shadow(idx_u, meta.shadow.take());
         let revisit = meta.revisit;
         let new_tex = meta.texture;
         let new_depth = meta.depth;
@@ -983,7 +1169,39 @@ impl MetalHeap {
                 owner: meta.cache_owner.as_ref().map(Arc::downgrade),
                 texture: new_tex.as_ref().map(Arc::downgrade),
                 depth: new_depth.as_ref().map(|(t, unordered)| (Arc::downgrade(t), *unordered)),
+                wrap: None,
             });
+        // mac (`WINMAC_METAL_BUFFER_CACHE`): a buffer entry of a wrap, whole, no texture, not a shadow's.
+        let cached = cached.or_else(|| {
+            (cache
+                && buffer_cache_on()
+                && !self.sampler
+                && has_view
+                && wrap_id != 0
+                && meta.missed_va == 0
+                && meta.wrap_handle != 0
+                && !meta.no_cache
+                && !had_shadow
+                && !revisit
+                && meta.mip == 0
+                && new_texback.is_none()
+                && new_tex.is_none()
+                && new_depth.is_none()
+                && meta.cache_owner.is_none())
+            .then(|| CachedMetalView {
+                generation,
+                sampler: false,
+                entry,
+                words,
+                stride_val,
+                null_view,
+                level: 0,
+                owner: None,
+                texture: None,
+                depth: None,
+                wrap: Some(BufferWrap { wrap_id, handle: meta.wrap_handle, epoch: move_before, named: meta.named }),
+            })
+        });
         if cache && has_view && self.cacheable(generation) {
             VIEW_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
         }
@@ -1090,6 +1308,12 @@ impl MetalHeap {
 
     /// The kept entry of view `(i, generation)` for this heap, if kept and live.
     fn cached_view(&self, cache: bool, i: u32, generation: u32, frame: u64) -> Option<ResolvedCachedView> {
+        if cache && !self.sampler && buffer_cache_on()
+            && let Some(hit) = lookup_buffer_cache(u64::from(generation) << 32 | u64::from(i))
+        {
+            BUFFER_HITS.fetch_add(1, Ordering::Relaxed);
+            return Some(hit);
+        }
         if !cache || !self.cacheable(generation) {
             return None;
         }
@@ -1112,11 +1336,14 @@ impl MetalHeap {
         index: u32,
         key: u64,
         hit: ResolvedCachedView,
-    ) -> Option<(
-        Option<super::ViewPin>,
-        Option<Arc<crate::metal::texture::MetalTexture>>,
-        Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
-    )> {
+    ) -> (
+        Option<(
+            Option<super::ViewPin>,
+            Option<Arc<crate::metal::texture::MetalTexture>>,
+            Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
+        )>,
+        Option<(u64, u32)>,
+    ) {
         let idx_u = index as usize;
         let bit = 1u64 << (idx_u & 63);
         let had_tex = (self.tex_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0;
@@ -1126,7 +1353,17 @@ impl MetalHeap {
             crate::metal::texture::note_slot_level(old, self.slot_levels[idx_u].load(Ordering::Relaxed), false);
         }
         self.slot_nulls[idx_u].store(hit.null_view, Ordering::Relaxed);
-        self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
+        // mac: a kept buffer entry does what its making did for its wrap: pinned, its range named, its use noted.
+        let wrap_id = hit.wrap.map_or(0, |w| w.wrap_id);
+        let mut wrap_noted = None;
+        if let Some(w) = hit.wrap {
+            crate::metal::memory::pin(w.handle);
+            pages::name_holding(w.named.0, w.named.1);
+            let chunk = index >> WRAP_CHUNK_SHIFT;
+            wrap_noted = (!self.chunk_has_wrap(chunk, w.wrap_id)).then_some((w.wrap_id, chunk));
+        }
+        self.slot_wraps[idx_u].store(wrap_id, Ordering::Relaxed);
+        self.show_shadow(idx_u, None);
         if let Some(new) = hit.texture.as_ref() {
             crate::metal::texture::note_slot_level(new, hit.level, true);
             self.slot_levels[idx_u].store(hit.level, Ordering::Relaxed);
@@ -1178,7 +1415,7 @@ impl MetalHeap {
             unsafe { strides.at.cast::<u32>().add(idx_u).write_volatile(hit.stride_val) };
         }
         self.keys[idx_u].store(key, Ordering::Release);
-        (old_tex.is_some() || old_depth.is_some()).then_some((None, old_tex, old_depth))
+        ((old_tex.is_some() || old_depth.is_some()).then_some((None, old_tex, old_depth)), wrap_noted)
     }
 
     /// Writes slot `index`'s entry, or with `WINMAC_METAL_LATE_ENTRIES` has
@@ -1226,6 +1463,7 @@ impl MetalHeap {
             }
             let mut meta = SlotMeta::default();
             let entry = entry(view, self.sampler, &mut meta);
+            self.show_shadow(i, meta.shadow.take());
             let old = match meta.texture {
                 Some(t) => {
                     crate::metal::texture::note_slot_level(&t, meta.level, true);
@@ -1273,7 +1511,7 @@ impl MetalHeap {
             } else if tag != VIEW_TAG || key == 0 {
                 (self.clear_in_stripe(&mut stripe, index), None)
             } else if let Some(hit) = self.cached_view(cache, i, generation, frame) {
-                (self.write_cached_in_stripe(&mut stripe, index, key, hit), None)
+                self.write_cached_in_stripe(&mut stripe, index, key, hit)
             } else {
                 let forgot_before = super::views_forgot();
                 let view = view_at(i, generation);
@@ -1402,6 +1640,7 @@ fn forget_uses(wrap_id: u64) {
         for slot in first..last {
             if h.slot_wraps[slot].load(Ordering::Relaxed) == wrap_id {
                 h.slot_wraps[slot].store(0, Ordering::Relaxed);
+                h.show_shadow(slot, None);
                 h.keys[slot].store(FORGOTTEN_KEY, Ordering::Release);
                 let null_view = h.slot_nulls[slot].load(Ordering::Relaxed);
                 let view = if null_view != 0 { null_view } else { default_stand };
@@ -1645,6 +1884,13 @@ impl Drop for MetalHeap {
         let self_addr = self as *const MetalHeap as usize;
         forget_missed_heap(self_addr);
         forget_late(self_addr);
+        for slot in self.slot_shadows.iter() {
+            let old = slot.swap(0, Ordering::AcqRel);
+            if old != 0 {
+                // SAFETY: a slot holds what `ShadowHold::into_raw` gave, and the swap took it out of the slot.
+                drop(unsafe { ShadowHold::from_raw(old) });
+            }
+        }
         for stripe in self.slot_locks.iter() {
             let textures = std::mem::take(&mut *stripe.lock().unwrap_or_else(|e| e.into_inner()));
             for (index, t) in textures {
@@ -2184,6 +2430,8 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
     let entry = match place {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
+            meta.wrap_handle = p.handle;
+            meta.named = (at + offset, size);
             if typed.is_none() && (p.left as u64) < size {
                 // Cut short: the slot is made again when the rest arrives.
                 meta.missed_va = cut_waits_on(at + offset, size);
@@ -2275,6 +2523,293 @@ struct ShadowTyped {
     /// What it copies, for `WINMAC_METAL_SHADOW_REFRESH`: the title's bytes (address and length), where they go
     /// (the CPU address of its piece of the buffer) and the fourth word of a widened RGB32 element.
     source: (u64, usize, usize, Option<u32>),
+    /// The heap slots that show it ([`ShadowHold`]); nothing counts in it unless [`shadow_uses_on`].
+    uses: Arc<ShadowUse>,
+}
+
+/// mac: how the shadow typed views are copied again from title memory (`WINMAC_METAL_SHADOW_REFRESH`, see
+/// [`refresh_shadow_typed`]).
+#[derive(Clone, Copy, PartialEq)]
+enum ShadowRefresh {
+    Off,
+    All,
+    Spans,
+    Shown,
+}
+
+fn shadow_refresh_mode() -> ShadowRefresh {
+    static MODE: std::sync::OnceLock<ShadowRefresh> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("WINMAC_METAL_SHADOW_REFRESH").as_deref() {
+        Ok("1") => {
+            tracing::info!("WINMAC_METAL_SHADOW_REFRESH=1: shadow typed views are copied again from title memory before each submission");
+            ShadowRefresh::All
+        }
+        Ok("spans") => {
+            tracing::info!(
+                "WINMAC_METAL_SHADOW_REFRESH=spans: shadow typed views are copied again from title memory before each submission, one read for each run of shadows within {SPAN_GAP} bytes"
+            );
+            ShadowRefresh::Spans
+        }
+        Ok("shown") => {
+            tracing::info!(
+                "WINMAC_METAL_SHADOW_REFRESH=shown: the shadow typed views a heap slot shows are copied again from title memory before each submission, one read for each run of them within {SPAN_GAP} bytes; one no slot has shown for {SHADOW_IDLE_FRAMES} frames is let go"
+            );
+            ShadowRefresh::Shown
+        }
+        _ => ShadowRefresh::Off,
+    })
+}
+
+/// mac: whether heap slots count the shadows they show: with `WINMAC_METAL_SHADOW_REFRESH=shown`, which needs the
+/// counts, and with `WINMAC_METAL_SHADOW_USES=1` (off unless set, to measure: the counts are kept and told with the
+/// frame summary while the refresh is whatever it is set to; `scan` also reads every live heap's entries at each
+/// summary to check the counts, and tells of every sixteenth shadow made).
+fn shadow_uses_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let set = std::env::var("WINMAC_METAL_SHADOW_USES").is_ok_and(|v| v == "1" || v == "scan");
+        if set {
+            tracing::info!("WINMAC_METAL_SHADOW_USES: the shadow typed views heap slots show are counted and told with the frame summary");
+        }
+        set || shadow_refresh_mode() == ShadowRefresh::Shown
+    })
+}
+
+fn shadow_scan_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WINMAC_METAL_SHADOW_USES").is_ok_and(|v| v == "scan"))
+}
+
+/// mac: with `WINMAC_METAL_SHADOW_REFRESH=shown`, a shadow no heap slot has shown for this many frames is let go
+/// ([`sweep_idle_shadows`]): its view and its buffer (or its piece of a slab) are buried as a gone wrap's are. A view
+/// of the same memory made later makes a new one, filled then. Long enough that a shadow shown again within a few
+/// seconds is the one kept (it is filled again from title memory when it is: [`shadow_hold`]).
+const SHADOW_IDLE_FRAMES: u64 = 256;
+/// Idle shadows are looked for once in this many frames.
+const SHADOW_SWEEP_FRAMES: u64 = 16;
+
+/// mac: which heap slots show a shadow, counted so that the refresh can leave out those none shows. A shadow lives as
+/// long as its wrap (or, idle, until it is let go), but a slot names it only until the slot is written again.
+struct ShadowUse {
+    /// Heap slots that show it now.
+    slots: std::sync::atomic::AtomicU32,
+    /// The frame its last slot stopped showing it.
+    idle_since: AtomicU64,
+    /// The frame it was made in.
+    made: u64,
+}
+
+/// What the counting tells: shadows a slot shows, slots that show one, and since the last frame summary the shadows
+/// made, shown again after no slot showed them (by how many frames none did: 1 at most, up to 8, 64, 512, more), let
+/// go idle, and slots given a shadow.
+static SHADOWS_SHOWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SHADOW_SLOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SHADOWS_MADE: AtomicU64 = AtomicU64::new(0);
+static SHADOWS_AGAIN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static SHADOWS_LET_GO: AtomicU64 = AtomicU64::new(0);
+static SHADOW_HOLDS: AtomicU64 = AtomicU64::new(0);
+/// Moves whenever a shadow starts or stops being shown by any slot: the refresh's plan of shown shadows is made
+/// again.
+static SHADOW_USE_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Refreshes, and their shadows, reads, bytes and changed shadows, since the last frame summary.
+static SHADOW_REFRESHES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// One heap slot's showing of a shadow: counted from its making ([`shadow_hold`], under `SHADOW_TYPED`'s lock, so
+/// that an idle shadow is not let go between its lookup and the slot's write) until it is dropped, when the slot is
+/// written again, cleared or forgotten, or its heap goes.
+struct ShadowHold(Arc<ShadowUse>);
+
+impl ShadowHold {
+    /// For a heap's `slot_shadows`: the hold as a word, never 0.
+    fn into_raw(self) -> usize {
+        let me = std::mem::ManuallyDrop::new(self);
+        Arc::as_ptr(&me.0) as usize
+    }
+
+    /// # Safety
+    /// `raw` is from [`ShadowHold::into_raw`] and is turned back once.
+    unsafe fn from_raw(raw: usize) -> ShadowHold {
+        // SAFETY: by the caller, `raw` is the pointer of an `Arc` whose count `into_raw` kept.
+        ShadowHold(unsafe { Arc::from_raw(raw as *const ShadowUse) })
+    }
+}
+
+impl Drop for ShadowHold {
+    fn drop(&mut self) {
+        SHADOW_SLOTS.fetch_sub(1, Ordering::Relaxed);
+        if self.0.slots.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.idle_since.store(crate::frame::current(), Ordering::Relaxed);
+            SHADOWS_SHOWN.fetch_sub(1, Ordering::Relaxed);
+            SHADOW_USE_GENERATION.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+/// One more slot shows shadow `s`. Called with `SHADOW_TYPED` locked. A shadow no slot showed is filled from title
+/// memory here, before the slot's entry names it: with `WINMAC_METAL_SHADOW_REFRESH=shown` it was left out of the
+/// refreshes meanwhile, and is as fresh from here as one just made.
+fn shadow_hold(s: &ShadowTyped) -> ShadowHold {
+    SHADOW_HOLDS.fetch_add(1, Ordering::Relaxed);
+    SHADOW_SLOTS.fetch_add(1, Ordering::Relaxed);
+    if s.uses.slots.fetch_add(1, Ordering::AcqRel) == 0 {
+        SHADOWS_SHOWN.fetch_add(1, Ordering::Relaxed);
+        SHADOW_USE_GENERATION.fetch_add(1, Ordering::Release);
+        let idle = crate::frame::current().saturating_sub(s.uses.idle_since.load(Ordering::Relaxed));
+        let bucket = match idle {
+            0..=1 => 0,
+            2..=8 => 1,
+            9..=64 => 2,
+            65..=512 => 3,
+            _ => 4,
+        };
+        SHADOWS_AGAIN[bucket].fetch_add(1, Ordering::Relaxed);
+        let (address, len, cpu, widen) = s.source;
+        let _ = fill_shadow_typed(address, len, cpu, widen, &mut Vec::new());
+    }
+    ShadowHold(s.uses.clone())
+}
+
+/// mac (`WINMAC_METAL_SHADOW_REFRESH=shown`): lets go the shadows no heap slot has shown for
+/// [`SHADOW_IDLE_FRAMES`], once in [`SHADOW_SWEEP_FRAMES`] frames. A shadow otherwise leaves only with its wrap, and
+/// the title makes about one a frame at an address it does not view again, in wraps that live as long as the
+/// session.
+fn sweep_idle_shadows(frame: u64) {
+    static SWEPT: AtomicU64 = AtomicU64::new(0);
+    let last = SWEPT.load(Ordering::Relaxed);
+    if frame < last + SHADOW_SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    if SHADOW_TYPED_COUNT.load(Ordering::Relaxed) <= SHADOWS_SHOWN.load(Ordering::Relaxed) {
+        return;
+    }
+    let_go_idle_shadows(frame);
+}
+
+/// Lets go every shadow that no slot shows and none has shown since frame `frame - SHADOW_IDLE_FRAMES`: how many.
+fn let_go_idle_shadows(frame: u64) -> usize {
+    let mut gone = Vec::new();
+    {
+        // Under the write lock no slot can take a hold of a shadow ([`shadow_typed_view`] holds the lock for that),
+        // so one found idle here is named by no slot when it goes.
+        let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = guard.as_mut() else { return 0 };
+        map.retain(|_, shadows| {
+            shadows.retain(|_, s| {
+                let idle = s.uses.slots.load(Ordering::Acquire) == 0 && s.uses.idle_since.load(Ordering::Relaxed) + SHADOW_IDLE_FRAMES <= frame;
+                if idle {
+                    gone.push((s.view_handle, s.buf, s.alloc_bytes, s.data_bytes));
+                }
+                !idle
+            });
+            !shadows.is_empty()
+        });
+        if !gone.is_empty() {
+            // As in [`wrap_gone`]: a refresh's plan never holds a shadow that has gone.
+            SHADOW_GENERATION.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let n = gone.len();
+    SHADOW_TYPED_COUNT.fetch_sub(n, Ordering::Relaxed);
+    SHADOWS_LET_GO.fetch_add(n as u64, Ordering::Relaxed);
+    for (view, buf, alloc_bytes, data_bytes) in gone {
+        SHADOW_TYPED_BYTES[0].fetch_sub(alloc_bytes, Ordering::Relaxed);
+        SHADOW_TYPED_BYTES[1].fetch_sub(data_bytes, Ordering::Relaxed);
+        // Released frames on, after any list that may still name them (`metal::memory::bury`).
+        crate::metal::memory::bury_view(view);
+        if let Some(h) = shadow_buf_gone(buf) {
+            crate::metal::memory::bury(h);
+        }
+    }
+    n
+}
+
+/// mac: with the frame summary (`frames` since the last one), where shadows are refreshed or their uses counted: the
+/// shadows, how many of them a slot shows, what the refresh read; with `WINMAC_METAL_SHADOW_USES=scan` also what a
+/// pass over every live heap's entries finds, to check the counts against.
+pub(crate) fn shadow_log(frames: f64) {
+    let live = SHADOW_TYPED_COUNT.load(Ordering::Relaxed);
+    if live == 0 || shadow_refresh_mode() == ShadowRefresh::Off && !shadow_uses_on() {
+        return;
+    }
+    let r: [f64; 5] = std::array::from_fn(|i| SHADOW_REFRESHES[i].swap(0, Ordering::Relaxed) as f64);
+    let each = |i: usize| if r[0] > 0.0 { r[i] / r[0] } else { 0.0 };
+    if !shadow_uses_on() {
+        tracing::info!(
+            "metal shadows: {live} live; {:.1} refreshes a frame, each of {:.0} shadows in {:.0} reads of {:.2} MiB, {:.0} changed",
+            r[0] / frames,
+            each(1),
+            each(2),
+            each(3) / 1048576.0,
+            each(4),
+        );
+        return;
+    }
+    let again: [u64; 5] = std::array::from_fn(|i| SHADOWS_AGAIN[i].swap(0, Ordering::Relaxed));
+    tracing::info!(
+        "metal shadows: {live} live, {} shown by {} heap slots; a frame: {:.2} made, {:.2} shown again after none showed them          (idle a frame at most {}, up to 8 {}, up to 64 {}, up to 512 {}, longer {}), {:.2} let go, {:.0} slots given one; {:.1}          refreshes a frame, each of {:.0} shadows in {:.0} reads of {:.2} MiB, {:.0} changed",
+        SHADOWS_SHOWN.load(Ordering::Relaxed),
+        SHADOW_SLOTS.load(Ordering::Relaxed),
+        SHADOWS_MADE.swap(0, Ordering::Relaxed) as f64 / frames,
+        again.iter().sum::<u64>() as f64 / frames,
+        again[0],
+        again[1],
+        again[2],
+        again[3],
+        again[4],
+        SHADOWS_LET_GO.swap(0, Ordering::Relaxed) as f64 / frames,
+        SHADOW_HOLDS.swap(0, Ordering::Relaxed) as f64 / frames,
+        r[0] / frames,
+        each(1),
+        each(2),
+        each(3) / 1048576.0,
+        each(4),
+    );
+    if !shadow_scan_on() {
+        return;
+    }
+    // The shadows by view id, with their counted slots and their age; then every live view heap's entries.
+    let frame = crate::frame::current();
+    let mut by_id: HashMap<u64, (u32, u64, u32)> = HashMap::new();
+    {
+        let guard = SHADOW_TYPED.read().unwrap_or_else(|e| e.into_inner());
+        for s in guard.iter().flat_map(|m| m.values()).flat_map(|w| w.values()) {
+            by_id.insert(s.resource_id, (s.uses.slots.load(Ordering::Relaxed), frame.saturating_sub(s.uses.made), 0));
+        }
+    }
+    let heaps: Vec<Arc<MetalHeap>> = LIVE.lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().filter_map(|(_, w)| w.upgrade()).collect();
+    let (mut view_heaps, mut slots, mut naming) = (0usize, 0u64, 0u64);
+    for h in heaps.iter().filter(|h| !h.sampler) {
+        view_heaps += 1;
+        slots += u64::from(h.count);
+        for i in 0..h.count as usize {
+            // SAFETY: inside the heap's entries; a racing write gives a torn entry at worst, for a count.
+            let view = unsafe { h.entries.add(i).read_volatile() }.view;
+            if let Some(found) = by_id.get_mut(&view) {
+                found.2 += 1;
+                naming += 1;
+            }
+        }
+    }
+    drop(heaps);
+    // By age in frames (to 16, 256, 4096, older): the shadows an entry names, and the others.
+    let bucket = |age: u64| match age {
+        0..=16 => 0,
+        17..=256 => 1,
+        257..=4096 => 2,
+        _ => 3,
+    };
+    let (mut named, mut idle) = ([0u32; 4], [0u32; 4]);
+    let (mut differ, mut counted) = (0u32, 0u64);
+    for &(count, age, found) in by_id.values() {
+        if found > 0 { named[bucket(age)] += 1 } else { idle[bucket(age)] += 1 }
+        differ += u32::from(count != found);
+        counted += u64::from(count);
+    }
+    tracing::info!(
+        "metal shadows, scan: {view_heaps} view heaps of {slots} slots; {naming} entries name {} of {} shadows (counted: {counted} slots;          {differ} shadows counted otherwise than found); by age in frames to 16 / 256 / 4096 / older: named {named:?}, named by none {idle:?}",
+        named.iter().sum::<u32>(),
+        by_id.len(),
+    );
 }
 
 type ShadowKey = (u64, u64, u32);
@@ -2434,6 +2969,7 @@ fn shadow_typed_view(
     texels: u64,
     dst_elem_bytes: u64,
     widen_w: Option<u32>,
+    mut hold: Option<&mut Option<ShadowHold>>,
 ) -> Result<u64, usize> {
     const MAX_SHADOW_BYTES: u64 = 16 << 20;
     let dst_bytes = texels.checked_mul(dst_elem_bytes).ok_or(0usize)?;
@@ -2447,7 +2983,13 @@ fn shadow_typed_view(
         .as_ref()
         .and_then(|m| m.get(&wrap_id))
         .and_then(|w| w.get(&key))
-        .map(|s| s.resource_id)
+        .map(|s| {
+            // Taken under the read lock: an idle shadow is let go under the write lock only.
+            if let Some(hold) = hold.as_deref_mut() {
+                *hold = Some(shadow_hold(s));
+            }
+            s.resource_id
+        })
     {
         return Ok(id);
     }
@@ -2479,9 +3021,35 @@ fn shadow_typed_view(
         if let Some(h) = shadow_buf_gone(backing) {
             crate::metal::memory::bury(h);
         }
+        if let Some(hold) = hold {
+            *hold = Some(shadow_hold(existing));
+        }
         return Ok(existing.resource_id);
     }
     let id = v.resource_id;
+    // Counted as shown by the slot it is made for from the start (it was filled just now). One made with its uses
+    // not counted keeps a count of one for good: it is refreshed in every mode and is never let go idle.
+    let frame = crate::frame::current();
+    let uses = Arc::new(ShadowUse { slots: std::sync::atomic::AtomicU32::new(1), idle_since: AtomicU64::new(frame), made: frame });
+    if let Some(hold) = hold {
+        SHADOW_HOLDS.fetch_add(1, Ordering::Relaxed);
+        SHADOW_SLOTS.fetch_add(1, Ordering::Relaxed);
+        SHADOWS_SHOWN.fetch_add(1, Ordering::Relaxed);
+        SHADOW_USE_GENERATION.fetch_add(1, Ordering::Release);
+        *hold = Some(ShadowHold(uses.clone()));
+        if shadow_scan_on() && SHADOWS_MADE.load(Ordering::Relaxed) % 16 == 0 {
+            tracing::info!(
+                frame,
+                wrap_id,
+                address = format_args!("{address:#x}"),
+                src_bytes,
+                dxgi,
+                widened = widen_w.is_some(),
+                "metal shadow made"
+            );
+        }
+    }
+    SHADOWS_MADE.fetch_add(1, Ordering::Relaxed);
     entry.insert(
         key,
         ShadowTyped {
@@ -2491,6 +3059,7 @@ fn shadow_typed_view(
             alloc_bytes: alloc_len,
             data_bytes: dst_bytes as usize,
             source: (address, src_bytes as usize, cpu, widen_w),
+            uses,
         },
     );
     SHADOW_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -2516,27 +3085,27 @@ fn shadow_typed_view(
 /// runs, the frame GPU-bound again (47 ms, against 85 with `1`). (A refresh of only the shadows that changed lately was
 /// tried and dropped: nearly every shadow changes within seconds, and the few left out showed stale bytes, textures
 /// flashing.)
+///
+/// mac: `WINMAC_METAL_SHADOW_REFRESH=shown` copies as `spans` does, the shadows a heap slot shows and no others. The
+/// title views about one new address a frame through a shadow and does not view it again, in wraps that live as long
+/// as the session, so the shadows only grew (13,000 to 16,000 in a long session, 13 to 16 ms a frame of
+/// reads on the submitting thread, 11 Dec 2026) while the slots, written again every frame, show a few hundred of
+/// them. Every heap slot counts the shadow its entry names ([`ShadowHold`], [`MetalHeap::show_shadow`]); a shadow
+/// whose count is not 0 is refreshed before each submission exactly as before; one no slot shows is left out, is
+/// filled again the moment a slot is given it ([`shadow_hold`]), and is let go after [`SHADOW_IDLE_FRAMES`] frames
+/// of that ([`sweep_idle_shadows`]). A shader can reach a shadow only through a slot's entry, so none that a
+/// submission can read is left out.
 pub(crate) fn refresh_shadow_typed() {
-    #[derive(Clone, Copy, PartialEq)]
-    enum Mode {
-        Off,
-        All,
-        Spans,
+    let mode = shadow_refresh_mode();
+    if mode == ShadowRefresh::Shown {
+        sweep_idle_shadows(crate::frame::current());
     }
-    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(|| match std::env::var("WINMAC_METAL_SHADOW_REFRESH").as_deref() {
-        Ok("1") => {
-            tracing::info!("WINMAC_METAL_SHADOW_REFRESH=1: shadow typed views are copied again from title memory before each submission");
-            Mode::All
-        }
-        Ok("spans") => {
-            tracing::info!(
-                "WINMAC_METAL_SHADOW_REFRESH=spans: shadow typed views are copied again from title memory before each submission, one read for each run of shadows within {SPAN_GAP} bytes"
-            );
-            Mode::Spans
-        }
-        _ => Mode::Off,
-    });
+    refresh_shadows(mode);
+}
+
+/// [`refresh_shadow_typed`] in mode `mode`.
+fn refresh_shadows(mode: ShadowRefresh) {
+    use ShadowRefresh as Mode;
     if mode == Mode::Off || SHADOW_TYPED_COUNT.load(Ordering::Relaxed) == 0 {
         return;
     }
@@ -2557,11 +3126,15 @@ pub(crate) fn refresh_shadow_typed() {
     let plan = &mut *plan;
     // The generation moves under the write lock with every shadow made or gone, so read here under the read lock it
     // tells whether the plan's buffers are all still live.
-    let generation = SHADOW_GENERATION.load(Ordering::Relaxed);
+    // `shown`: the plan holds the shadows a slot shows, and is made again too whenever one starts or stops being
+    // shown. The use generation is read before the shadows are looked at and moves after a count does: a change the
+    // plan missed has moved it past what was read here.
+    let shown = mode == Mode::Shown;
+    let generation = (SHADOW_GENERATION.load(Ordering::Relaxed), if shown { SHADOW_USE_GENERATION.load(Ordering::Acquire) } else { 0 }, shown);
     if plan.generation != Some(generation) {
         plan.items.clear();
         for shadows in map.values() {
-            plan.items.extend(shadows.values().map(|s| s.source));
+            plan.items.extend(shadows.values().filter(|s| !shown || s.uses.slots.load(Ordering::Acquire) != 0).map(|s| s.source));
         }
         plan.spans = plan_spans(&mut plan.items);
         plan.generation = Some(generation);
@@ -2592,6 +3165,9 @@ pub(crate) fn refresh_shadow_typed() {
             changed += copy_if_changed(src, dst, widen) as u64;
         }
     }
+    for (sum, n) in SHADOW_REFRESHES.iter().zip([1, plan.items.len() as u64, calls, bytes, changed]) {
+        sum.fetch_add(n, Ordering::Relaxed);
+    }
     let note = (plan.items.len(), plan.spans.len(), calls, bytes, changed);
     drop(guard);
     shadow_refresh_note(note);
@@ -2607,7 +3183,7 @@ static SHADOW_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// The shadows sorted by address and their runs, made again when the generation moves.
 struct ShadowPlan {
-    generation: Option<u64>,
+    generation: Option<(u64, u64, bool)>,
     items: Vec<(u64, usize, usize, Option<u32>)>,
     spans: Vec<(u64, usize, std::ops::Range<usize>)>,
     tmp: Vec<u8>,
@@ -2735,7 +3311,8 @@ fn typed_view(
             _ => (format::mtl::RGBA32_SINT, 1u32),
         };
         let texels = effective / 12;
-        return shadow_typed_view(place.wrap_id, address, texels * 12, dxgi, mtl_fmt, texels, 16, Some(w));
+        meta.no_cache = true;
+        return shadow_typed_view(place.wrap_id, address, texels * 12, dxgi, mtl_fmt, texels, 16, Some(w), shadow_uses_on().then_some(&mut meta.shadow));
     }
     let format = format::pixel(pc);
     if format == format::mtl::INVALID {
@@ -2746,7 +3323,8 @@ fn typed_view(
         if unordered {
             return Err(2);
         }
-        return shadow_typed_view(place.wrap_id, address, width * bytes, dxgi, format, width, bytes, None);
+        meta.no_cache = true;
+        return shadow_typed_view(place.wrap_id, address, width * bytes, dxgi, format, width, bytes, None, shadow_uses_on().then_some(&mut meta.shadow));
     }
     let key = (place.handle, place.offset, width, format);
     let shard = typed_shard(place.wrap_id);
@@ -2844,6 +3422,8 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
     match crate::metal::memory::translate(address, size) {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
+            meta.wrap_handle = p.handle;
+            meta.named = (address, size);
             meta.null_view = view;
             if (p.left as u64) < size {
                 // Cut short: the slot is made again when the rest arrives.
@@ -3003,6 +3583,44 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
 mod tests {
     use super::*;
 
+    /// mac: a kept buffer entry is found by its record while the wraps' move epoch is the one it was made in, and
+    /// one made in another epoch is not kept.
+    #[test]
+    fn buffer_entries_are_kept_only_within_their_move_epoch() {
+        let entry = |epoch: u64, gpu: u64| CachedMetalView {
+            generation: 7,
+            sampler: false,
+            entry: Entry { gpu, view: 3, metadata: 256 },
+            words: [1, 2, 3, 4],
+            stride_val: 16,
+            null_view: 3,
+            level: 0,
+            owner: None,
+            texture: None,
+            depth: None,
+            wrap: Some(BufferWrap { wrap_id: 42, handle: 9, epoch, named: (0x1000, 256) }),
+        };
+        let key = 0x7_dead_beef_u64 << 8;
+        // Other tests may move the epoch meanwhile: try again then.
+        let mut found = None;
+        for _ in 0..16 {
+            let now = crate::metal::memory::move_epoch();
+            insert_buffer_cache(&mut vec![(key, entry(now, 0xabc0))]);
+            found = lookup_buffer_cache(key);
+            if crate::metal::memory::move_epoch() == now {
+                break;
+            }
+        }
+        let hit = found.expect("kept within its epoch");
+        assert_eq!((hit.entry.gpu, hit.words, hit.stride_val), (0xabc0, [1, 2, 3, 4], 16));
+        let w = hit.wrap.expect("its wrap");
+        assert_eq!((w.wrap_id, w.handle, w.named), (42, 9, (0x1000, 256)));
+        let other = key + 1;
+        let stale = crate::metal::memory::move_epoch().wrapping_sub(1);
+        insert_buffer_cache(&mut vec![(other, entry(stale, 0xdef0))]);
+        assert!(lookup_buffer_cache(other).is_none(), "an entry of another epoch is not kept");
+    }
+
     /// An amortized shard is swept again only after
     /// it grows past where its last sweep left it, still drops dead owners
     /// then, and is still cleared past twice the cap.
@@ -3019,6 +3637,7 @@ mod tests {
             owner: None,
             texture: None,
             depth: None,
+            wrap: None,
         };
         let mut shard = PlacedShard::new();
         for key in 0..=PLACED_CACHE_CAP as u64 {
@@ -3193,8 +3812,8 @@ mod tests {
         let a: Vec<u32> = (0..texels as u32 * 3).collect();
         let b: Vec<u32> = (100..100 + texels as u32 * 3).collect();
         let (before, ..) = shadow_typed_live();
-        let first = shadow_typed_view(wrap_id, a.as_ptr() as u64, texels * 12, 7, RGBA32_UINT, texels, 16, Some(1)).expect("first shadow");
-        let second = shadow_typed_view(wrap_id, b.as_ptr() as u64, texels * 12, 7, RGBA32_UINT, texels, 16, Some(1)).expect("second shadow");
+        let first = shadow_typed_view(wrap_id, a.as_ptr() as u64, texels * 12, 7, RGBA32_UINT, texels, 16, Some(1), None).expect("first shadow");
+        let second = shadow_typed_view(wrap_id, b.as_ptr() as u64, texels * 12, 7, RGBA32_UINT, texels, 16, Some(1), None).expect("second shadow");
         assert_ne!(first, second);
         assert_eq!(shadow_typed_live().0, before + 2);
         let (slab, live, cpu) = {
@@ -3238,6 +3857,137 @@ mod tests {
         for h in gone {
             crate::metal::memory::bury(h);
         }
+    }
+
+    /// The words of a shadow's copy: `texels` RGBA32 elements at the CPU address its `source` names.
+    fn shadow_words(wrap_id: u64, key: ShadowKey, texels: usize) -> Option<Vec<u32>> {
+        let guard = SHADOW_TYPED.read().unwrap();
+        let s = guard.as_ref()?.get(&wrap_id)?.get(&key)?;
+        // SAFETY: a live shadow's buffer holds `texels` widened elements.
+        Some(unsafe { std::slice::from_raw_parts(s.source.2 as *const u32, texels * 4) }.to_vec())
+    }
+
+    /// `WINMAC_METAL_SHADOW_REFRESH=shown`: a shadow a slot shows is copied again by the refresh, one no slot shows
+    /// is left out, shown again it is filled at once, and idle for [`SHADOW_IDLE_FRAMES`] it is let go while one
+    /// still shown and one whose uses are not counted stay.
+    #[test]
+    fn shown_shadows_are_refreshed_and_idle_ones_let_go() {
+        let name = "shown_shadows_are_refreshed_and_idle_ones_let_go";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        const RGBA32_UINT: u64 = 123; // MTLPixelFormatRGBA32Uint
+        let wrap_id = u64::MAX - 11;
+        let texels = 8u64;
+        let mut a: Vec<u32> = (0..texels as u32 * 3).collect();
+        let b: Vec<u32> = (500..500 + texels as u32 * 3).collect();
+        let c: Vec<u32> = (900..900 + texels as u32 * 3).collect();
+        let key = |v: &Vec<u32>| (v.as_ptr() as u64, texels * 12, 7u32);
+        let make = |v: &Vec<u32>, hold: Option<&mut Option<ShadowHold>>| {
+            shadow_typed_view(wrap_id, v.as_ptr() as u64, texels * 12, 7, RGBA32_UINT, texels, 16, Some(1), hold).expect("a shadow")
+        };
+        let first = |wrap_id, key| shadow_words(wrap_id, key, texels as usize).map(|w| w[0]);
+        let (mut hold_a, mut hold_b) = (None, None);
+        let id_a = make(&a, Some(&mut hold_a));
+        make(&b, Some(&mut hold_b));
+        // `c`'s uses are not counted: as every shadow is with the switch unset.
+        make(&c, None);
+        assert!(hold_a.is_some() && hold_b.is_some());
+        assert_eq!(first(wrap_id, key(&a)), Some(0));
+
+        // Shown: the refresh copies what the title wrote since.
+        a[0] = 77;
+        refresh_shadows(ShadowRefresh::Shown);
+        assert_eq!(first(wrap_id, key(&a)), Some(77), "a shown shadow is refreshed");
+
+        // No slot shows it: left out, and still there.
+        drop(hold_a.take());
+        a[0] = 78;
+        refresh_shadows(ShadowRefresh::Shown);
+        assert_eq!(first(wrap_id, key(&a)), Some(77), "a shadow no slot shows is left out of the refresh");
+        // `spans` copies every shadow, as before.
+        refresh_shadows(ShadowRefresh::Spans);
+        assert_eq!(first(wrap_id, key(&a)), Some(78), "spans refreshes every shadow");
+
+        // Shown again: the same shadow, filled before its id is given back.
+        a[0] = 79;
+        assert_eq!(make(&a, Some(&mut hold_a)), id_a);
+        assert_eq!(first(wrap_id, key(&a)), Some(79), "a shadow shown again is filled at once");
+
+        // A second slot, then the first written again: never idle in between.
+        let mut second = None;
+        make(&a, Some(&mut second));
+        drop(hold_a.take());
+        a[0] = 80;
+        refresh_shadows(ShadowRefresh::Shown);
+        assert_eq!(first(wrap_id, key(&a)), Some(80), "one slot still shows it");
+        drop(second.take());
+
+        // Idle long enough, `a` goes; `b` (shown) and `c` (not counted) stay. Other tests' shadows are not counted.
+        let frame = crate::frame::current();
+        let_go_idle_shadows(frame);
+        assert!(first(wrap_id, key(&a)).is_some(), "idle for no time yet");
+        let_go_idle_shadows(frame + SHADOW_IDLE_FRAMES + 1);
+        assert_eq!(first(wrap_id, key(&a)), None, "an idle shadow is let go");
+        assert_eq!(first(wrap_id, key(&b)), Some(500), "a shown shadow stays");
+        assert_eq!(first(wrap_id, key(&c)), Some(900), "a shadow whose uses are not counted stays");
+        refresh_shadows(ShadowRefresh::Shown);
+
+        // Made again after it went: a new shadow with the title's bytes of now.
+        a[0] = 81;
+        make(&a, Some(&mut hold_a));
+        assert_eq!(first(wrap_id, key(&a)), Some(81));
+        drop((hold_a, hold_b));
+        for h in wrap_gone(wrap_id) {
+            crate::metal::memory::bury(h);
+        }
+        assert_eq!(first(wrap_id, key(&b)), None);
+    }
+
+    /// A heap slot's hold of a shadow goes when the slot is given another, is cleared, or its heap goes; a slot given
+    /// the shadow it shows already leaves it shown throughout.
+    #[test]
+    fn heap_slots_hold_the_shadows_they_show() {
+        let name = "heap_slots_hold_the_shadows_they_show";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        let Some(heap) = MetalHeap::new(false, 16) else {
+            println!("SKIPPED {name}: no heap");
+            return;
+        };
+        let new = || Arc::new(ShadowUse { slots: std::sync::atomic::AtomicU32::new(0), idle_since: AtomicU64::new(0), made: 0 });
+        let hold = |u: &Arc<ShadowUse>| {
+            // As `shadow_hold` counts, without a shadow to fill.
+            SHADOW_SLOTS.fetch_add(1, Ordering::Relaxed);
+            if u.slots.fetch_add(1, Ordering::AcqRel) == 0 {
+                SHADOWS_SHOWN.fetch_add(1, Ordering::Relaxed);
+            }
+            ShadowHold(u.clone())
+        };
+        let slots = |u: &Arc<ShadowUse>| u.slots.load(Ordering::Acquire);
+        let (x, y) = (new(), new());
+        heap.show_shadow(3, Some(hold(&x)));
+        heap.show_shadow(4, Some(hold(&x)));
+        assert_eq!(slots(&x), 2);
+        // Written again with a view of the same shadow: the new hold is taken before the old one goes.
+        let again = hold(&x);
+        assert_eq!(slots(&x), 3);
+        heap.show_shadow(3, Some(again));
+        assert_eq!(slots(&x), 2);
+        heap.show_shadow(3, Some(hold(&y)));
+        assert_eq!((slots(&x), slots(&y)), (1, 1));
+        heap.show_shadow(4, None);
+        assert_eq!(slots(&x), 0);
+        heap.show_shadow(4, None);
+        // Past the heap's slots: the hold is dropped, nothing is kept.
+        heap.show_shadow(99, Some(hold(&x)));
+        assert_eq!(slots(&x), 0);
+        drop(heap);
+        assert_eq!(slots(&y), 0, "a heap that goes lets its shadows go");
+        assert_eq!((Arc::strong_count(&x), Arc::strong_count(&y)), (1, 1));
     }
 
     #[cfg(winmac_dxc_metal)]

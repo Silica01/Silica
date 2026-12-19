@@ -68,44 +68,6 @@ if [ "${WINMAC_GPU:-}" != metal ]; then
         exit 1
     }
 fi
-# macOS Game Mode (WINMAC_GAME_MODE, on unless 0): macOS only sees a game in an app bundle whose
-# Info.plist says so, and Wine's loader is a bare executable. target/WinMac.app holds a copy of it
-# with lib linked beside, so it finds its ntdll.so as before. 14 Dec, 1080p standing: the GPU at its
-# maximum performance state 97 % of the time instead of 53-68 %, GPU 39.5/40.2 -> 37.7 ms,
-# 24.5/24.0 -> 25.4 fps. Made again when the Wine it copies is newer.
-# Not under native ARM64 Wine: its wine.app is a signed bundle of its own, which a copy would lose.
-if [ "${WINMAC_GAME_MODE:-1}" != 0 ] && [ "$WINE_IS_ARM64" = 0 ] && [ "$(basename "$WINE")" = wine ]; then
-    app="$ROOT/target/WinMac.app"
-    if [ ! -x "$app/Contents/MacOS/wine" ] || [ "$WINE" -nt "$app/Contents/MacOS/wine" ]; then
-        rm -rf "$app"
-        mkdir -p "$app/Contents/MacOS"
-        cp -p "$WINE" "$app/Contents/MacOS/wine"
-        ln -s "$(cd "$(dirname "$WINE")/../lib" && pwd -P)" "$app/Contents/lib"
-        cat > "$app/Contents/Info.plist" << 'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleExecutable</key><string>wine</string>
-    <key>CFBundleIdentifier</key><string>dev.winmac.game</string>
-    <key>CFBundleName</key><string>WinMac</string>
-    <key>CFBundleDisplayName</key><string>WinMac</string>
-    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-    <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.0</string>
-    <key>CFBundleVersion</key><string>1.0</string>
-    <key>NSPrincipalClass</key><string>WineApplication</string>
-    <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
-    <key>GCSupportsGameMode</key><true/>
-    <key>LSUIElement</key><string>1</string>
-</dict>
-</plist>
-PLIST
-        codesign -f -s - "$app" > /dev/null 2>&1 ||
-            echo "winmac.sh: could not sign $app; MetalFX temporal upscaling will fall back to spatial" >&2
-    fi
-    WINE="$app/Contents/MacOS/wine"
-fi
 # The 64-thread argument clamp is compiled at build time with a native DXC on PATH
 # or with the DXC that D3DMetal ships: CrossOver's own compiler refuses it, and
 # without it the one-thread form runs instead. A WINMAC_HELPER_DXC already set wins.

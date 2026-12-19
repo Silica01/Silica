@@ -5,7 +5,8 @@
 //! pointer. The streaming store hands a movie over as an address in memory;
 //! when that movie is the icon movie, a redrawn copy is kept. A movie that
 //! later loads the icon movie by name is answered with the copy's address;
-//! one that asks while the copy is still being drawn gets the original.
+//! one whose movie the hook did not see handed over (moved, or still being
+//! drawn) is matched by the movie's content instead.
 //! Nothing else about a request changes.
 
 use std::cell::OnceCell;
@@ -403,9 +404,70 @@ fn served(memory: &InMemory) -> Option<&'static [u8]> {
         .map(|stored| stored.redrawn)
 }
 
+/// Movies a movie loaded by name that are not the icon movie, by length and
+/// content hash, so that each is read only once.
+static NOT_ICONS: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+/// The most such movies remembered; past it, the oldest go first.
+const MOST_NOT_ICONS: usize = 4096;
+
+fn content_hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Our copy of the movie at `memory` found by its content, for a request
+/// whose place in the store we did not see handed over: the store moved the
+/// movie, handed it over before the hook kept it, or the copy was still
+/// being drawn. Without this the title showed its Xbox pictures there.
+///
+/// # Safety
+///
+/// `memory` names bytes the title holds readable for this call.
+unsafe fn by_content(memory: &InMemory) -> Option<&'static [u8]> {
+    // SAFETY: forwarded from the caller.
+    let original = unsafe { copy_of(memory) }?;
+    let key = (original.len(), content_hash(&original));
+    if NOT_ICONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&key)
+    {
+        return None;
+    }
+    let found = redrawn(original);
+    let mut kept = kept();
+    match found {
+        Some(redrawn) => {
+            kept.stored.retain(|stored| stored.tag != memory.tag);
+            if kept.stored.len() >= MOST_STORED {
+                kept.stored.remove(0);
+            }
+            kept.stored.push(Stored {
+                tag: memory.tag.to_owned(),
+                address: memory.address,
+                len: memory.len,
+                redrawn,
+            });
+            drop(kept);
+            tracing::info!(tag = memory.tag, "prompts: icon movie found by its content");
+        }
+        None => {
+            drop(kept);
+            let mut not_icons = NOT_ICONS.lock().unwrap_or_else(PoisonError::into_inner);
+            if not_icons.len() >= MOST_NOT_ICONS {
+                not_icons.remove(0);
+            }
+            not_icons.push(key);
+        }
+    }
+    found
+}
+
 /// Answers a movie that loads the icon movie by name with our copy.
 fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
-    let Some(movie) = served(memory) else {
+    // SAFETY: the title has just named these bytes as the movie it loads.
+    let Some(movie) = served(memory).or_else(|| unsafe { by_content(memory) }) else {
         return;
     };
     // SAFETY: the name in the caller's record, owned by the caller.
@@ -448,6 +510,8 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     // owns for this call.
     let (Location { kind, name }, answer) =
         unsafe { (location.read_unaligned(), out.read_unaligned()) };
+    // SAFETY: as below; the caller owns both strings for this call.
+    unsafe { trace::request(kind, name, answer) };
     let Ok(request) = Request::try_from(kind) else {
         return;
     };
@@ -462,6 +526,108 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
         // SAFETY: the store has just read the movie into the bytes it names.
         Request::HandedOver => unsafe { keep(&memory) },
         Request::LoadedByAMovie => serve(title, out, name, &memory),
+    }
+    // SAFETY: the answer string, now possibly ours.
+    unsafe { trace::answered(kind, out.read_unaligned()) };
+}
+
+/// `WINMAC_PROMPTS_TRACE=<dir>` (off unless set): every movie request is
+/// logged with its kind, name and answer, and every movie handed over in
+/// memory is written once to `<dir>`, so that the movies still showing the
+/// title's Xbox pictures can be found. A diagnosis only.
+mod trace {
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    use super::{UiString, UiText};
+
+    /// The largest movie written.
+    const LARGEST_DUMP_BYTES: usize = 64 << 20;
+
+    fn dir() -> Option<&'static PathBuf> {
+        static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = std::env::var_os("WINMAC_PROMPTS_TRACE").filter(|v| !v.is_empty())?;
+            let dir = PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).ok()?;
+            tracing::info!(dir = %dir.display(), "prompts trace on (WINMAC_PROMPTS_TRACE)");
+            Some(dir)
+        })
+        .as_ref()
+    }
+
+    /// Address and length of a `memory:$<hex>,<len>,...` answer, whatever its size.
+    fn in_memory(text: &str) -> Option<(usize, usize)> {
+        let rest = text.strip_prefix("memory:$")?;
+        let mut fields = rest.split([',', ':']);
+        let address = usize::from_str_radix(fields.next()?, 16).ok()?;
+        let len = fields.next()?.parse().ok()?;
+        (address != 0 && len > 0 && len <= LARGEST_DUMP_BYTES).then_some((address, len))
+    }
+
+    fn fnv(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    /// # Safety
+    ///
+    /// `name` and `answer` are live UI runtime strings no other thread changes.
+    pub(super) unsafe fn request(kind: u32, name: UiString, answer: UiString) {
+        let Some(dir) = dir() else {
+            return;
+        };
+        // SAFETY: forwarded from the caller.
+        let (name, answer) = unsafe { (UiText::read(name), UiText::read(answer)) };
+        let name = name.as_ref().map_or("", UiText::as_str);
+        let answer = answer.as_ref().map_or("", UiText::as_str);
+        let mut file = None;
+        if kind == 0
+            && let Some((address, len)) = in_memory(answer)
+        {
+            // SAFETY: a handed-over movie: the store has just read it into these bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, len) };
+            if bytes.starts_with(b"GFX") || bytes.starts_with(b"CFX") || bytes.starts_with(b"FWS") || bytes.starts_with(b"CWS") {
+                let hash = fnv(bytes);
+                static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+                let new = SEEN
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_or_insert_with(HashSet::new)
+                    .insert(hash);
+                let tag: String = answer
+                    .rsplit(':')
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
+                    .take(80)
+                    .collect();
+                let path = dir.join(format!("{tag}-{len}-{hash:016x}.gfx"));
+                if new {
+                    let _ = std::fs::write(&path, bytes);
+                }
+                file = Some(path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default());
+            }
+        }
+        tracing::info!(kind, name, answer, file = file.as_deref().unwrap_or(""), "prompts trace: request");
+    }
+
+    /// # Safety
+    ///
+    /// `answer` is a live UI runtime string no other thread changes.
+    pub(super) unsafe fn answered(kind: u32, answer: UiString) {
+        if kind != 3 || dir().is_none() {
+            return;
+        }
+        // SAFETY: forwarded from the caller.
+        let answer = unsafe { UiText::read(answer) };
+        let answer = answer.as_ref().map_or("", UiText::as_str);
+        if answer.contains(":darner:") {
+            tracing::info!(answer, "prompts trace: served our copy");
+        }
     }
 }
 

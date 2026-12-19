@@ -2084,9 +2084,29 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
+    note_working_set(stats.title_limit, stats.title_used);
     // SAFETY: checked non-null; the title passes room for the structure.
     unsafe { out.write(stats) };
     1
+}
+
+/// A line at most every 5 s of what [`XMemGetWorkingSetStatistics`] told
+/// the title (its budget against our process's commit), with the calls since.
+fn note_working_set(limit: usize, used: usize) {
+    use std::sync::atomic::AtomicU64;
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let last = LAST.load(Ordering::Relaxed);
+    if (last == 0 || now >= last + 5000) && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        tracing::info!(
+            "XMemGetWorkingSetStatistics: title limit {} MiB, used (process commit) {} MiB, {calls} calls so far",
+            limit / MIB,
+            used / MIB
+        );
+    }
 }
 
 /// Hands title memory (standard, in 2 MiB pages) to the system. The other

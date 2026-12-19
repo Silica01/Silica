@@ -170,6 +170,15 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     // mac: a choice by its name, as the file has it (`medium`, `balanced`).
     let named = || s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value);
     let value = match s.target {
+        // mac: a distance scale (`WINMAC_DRAW_SCALE`), as `0.7` or `70%`.
+        Target::Field { kind: Kind::F32, .. } => named().or_else(|| {
+            let t = text.trim();
+            let v = match t.strip_suffix('%') {
+                Some(pct) => pct.trim().parse::<f64>().ok().map(|p| p / 100.0),
+                None => t.parse::<f64>().ok(),
+            };
+            v.filter(|v| v.is_finite() && (0.2..=1.5).contains(v))
+        }),
         Target::Field { .. } => named().or_else(|| {
             text.trim()
                 .parse::<u32>()
