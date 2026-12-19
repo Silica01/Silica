@@ -3575,6 +3575,7 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
         anisotropy: if anisotropic { u64::from(w[5].clamp(1, 16)) } else { 1 },
         lod_min: u64::from(w[11]),
         lod_max: u64::from(w[12]),
+        lod_bias: u64::from(w[4]),
         border,
         normalized: 1,
         ..Default::default()
