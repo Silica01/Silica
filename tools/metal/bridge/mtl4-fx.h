@@ -141,8 +141,8 @@ static id<MTLTexture> mtl4_fx4_prepare(
     if (fx4_scaler || fx4_in || fx4_out) {
         if (!*cb_retain) *cb_retain = [NSMutableArray new];
         if (fx4_scaler) [*cb_retain addObject:fx4_scaler];
-        if (fx4_in) { unresident(fx4_in); [*cb_retain addObject:fx4_in]; }
-        if (fx4_out) { unresident(fx4_out); [*cb_retain addObject:fx4_out]; }
+        if (fx4_in) { defer_unresident(fx4_in); [*cb_retain addObject:fx4_in]; }
+        if (fx4_out) { defer_unresident(fx4_out); [*cb_retain addObject:fx4_out]; }
         fx4_scaler = nil; fx4_in = nil; fx4_out = nil;
     }
     if (![MTLFXSpatialScalerDescriptor supportsMetal4FX:device]) { fx4_failed = 1; return nil; }
