@@ -499,6 +499,13 @@ pub fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
     metal::bridge::promote_current_thread_qos(realtime)
 }
 
+/// `WINMAC_AUDIO_ECORES`: the calling audio thread on the efficiency cores (Darwin background band on
+/// Wine threads). Returns `(ok, status, qos_rc, band)`.
+#[cfg(windows)]
+pub fn efficiency_thread_qos() -> (bool, i32, i64, i64) {
+    metal::bridge::efficiency_thread_qos()
+}
+
 /// `WINMAC_BACKGROUND_ECORES=1`: the calling background worker at utility QoS (efficiency cores first).
 pub fn background_thread_qos() -> bool {
     metal::bridge::background_thread_qos()

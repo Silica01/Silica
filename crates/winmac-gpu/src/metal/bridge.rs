@@ -614,6 +614,26 @@ pub(crate) fn background_thread_qos() -> bool {
     status == 0 && args.ok != 0
 }
 
+/// `WINMAC_AUDIO_ECORES`: the calling audio thread on the efficiency cores. Asks for `QOS_CLASS_BACKGROUND`;
+/// macOS refuses a QoS on Wine threads (rc 1), and the bridge then puts the thread in the Darwin background
+/// band, which keeps it off the performance cores. Returns `(ok, status, qos_rc, band)` (band as in
+/// `background_thread_qos`: 0 set, 1 refused, 2 set but the I/O tier refused).
+pub(crate) fn efficiency_thread_qos() -> (bool, i32, i64, i64) {
+    const QOS_CLASS_BACKGROUND: u64 = 0x09;
+    let bridge = if let Some(&b) = SHARED.get() {
+        b
+    } else if let Ok(b) = Bridge::load() {
+        let _ = SHARED.set(b);
+        b
+    } else {
+        return (false, -1, -1, -1);
+    };
+    let mut args = ThreadQosArgs { qos_class: QOS_CLASS_BACKGROUND, ..Default::default() };
+    // SAFETY: `ThreadQosArgs` matches `struct thread_qos_args` in `metal-bridge.sh`.
+    let status = unsafe { bridge.call(Call::ThreadQos, &mut args) };
+    (status == 0 && args.ok != 0, status, args.qos_rc as i64, args.rt_kr as i64)
+}
+
 /// `NtQueryVirtualMemory`'s class for a module's unix library (Wine's
 /// `MemoryWineUnixFuncs`).
 const WINE_UNIX_FUNCS: i32 = 1000;

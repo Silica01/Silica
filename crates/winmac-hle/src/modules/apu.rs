@@ -291,19 +291,39 @@ fn async_worker_count() -> usize {
 /// by streaming, shader compilation or rendering threads.
 /// `WINMAC_AUDIO_PRIORITY=1` turns it on; `WINMAC_AUDIO_RT=0` then keeps
 /// the mixer off the real-time policy.
+///
+/// `WINMAC_AUDIO_ECORES` does the opposite for the threads it names, and wins
+/// over `WINMAC_AUDIO_PRIORITY` for them: `1` (the default) the decoding workers
+/// (`apu-worker`, `dsp-worker`, `xma-decoder`), `all` every audio thread, the
+/// mixer's pacing threads too, `0` none. They go to the efficiency cores (the
+/// Darwin background band), so the title's frame threads keep the performance
+/// cores. 19 Dec, one pair on ARM64 Wine (uncapped, FG off, 170 s each): mean
+/// 22.8 -> 23.2 fps (noise), minimum 18.9 -> 21.9, hitches 9 -> 2, sound clear.
 pub(crate) fn promote_audio_thread(role: &'static str) {
     // Told apart for `WINMAC_SLEEP_DIRECT` whether or not the priority is raised.
     super::sleep_direct::mark_audio_thread();
     #[cfg(windows)]
     {
+        thread_local! {
+            static PROMOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if audio_ecores_covers(role) {
+            PROMOTED.with(|done| {
+                if done.replace(true) {
+                    return;
+                }
+                let (ok, status, qos_rc, band) = winmac_gpu::efficiency_thread_qos();
+                // SAFETY: plain query of calling thread's Windows TID.
+                let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+                tracing::info!(role, tid, ok, status, qos_rc, band, "WINMAC_AUDIO_ECORES: audio thread on the efficiency cores");
+            });
+            return;
+        }
         static ENABLED: OnceLock<bool> = OnceLock::new();
         if !*ENABLED.get_or_init(|| {
             std::env::var_os("WINMAC_AUDIO_PRIORITY").is_some_and(|v| v == "1")
         }) {
             return;
-        }
-        thread_local! {
-            static PROMOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         }
         PROMOTED.with(|done| {
             if done.get() {
@@ -337,6 +357,70 @@ pub(crate) fn promote_audio_thread(role: &'static str) {
     }
     #[cfg(not(windows))]
     let _ = role;
+}
+
+/// What `WINMAC_AUDIO_ECORES` puts on the efficiency cores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioEcores {
+    Off,
+    Workers,
+    All,
+}
+
+fn audio_ecores_mode(raw: Option<&str>) -> AudioEcores {
+    match raw.map(str::trim) {
+        Some("0" | "off" | "false") => AudioEcores::Off,
+        None | Some("") => AudioEcores::Workers,
+        Some(v) if v.eq_ignore_ascii_case("all") || v == "2" => AudioEcores::All,
+        Some(_) => AudioEcores::Workers,
+    }
+}
+
+fn audio_ecores_role(mode: AudioEcores, role: &str) -> bool {
+    match mode {
+        AudioEcores::Off => false,
+        AudioEcores::Workers => matches!(role, "apu-worker" | "dsp-worker" | "xma-decoder"),
+        AudioEcores::All => true,
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn audio_ecores_covers(role: &str) -> bool {
+    static MODE: OnceLock<AudioEcores> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let mode = audio_ecores_mode(std::env::var("WINMAC_AUDIO_ECORES").ok().as_deref());
+        if mode != AudioEcores::Off {
+            tracing::info!(?mode, "WINMAC_AUDIO_ECORES: audio threads kept off the performance cores");
+        }
+        mode
+    });
+    audio_ecores_role(mode, role)
+}
+
+#[cfg(test)]
+mod audio_ecores_tests {
+    use super::{AudioEcores, audio_ecores_mode, audio_ecores_role};
+
+    #[test]
+    fn modes_parse() {
+        assert_eq!(audio_ecores_mode(None), AudioEcores::Workers);
+        assert_eq!(audio_ecores_mode(Some(" ")), AudioEcores::Workers);
+        assert_eq!(audio_ecores_mode(Some("0")), AudioEcores::Off);
+        assert_eq!(audio_ecores_mode(Some("off")), AudioEcores::Off);
+        assert_eq!(audio_ecores_mode(Some("1")), AudioEcores::Workers);
+        assert_eq!(audio_ecores_mode(Some("ALL")), AudioEcores::All);
+        assert_eq!(audio_ecores_mode(Some("2")), AudioEcores::All);
+    }
+
+    #[test]
+    fn workers_keep_the_mixer() {
+        assert!(audio_ecores_role(AudioEcores::Workers, "xma-decoder"));
+        assert!(audio_ecores_role(AudioEcores::Workers, "apu-worker"));
+        assert!(!audio_ecores_role(AudioEcores::Workers, "apu-mixer"));
+        assert!(!audio_ecores_role(AudioEcores::Workers, "audio-output"));
+        assert!(audio_ecores_role(AudioEcores::All, "apu-mixer"));
+        assert!(!audio_ecores_role(AudioEcores::Off, "xma-decoder"));
+    }
 }
 
 pub(crate) static DSP_DIAG_CMDS: AtomicU64 = AtomicU64::new(0);
