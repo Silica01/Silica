@@ -17,9 +17,17 @@ set -e
 out="$1"
 cc="$2"
 [ -n "$out" ] && [ -n "$cc" ] || { echo "usage: $0 OUTPUT_DIR WINDOWS_CC" >&2; exit 2; }
-mkdir -p "$out/x86_64-unix" "$out/x86_64-windows"
-so="$out/x86_64-unix/winmac_metal.so"
-dll="$out/x86_64-windows/winmac_metal.dll"
+# WINMAC_BRIDGE_ARCH=arm64 (tools/macos/repro-native.sh under native ARM64 Wine, from sahib453/WinMac 38b4462):
+# an arm64 library in aarch64-unix and, with an arm64ec WINDOWS_CC, the PE stub in aarch64-windows.
+bridge_arch="${WINMAC_BRIDGE_ARCH:-x86_64}"
+case "$bridge_arch" in
+    arm64|aarch64) clang_arch=arm64; unix_dir=aarch64-unix; win_dir=aarch64-windows ;;
+    x86_64) clang_arch=x86_64; unix_dir=x86_64-unix; win_dir=x86_64-windows ;;
+    *) echo "unsupported WINMAC_BRIDGE_ARCH: $bridge_arch (expected x86_64 or arm64)" >&2; exit 2 ;;
+esac
+mkdir -p "$out/$unix_dir" "$out/$win_dir"
+so="$out/$unix_dir/winmac_metal.so"
+dll="$out/$win_dir/winmac_metal.dll"
 
 # The source goes to a file: it is built twice, as this library and into the
 # native host (WINMAC_METAL_HOST=1, below).
@@ -67,12 +75,13 @@ cat > "$src" <<'OBJC'
 #include <spawn.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/sysctl.h>
 
 typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 29
+#define ABI 30
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -837,6 +846,26 @@ static CGFloat window_scale(void)
     return scale >= 1 ? scale : layer.contentsScale;
 }
 
+#if defined(__aarch64__)
+// Native ARM64 Wine 12 (from sahib453/WinMac 38b4462): its client surface view is made with NSViewNotSizable and
+// macdrv_surface_flush() can hide it on GDI repaints (entering fullscreen, for one). Sized to the window's content
+// view and kept visible, with the Metal view's frame matched, so the layer's bounds follow fullscreen and resizes at
+// once. On the main thread.
+static void sync_arm64_metal_view(void *mv_ptr)
+{
+    NSView *mv = (__bridge NSView *)mv_ptr;
+    NSView *sv = [mv isKindOfClass:[NSView class]] ? mv.superview : nil;
+    NSView *cv = sv ? sv.window.contentView : nil;
+    if (sv && cv && sv != cv) {
+        [cv setAutoresizesSubviews:YES];
+        [sv setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
+        if (sv.hidden) [sv setHidden:NO];
+        if (!NSEqualRects(sv.frame, cv.bounds)) [sv setFrame:cv.bounds];
+        if (!NSEqualRects(mv.frame, sv.bounds)) [mv setFrame:sv.bounds];
+    }
+}
+#endif
+
 // The layer's size in pixels from its bounds and its window's scale, on the main thread; set as its drawable size when
 // it differs (the window was resized, or moved to a screen of another scale).
 static CGSize fit_layer(void)
@@ -850,6 +879,9 @@ static CGSize fit_layer(void)
         // Frame interpolation holds two drawables at a time.
         if (mfx_fg_enabled && layer.maximumDrawableCount < 3)
             layer.maximumDrawableCount = 3;
+#if defined(__aarch64__)
+        sync_arm64_metal_view(metal_view);
+#endif
         CGSize points = layer.bounds.size;
         CGFloat scale = window_scale();
         if (layer.contentsScale != scale) layer.contentsScale = scale;
@@ -9208,9 +9240,67 @@ static NTSTATUS poll_mouse(void *p)
     return 0;
 }
 
+// Entries for native ARM64 Wine (from sahib453/WinMac ab50fd9), where winmac.exe is arm64ec and makes no XNU system
+// calls of its own: they run here, in this process, never on the native host.
+// 24: alias `[src, src + size)` onto `[target, target + size)` in this task (mach_vm_remap).
+struct vm_remap_args { u64 target, src, size, flags, ok, kr, out_addr; };
+static NTSTATUS bridge_vm_remap(void *p)
+{
+    struct vm_remap_args *a = p;
+    mach_vm_address_t dst = (mach_vm_address_t)a->target;
+    vm_prot_t cur_prot = 0, max_prot = 0;
+    kern_return_t kr = mach_vm_remap(mach_task_self(), &dst, (mach_vm_size_t)a->size, 0, (int)a->flags,
+                                     mach_task_self(), (mach_vm_address_t)a->src, FALSE, &cur_prot, &max_prot,
+                                     VM_INHERIT_COPY);
+    a->kr = (u64)(uint32_t)kr;
+    a->out_addr = (u64)dst;
+    a->ok = kr == KERN_SUCCESS && dst == (mach_vm_address_t)a->target;
+    return 0;
+}
+
+// 25: `[target, target + size)` replaced by fresh private zeroed anonymous pages.
+struct vm_detach_args { u64 target, size, ok; };
+static NTSTATUS vm_detach(void *p)
+{
+    struct vm_detach_args *a = p;
+    void *res = mmap((void *)(uintptr_t)a->target, (size_t)a->size, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_FIXED | MAP_ANON, -1, 0);
+    a->ok = res != MAP_FAILED && (uintptr_t)res == (uintptr_t)a->target;
+    return 0;
+}
+
+// 26: the Mac's memory counters (hw.memsize, kern.memorystatus_level, vm.compressor_bytes_used, vm.swapusage).
+struct host_memory_args { u64 ok, total, level, has_compressor, compressor, has_swap, swap; };
+static NTSTATUS host_memory(void *p)
+{
+    struct host_memory_args *a = p;
+    u64 total = 0, comp = 0;
+    uint32_t level = 0;
+    struct xsw_usage xsu;
+    memset(&xsu, 0, sizeof(xsu));
+    size_t sz = sizeof(total);
+    int got_total = sysctlbyname("hw.memsize", &total, &sz, NULL, 0) == 0 && sz == sizeof(total) && total > 0;
+    sz = sizeof(level);
+    int got_level = sysctlbyname("kern.memorystatus_level", &level, &sz, NULL, 0) == 0 && sz == sizeof(level);
+    if (!got_total || !got_level) {
+        a->ok = 0;
+        return 0;
+    }
+    a->total = total;
+    a->level = level > 100 ? 100 : (u64)level;
+    sz = sizeof(comp);
+    a->has_compressor = sysctlbyname("vm.compressor_bytes_used", &comp, &sz, NULL, 0) == 0 && sz == sizeof(comp);
+    a->compressor = a->has_compressor ? comp : 0;
+    sz = sizeof(xsu);
+    a->has_swap = sysctlbyname("vm.swapusage", &xsu, &sz, NULL, 0) == 0 && sz == sizeof(xsu);
+    a->swap = a->has_swap ? (u64)xsu.xsu_used : 0;
+    a->ok = 1;
+    return 0;
+}
+
 // The native host's side of the entries (WINMAC_METAL_HOST=1): each entry's
 // argument struct, copied to the host's call page and back.
-#define ENTRIES 24
+#define ENTRIES 27
 static const u64 entry_arg_bytes[ENTRIES] = {
     sizeof(struct init_args), 0, sizeof(struct layer_args), sizeof(struct present_args), sizeof(struct wrap_args),
     sizeof(struct release_args), sizeof(struct pipeline_args), sizeof(struct submit_args), sizeof(struct wait_args),
@@ -9218,7 +9308,8 @@ static const u64 entry_arg_bytes[ENTRIES] = {
     sizeof(struct graphics_args), sizeof(struct depth_args), sizeof(struct view_args),
     sizeof(struct buffer_view_args), sizeof(struct new_buffer_args), sizeof(struct resident_args),
     sizeof(struct panel_args), sizeof(struct thread_qos_args), sizeof(struct memory_args), sizeof(struct placed_args),
-    sizeof(struct structure_args), sizeof(struct poll_mouse_args)};
+    sizeof(struct structure_args), sizeof(struct poll_mouse_args), sizeof(struct vm_remap_args),
+    sizeof(struct vm_detach_args), sizeof(struct host_memory_args)};
 
 // Runs `entry` in the host on a copy of its arguments and copies them back.
 // `in` (moved) is a memory entry the host maps for the call, `in_size` bytes,
@@ -9744,6 +9835,9 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     placed_fw,
     structure_fw,
     poll_mouse_fw,
+    bridge_vm_remap,
+    vm_detach,
+    host_memory,
 };
 _Static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ENTRIES, "one name per entry");
 
@@ -9818,7 +9912,7 @@ __attribute__((visibility("default"))) void winmac_host_status(void *page)
 OBJC
 # Built beside and moved in place: a running game keeps the library it loaded.
 so_tmp="$so.tmp.$$"
-/usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
+/usr/bin/clang -arch "$clang_arch" -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so_tmp" \
     -x objective-c "$src" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
 codesign -s - -f "$so_tmp" 2>/dev/null
