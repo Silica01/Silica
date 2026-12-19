@@ -139,6 +139,25 @@ static NSString *archive_path;
 static NSMutableDictionary<NSString *, NSArray *> *ir_cache;
 static os_unfair_lock ir_cache_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLBinaryArchive> binary_archive;
+// WINMAC_METAL_ARCHIVE_SPLIT (on unless 0): one archive per pipeline kind (compute, render, mesh, mesh2), each in a
+// file of its own. The single archive's first save at loading failed in every run ("expecting 'fragment' stage in
+// pipeline no. N") and every pipeline added before it was gone from the archive after it: the next start found
+// none of the 1,468 compute pipelines and recompiled about 4,500 pipelines (19 Dec; WINMAC_METAL_ARCHIVE_PROBE).
+// Split, a kind whose save fails loses only its own. `binary_archive` is then the compute kind's.
+static id<MTLBinaryArchive> kind_archives[4];
+static NSString *kind_paths[4];
+static const char *const kind_archive_names[4] = { "compute", "render", "mesh", "mesh2" };
+static int archive_split_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("WINMAC_METAL_ARCHIVE_SPLIT"); on = !(e && strcmp(e, "0") == 0); }
+    return on;
+}
+// The archive pipelines of kind `k` (0 compute, 1 render, 2 mesh, 3 mesh2) are looked up in and added to.
+static id<MTLBinaryArchive> archive_for(int k)
+{
+    return archive_split_on() && kind_archives[k] ? kind_archives[k] : binary_archive;
+}
 static pthread_rwlock_t archive_lock = PTHREAD_RWLOCK_INITIALIZER;
 static dispatch_queue_t archive_save_queue;
 static _Atomic u64 archive_dirty_count, archive_save_scheduled;
@@ -150,8 +169,51 @@ static void archive_add_result(BOOL ok, NSError *err)
     if (atomic_fetch_add(&archive_add_errors, 1) < 5)
         fprintf(stderr, "winmac_metal: binary archive refused a pipeline: %s\n", err.localizedDescription.UTF8String ?: "?");
 }
+// WINMAC_METAL_ARCHIVE_PROBE=1 (log only): right after a pipeline is added to the archive, the same descriptor is looked
+// up in it again (MTLPipelineOptionFailOnBinaryArchiveMiss), per kind. Found again: the add works, and a miss at the
+// next start means what the descriptor names changed between runs. Not found again: the archive does not keep this
+// kind of pipeline at all. The save line carries the counts. Every start finds about 950 of 5,500 pipelines though
+// each run adds about 4,000 (19 Dec), and compute pipelines are almost never found (DIRECT_BACKEND_PLAN.md).
+static _Atomic u64 probe_found[4], probe_lost[4], probe_noted;
+static int archive_probe_on(void);
+// WINMAC_METAL_ARCHIVE_PROBE: what each render pipeline added this run was, in the order added, for a save that
+// names a pipeline by its number.
+static NSMutableArray<NSString *> *probe_render_adds;
+// The IR cache keys of the last two programs this thread converted (a render pipeline's vertex and fragment).
+static __thread char probe_key_prev[64], probe_key_last[64];
+// A miss's descriptor, once for the first 12 misses: the programs' IR cache keys and the descriptor as Metal
+// describes it, without addresses, to compare two starts.
+static void probe_note_miss(const char *kind, id desc, int two)
+{
+    if (!archive_probe_on() || atomic_fetch_add(&probe_noted, 1) >= 12) return;
+    NSString *text = [[desc description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    NSRegularExpression *hex = [NSRegularExpression regularExpressionWithPattern:@"0x[0-9a-fA-F]+" options:0 error:nil];
+    text = [hex stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0, text.length) withTemplate:@"0x"];
+    text = [[NSRegularExpression regularExpressionWithPattern:@"\\s+" options:0 error:nil]
+        stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0, text.length) withTemplate:@" "];
+    fprintf(stderr, "winmac_metal: archive probe miss %s keys %s %s | %s\n", kind, two ? probe_key_prev : "-",
+            probe_key_last, text.UTF8String);
+}
+static int archive_probe_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("WINMAC_METAL_ARCHIVE_PROBE"); on = e && strcmp(e, "0") != 0; }
+    return on;
+}
+// Called with archive_lock held for writing, after an add: `look` is an expression that makes the pipeline from the
+// descriptor with the archive set and FailOnBinaryArchiveMiss (nil on a miss).
+#define ARCHIVE_PROBE(kind, desc, look) do { \
+        if (archive_probe_on()) { \
+            (desc).binaryArchives = @[archive_for(kind)]; \
+            id probed = (look); \
+            (desc).binaryArchives = nil; \
+            atomic_fetch_add(probed ? &probe_found[kind] : &probe_lost[kind], 1); \
+        } \
+    } while (0)
 static int gpu_family;
 static id<MTLBuffer> ambient_cells, ambient_points;
+
+static void premake_temporal_scaler(void);
 
 static void init_cache(void)
 {
@@ -180,6 +242,25 @@ static void init_cache(void)
         return;
     }
     archive_save_queue = dispatch_queue_create("winmac.metal.archive_save", DISPATCH_QUEUE_SERIAL);
+    if (archive_split_on()) {
+        for (int k = 0; k < 4; k++) {
+            kind_paths[k] = [root stringByAppendingPathComponent:[NSString stringWithFormat:@"pipelines-%s.metallib", kind_archive_names[k]]];
+            MTLBinaryArchiveDescriptor *kd = [MTLBinaryArchiveDescriptor new];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:kind_paths[k]]) {
+                kd.url = [NSURL fileURLWithPath:kind_paths[k]];
+                kind_archives[k] = [device newBinaryArchiveWithDescriptor:kd error:&err];
+                if (!kind_archives[k])
+                    fprintf(stderr, "winmac_metal: binary archive %s reload failed (%s), starting fresh\n", kind_archive_names[k],
+                            err.localizedDescription.UTF8String ?: "?");
+                kd.url = nil;
+            }
+            if (!kind_archives[k]) kind_archives[k] = [device newBinaryArchiveWithDescriptor:kd error:&err];
+        }
+        binary_archive = kind_archives[0];
+        fprintf(stderr, "winmac_metal: binary archives by kind in %s (WINMAC_METAL_ARCHIVE_SPLIT)\n", root.UTF8String);
+        premake_temporal_scaler();
+        return;
+    }
     MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
     if ([[NSFileManager defaultManager] fileExistsAtPath:archive_path]) {
         bd.url = [NSURL fileURLWithPath:archive_path];
@@ -194,6 +275,19 @@ static void init_cache(void)
     } else {
         binary_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
     }
+    premake_temporal_scaler();
+}
+
+// The per-kind lines of an archive save.
+static void say_archive_kinds(void)
+{
+    fprintf(stderr, "winmac_metal: binary archive by kind (found/made): compute %llu/%llu, render %llu/%llu, mesh %llu/%llu, mesh2 %llu/%llu\n",
+            (unsigned long long)kind_hits[0], (unsigned long long)kind_misses[0], (unsigned long long)kind_hits[1], (unsigned long long)kind_misses[1],
+            (unsigned long long)kind_hits[2], (unsigned long long)kind_misses[2], (unsigned long long)kind_hits[3], (unsigned long long)kind_misses[3]);
+    if (archive_probe_on())
+        fprintf(stderr, "winmac_metal: binary archive probe (found again right after the add/not): compute %llu/%llu, render %llu/%llu, mesh %llu/%llu, mesh2 %llu/%llu\n",
+                (unsigned long long)probe_found[0], (unsigned long long)probe_lost[0], (unsigned long long)probe_found[1], (unsigned long long)probe_lost[1],
+                (unsigned long long)probe_found[2], (unsigned long long)probe_lost[2], (unsigned long long)probe_found[3], (unsigned long long)probe_lost[3]);
 }
 
 static void save_archive_now(void)
@@ -201,6 +295,38 @@ static void save_archive_now(void)
     if (!binary_archive || !archive_path) return;
     u64 dirty = atomic_exchange(&archive_dirty_count, 0);
     if (!dirty) return;
+    if (archive_split_on()) {
+        char said[1024]; int n = 0; said[0] = 0;
+        int all_ok = 1;
+        for (int k = 0; k < 4; k++) {
+            if (!kind_archives[k] || !kind_paths[k]) continue;
+            NSString *kt = [NSString stringWithFormat:@"%@.tmp.%d", kind_paths[k], (int)getpid()];
+            NSError *ke = nil;
+            pthread_rwlock_wrlock(&archive_lock);
+            BOOL kok = [kind_archives[k] serializeToURL:[NSURL fileURLWithPath:kt] error:&ke];
+            pthread_rwlock_unlock(&archive_lock);
+            if (kok) rename(kt.UTF8String, kind_paths[k].UTF8String);
+            else unlink(kt.UTF8String);
+            if (!kok && k == 1 && archive_probe_on()) {
+                NSString *msg = ke.localizedDescription ?: @"";
+                NSRange r = [msg rangeOfString:@"pipeline no. '"];
+                long no = r.location != NSNotFound ? [[msg substringFromIndex:r.location + r.length] integerValue] : -1;
+                fprintf(stderr, "winmac_metal: archive probe: render save names pipeline %ld of %lu added this run: %s\n", no,
+                        (unsigned long)probe_render_adds.count, no >= 0 && no < (long)probe_render_adds.count ? probe_render_adds[no].UTF8String : "-");
+                for (long q = no - 1; q <= no + 1 && no >= 0; q++)
+                    if (q >= 0 && q < (long)probe_render_adds.count) fprintf(stderr, "winmac_metal: archive probe:   %ld: %s\n", q, probe_render_adds[q].UTF8String);
+            }
+            all_ok &= kok;
+            n += snprintf(said + n, sizeof said - n, "%s%s %s%s%.160s", k ? ", " : "", kind_archive_names[k], kok ? "saved" : "NOT saved",
+                          kok ? "" : ": ", kok ? "" : (ke.localizedDescription.UTF8String ?: "?"));
+            if (n >= (int)sizeof said) n = sizeof said - 1;
+        }
+        fprintf(stderr, "winmac_metal: binary archives %s (%s): %llu found in them, %llu made without them, %llu added, %llu refused\n",
+                all_ok ? "saved" : "saved in part", said, (unsigned long long)archive_hits, (unsigned long long)archive_misses,
+                (unsigned long long)archive_added, (unsigned long long)archive_add_errors);
+        say_archive_kinds();
+        return;
+    }
     NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d", archive_path, (int)getpid()];
     NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
     NSError *err = nil;
@@ -216,9 +342,7 @@ static void save_archive_now(void)
             ok ? "saved" : "NOT saved", (unsigned long long)archive_hits, (unsigned long long)archive_misses,
             (unsigned long long)archive_added, (unsigned long long)archive_add_errors,
             ok ? "" : ": ", ok ? "" : (err.localizedDescription.UTF8String ?: "?"));
-    fprintf(stderr, "winmac_metal: binary archive by kind (found/made): compute %llu/%llu, render %llu/%llu, mesh %llu/%llu, mesh2 %llu/%llu\n",
-            (unsigned long long)kind_hits[0], (unsigned long long)kind_misses[0], (unsigned long long)kind_hits[1], (unsigned long long)kind_misses[1],
-            (unsigned long long)kind_hits[2], (unsigned long long)kind_misses[2], (unsigned long long)kind_hits[3], (unsigned long long)kind_misses[3]);
+    say_archive_kinds();
 }
 
 static void mark_archive_dirty(void)
@@ -3776,6 +3900,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     }
 #else
     NSString *key = ir_cache_key(dxil, len, mode, dual);
+    if (archive_probe_on()) { memcpy(probe_key_prev, probe_key_last, sizeof probe_key_prev); strlcpy(probe_key_last, key.UTF8String ?: "-", sizeof probe_key_last); }
 
     // 1. In-memory IR cache lookup.
     os_unfair_lock_lock(&ir_cache_lock);
@@ -4222,18 +4347,20 @@ static NTSTATUS make_pipeline(void *p)
             cd.computeFunction = function;
             if (immutable_args() >= 1) cd.buffers[2].mutability = MTLMutabilityImmutable;
             apply_compute_hints(cd, a->threads_x, a->threads_y, a->threads_z);
-            cd.binaryArchives = @[binary_archive];
+            cd.binaryArchives = @[archive_for(0)];
             pthread_rwlock_rdlock(&archive_lock);
             pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
             pthread_rwlock_unlock(&archive_lock);
             atomic_fetch_add(pipeline ? &archive_hits : &archive_misses, 1); atomic_fetch_add(pipeline ? &kind_hits[0] : &kind_misses[0], 1);
+            if (!pipeline) probe_note_miss("compute", cd, 0);
             if (!pipeline) {
                 cd.binaryArchives = nil;
                 pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
                 RETRY_COMPILE("compute", pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error]);
                 if (pipeline) {
                     pthread_rwlock_wrlock(&archive_lock);
-                    { NSError *ae = nil; archive_add_result([binary_archive addComputePipelineFunctionsWithDescriptor:cd error:&ae], ae); }
+                    { NSError *ae = nil; archive_add_result([archive_for(0) addComputePipelineFunctionsWithDescriptor:cd error:&ae], ae); }
+                    ARCHIVE_PROBE(0, cd, [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil]);
                     pthread_rwlock_unlock(&archive_lock);
                     mark_archive_dirty();
                 }
@@ -4391,11 +4518,12 @@ static NTSTATUS make_graphics(void *p)
                     d.vertexDescriptor = v;
                 }
                 if (use_binary_archive()) {
-                    d.binaryArchives = @[binary_archive];
+                    d.binaryArchives = @[archive_for(1)];
                     pthread_rwlock_rdlock(&archive_lock);
                     pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
                     atomic_fetch_add(pipeline ? &archive_hits : &archive_misses, 1); atomic_fetch_add(pipeline ? &kind_hits[1] : &kind_misses[1], 1);
+                    if (!pipeline) probe_note_miss("render", d, 1);
                     if (!pipeline) {
                         d.binaryArchives = nil;
                         pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error];
@@ -4404,7 +4532,17 @@ static NTSTATUS make_graphics(void *p)
                             pthread_rwlock_wrlock(&archive_lock);
                             // A pipeline with no fragment stage breaks the whole archive's serialization ("expecting 'fragment'
                             // stage", 13 Dec): such pipelines are not kept.
-                            if (d.fragmentFunction) { NSError *ae = nil; archive_add_result([binary_archive addRenderPipelineFunctionsWithDescriptor:d error:&ae], ae); }
+                            if (d.fragmentFunction) {
+                                NSError *ae = nil; archive_add_result([archive_for(1) addRenderPipelineFunctionsWithDescriptor:d error:&ae], ae);
+                                if (archive_probe_on()) {
+                                    if (!probe_render_adds) probe_render_adds = [NSMutableArray new];
+                                    NSMutableString *what = [NSMutableString stringWithFormat:@"keys %s %s colors", probe_key_prev, probe_key_last];
+                                    for (int c = 0; c < 8; c++) if (d.colorAttachments[c].pixelFormat) [what appendFormat:@" %d:%lu/w%lu", c, (unsigned long)d.colorAttachments[c].pixelFormat, (unsigned long)d.colorAttachments[c].writeMask];
+                                    [what appendFormat:@" depth %lu stencil %lu raster %d samples %lu", (unsigned long)d.depthAttachmentPixelFormat, (unsigned long)d.stencilAttachmentPixelFormat, d.rasterizationEnabled, (unsigned long)d.rasterSampleCount];
+                                    [probe_render_adds addObject:what];
+                                }
+                                ARCHIVE_PROBE(1, d, [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil]);
+                            }
                             else atomic_fetch_add(&archive_add_errors, 1);
                             pthread_rwlock_unlock(&archive_lock);
                             mark_archive_dirty();
@@ -4432,7 +4570,7 @@ static NTSTATUS make_graphics(void *p)
                 u64 threads = a->threads[0] * (a->threads[1] ? a->threads[1] : 1) * (a->threads[2] ? a->threads[2] : 1);
                 if (threads) d.maxTotalThreadsPerMeshThreadgroup = threads;
                 if (use_binary_archive()) {
-                    d.binaryArchives = @[binary_archive];
+                    d.binaryArchives = @[archive_for(2)];
                     pthread_rwlock_rdlock(&archive_lock);
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
@@ -4445,7 +4583,10 @@ static NTSTATUS make_graphics(void *p)
                             pthread_rwlock_wrlock(&archive_lock);
                             // A pipeline with no fragment stage breaks the whole archive's serialization ("expecting 'fragment'
                             // stage", 13 Dec): such pipelines are not kept.
-                            if (d.fragmentFunction) { NSError *ae = nil; archive_add_result([binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:&ae], ae); }
+                            if (d.fragmentFunction) {
+                                NSError *ae = nil; archive_add_result([archive_for(2) addMeshRenderPipelineFunctionsWithDescriptor:d error:&ae], ae);
+                                ARCHIVE_PROBE(2, d, [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil]);
+                            }
                             else atomic_fetch_add(&archive_add_errors, 1);
                             pthread_rwlock_unlock(&archive_lock);
                             mark_archive_dirty();
@@ -4477,7 +4618,7 @@ static NTSTATUS make_graphics(void *p)
                 d.rasterSampleCount = a->samples ? a->samples : 1;
                 d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
                 if (use_binary_archive()) {
-                    d.binaryArchives = @[binary_archive];
+                    d.binaryArchives = @[archive_for(3)];
                     pthread_rwlock_rdlock(&archive_lock);
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
@@ -4490,7 +4631,10 @@ static NTSTATUS make_graphics(void *p)
                             pthread_rwlock_wrlock(&archive_lock);
                             // A pipeline with no fragment stage breaks the whole archive's serialization ("expecting 'fragment'
                             // stage", 13 Dec): such pipelines are not kept.
-                            if (d.fragmentFunction) { NSError *ae = nil; archive_add_result([binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:&ae], ae); }
+                            if (d.fragmentFunction) {
+                                NSError *ae = nil; archive_add_result([archive_for(3) addMeshRenderPipelineFunctionsWithDescriptor:d error:&ae], ae);
+                                ARCHIVE_PROBE(3, d, [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil]);
+                            }
                             else atomic_fetch_add(&archive_add_errors, 1);
                             pthread_rwlock_unlock(&archive_lock);
                             mark_archive_dirty();
@@ -5354,6 +5498,95 @@ static struct mfx_temporal_key mfx_temporal_k;
 static id<MTLFXSpatialScaler> mfx_spatial;
 static struct mfx_spatial_key mfx_spatial_k;
 static id<MTLTexture> mfx_out;
+// The temporal scaler for `k`: its descriptor follows from the key alone (cfg_flags: 1 auto exposure, 2 output-size
+// motion vectors, 4 jittered motion vectors, 8 dynamic resolution, 16 reactive mask).
+static id<MTLFXTemporalScaler> make_temporal_scaler(const struct mfx_temporal_key *k)
+{
+    MTLFXTemporalScalerDescriptor *md = [MTLFXTemporalScalerDescriptor new];
+    md.colorTextureFormat = k->color_fmt;
+    md.depthTextureFormat = k->depth_fmt;
+    md.motionTextureFormat = k->motion_fmt;
+    md.outputTextureFormat = MTLPixelFormatRGBA16Float;
+    md.inputWidth = k->in_w;
+    md.inputHeight = k->in_h;
+    md.outputWidth = k->out_w;
+    md.outputHeight = k->out_h;
+    md.autoExposureEnabled = (k->cfg_flags & 1) ? YES : NO;
+    // WINMAC_METALFX_SYNC_INIT=1: the scaler compiles its upscaler as it is made, in the submission
+    // that first upscales: 378 ms at the world's first frame on an M5 (19 Dec). Off: MetalFX compiles
+    // it in the background and upscales the first few frames more simply meanwhile.
+    static int sync_init = -1;
+    if (sync_init < 0) { const char *e = getenv("WINMAC_METALFX_SYNC_INIT"); sync_init = e && strcmp(e, "0") != 0; }
+    md.requiresSynchronousInitialization = sync_init ? YES : NO;
+    if (k->cfg_flags & 8) {
+        md.inputContentPropertiesEnabled = YES;
+        float min_s = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
+        float max_s = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
+        md.inputContentMinScale = min_s > 1.0f ? min_s : 1.0f;
+        md.inputContentMaxScale = max_s < 3.0f ? max_s : 3.0f;
+    }
+    if (k->cfg_flags & 16) {
+        md.reactiveMaskTextureEnabled = YES;
+        md.reactiveMaskTextureFormat = k->reactive_fmt;
+    }
+    if ((k->cfg_flags & 2) && [md respondsToSelector:@selector(setOutputResolutionMotionVectorsEnabled:)]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(md, @selector(setOutputResolutionMotionVectorsEnabled:), YES);
+    }
+    if ((k->cfg_flags & 4) && [md respondsToSelector:@selector(setJitteredMotionVectorsEnabled:)]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(md, @selector(setJitteredMotionVectorsEnabled:), YES);
+    }
+    return [md newTemporalScalerWithDevice:device];
+}
+
+// WINMAC_METALFX_PREMAKE (on unless 0): the temporal scaler the last run made is made again at the start, on a thread
+// of its own, from the key it left in the cache folder (metalfx-temporal.key). The world's first upscale takes it
+// in place of making one: making it held that submission 270-378 ms on an M5 (19 Dec). A key that differs makes one
+// there as before.
+static id<MTLFXTemporalScaler> mfx_pre;
+static struct mfx_temporal_key mfx_pre_k;
+static _Atomic int mfx_pre_state; // 0 none, 1 being made, 2 made (or failed: mfx_pre nil)
+static NSString *mfx_key_path(void)
+{
+    return archive_path ? [[archive_path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"metalfx-temporal.key"] : nil;
+}
+static void premake_temporal_scaler(void)
+{
+    const char *e = getenv("WINMAC_METALFX_PREMAKE");
+    if (e && strcmp(e, "0") == 0) return;
+    NSString *path = mfx_key_path();
+    NSData *d = path ? [NSData dataWithContentsOfFile:path] : nil;
+    if (d.length != sizeof mfx_pre_k) return;
+    memcpy(&mfx_pre_k, d.bytes, sizeof mfx_pre_k);
+    atomic_store(&mfx_pre_state, 1);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        u64 t = now_ns();
+        @autoreleasepool { mfx_pre = make_temporal_scaler(&mfx_pre_k); }
+        atomic_store(&mfx_pre_state, 2);
+        fprintf(stderr, "winmac_metal: MetalFX temporal scaler made ahead %lux%lu -> %lux%lu in %.0f ms (WINMAC_METALFX_PREMAKE)%s\n",
+                (unsigned long)mfx_pre_k.in_w, (unsigned long)mfx_pre_k.in_h, (unsigned long)mfx_pre_k.out_w, (unsigned long)mfx_pre_k.out_h,
+                (now_ns() - t) / 1e6, mfx_pre ? "" : ": failed");
+    });
+}
+// The scaler for `want`: the one made ahead when it is for the same key (waited for, at most 3 s, while it is still
+// being made), else a new one. A new one's key is kept for the next start.
+static id<MTLFXTemporalScaler> take_temporal_scaler(const struct mfx_temporal_key *want)
+{
+    if (atomic_load(&mfx_pre_state) && memcmp(&mfx_pre_k, want, sizeof *want) == 0) {
+        for (int i = 0; i < 3000 && atomic_load(&mfx_pre_state) == 1; i++) usleep(1000);
+        if (atomic_load(&mfx_pre_state) == 2 && mfx_pre) {
+            id<MTLFXTemporalScaler> got = mfx_pre;
+            mfx_pre = nil;
+            atomic_store(&mfx_pre_state, 0);
+            fprintf(stderr, "winmac_metal: MetalFX temporal scaler taken from the one made ahead\n");
+            return got;
+        }
+    }
+    id<MTLFXTemporalScaler> made = make_temporal_scaler(want);
+    NSString *path = mfx_key_path();
+    if (made && path) [[NSData dataWithBytes:want length:sizeof *want] writeToFile:path atomically:YES];
+    return made;
+}
+
 static NSUInteger mfx_out_w, mfx_out_h;
 static MTLTextureUsage mfx_out_usage;
 static id<MTLTexture> mfx_exp;
@@ -7407,35 +7640,7 @@ static NTSTATUS submit(void *p)
                             [cb_retain addObject:mfx_temporal];
                             mfx_temporal = nil;
                         }
-                        MTLFXTemporalScalerDescriptor *md = [MTLFXTemporalScalerDescriptor new];
-                        md.colorTextureFormat = want.color_fmt;
-                        md.depthTextureFormat = want.depth_fmt;
-                        md.motionTextureFormat = want.motion_fmt;
-                        md.outputTextureFormat = MTLPixelFormatRGBA16Float;
-                        md.inputWidth = want.in_w;
-                        md.inputHeight = want.in_h;
-                        md.outputWidth = want.out_w;
-                        md.outputHeight = want.out_h;
-                        md.autoExposureEnabled = auto_exp ? YES : NO;
-                        md.requiresSynchronousInitialization = YES;
-                        if (dyn_res) {
-                            md.inputContentPropertiesEnabled = YES;
-                            float min_s = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
-                            float max_s = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
-                            md.inputContentMinScale = min_s > 1.0f ? min_s : 1.0f;
-                            md.inputContentMaxScale = max_s < 3.0f ? max_s : 3.0f;
-                        }
-                        if (use_reactive) {
-                            md.reactiveMaskTextureEnabled = YES;
-                            md.reactiveMaskTextureFormat = want.reactive_fmt;
-                        }
-                        if (disp_mv && [md respondsToSelector:@selector(setOutputResolutionMotionVectorsEnabled:)]) {
-                            ((void (*)(id, SEL, BOOL))objc_msgSend)(md, @selector(setOutputResolutionMotionVectorsEnabled:), YES);
-                        }
-                        if (jit_mv && [md respondsToSelector:@selector(setJitteredMotionVectorsEnabled:)]) {
-                            ((void (*)(id, SEL, BOOL))objc_msgSend)(md, @selector(setJitteredMotionVectorsEnabled:), YES);
-                        }
-                        mfx_temporal = [md newTemporalScalerWithDevice:device];
+                        mfx_temporal = take_temporal_scaler(&want);
                         if (mfx_temporal) {
                             mfx_temporal_k = want;
                             just_created = 1;

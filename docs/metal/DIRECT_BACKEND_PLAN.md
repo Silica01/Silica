@@ -181,9 +181,10 @@ receives:
   holds only ~2 GB, about one full pipeline set. Alternating variants evicts each other, and every start then
   recompiles for minutes.
 - Measure only after `pipelines_waiting` is 0.
-- The bridge's own archive (`WINMAC_METAL_CACHE=<folder>`) caches the IR. Its `pipelines.metallib` finds mesh
-  pipelines but almost no compute pipelines, for a reason still unknown. Per-kind counters are logged at each
-  save ("binary archive by kind").
+- The bridge's own archive (`WINMAC_METAL_CACHE=<folder>`) caches the IR. The single `pipelines.metallib` found
+  almost no compute pipelines: its first save at loading failed every run and lost everything added before it
+  (19 Dec, `WINMAC_METAL_ARCHIVE_PROBE`). It is now one archive per kind (`WINMAC_METAL_ARCHIVE_SPLIT`, see
+  tuning.md). Per-kind counters are logged at each save ("binary archive by kind").
 
 **GPU capture:**
 - Start the game with
