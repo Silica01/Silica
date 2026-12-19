@@ -4498,12 +4498,9 @@ mod tests {
             slot.with_recording_mut(|r| {
                 let arg_buf = std::mem::take(&mut r.arg_buf);
                 let stage_args = std::mem::take(&mut r.stage_args);
-                let mut arg_places = std::mem::take(&mut r.arg_places);
-                arg_places.clear();
                 *r = Recording {
                     pipeline: 0x5678,
                     arg_buf,
-                    arg_places,
                     stage_args,
                     ..Default::default()
                 };

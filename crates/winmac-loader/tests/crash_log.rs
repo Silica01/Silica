@@ -59,7 +59,8 @@ fn first_chance_breakpoint_logging() {
             assert!(report.contains("  title said: synthetic title output"));
             assert!(!report.contains("unhandled exception"));
         } else {
-            assert!(!log.exists());
+            // The async logger opens the crash log up front (eff81fa): it may exist, but stays empty.
+            assert!(std::fs::metadata(&log).map_or(true, |m| m.len() == 0));
         }
     }
 }
