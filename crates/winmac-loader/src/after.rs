@@ -11,21 +11,21 @@
 //! of the thread's stack is wrong above it: the address it returns to is
 //! no function's.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
 use std::cell::RefCell;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
 use std::sync::Mutex;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
 use crate::detour::call_site;
 use crate::detour::DetourError;
 
 /// A site: the function its call named, and what runs after it (with the
 /// call's rcx and the site's cookie).
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
 #[derive(Clone, Copy)]
 struct Site {
     callee: usize,
@@ -33,22 +33,22 @@ struct Site {
     cookie: usize,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
 static SITES: Mutex<Vec<Site>> = Mutex::new(Vec::new());
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
 thread_local! {
     /// The calls under way on this thread: site, return address, rcx.
     static UNDER_WAY: RefCell<Vec<(usize, usize, usize)>> = const { RefCell::new(Vec::new()) };
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
 extern "C" fn enter(site: usize, back: usize, first: usize) -> usize {
     UNDER_WAY.with_borrow_mut(|calls| calls.push((site, back, first)));
     SITES.lock().unwrap_or_else(|e| e.into_inner())[site].callee
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
 extern "C" fn leave() -> usize {
     let (site, back, first) = UNDER_WAY.with_borrow_mut(|calls| calls.pop()).expect("a call that was entered");
     let site = SITES.lock().unwrap_or_else(|e| e.into_inner())[site];
@@ -109,6 +109,30 @@ winmac_after_thunk:
     leave = sym leave,
 );
 
+#[cfg(target_arch = "x86_64")]
+fn thunk() -> Result<usize, DetourError> {
+    Ok(winmac_after_thunk as *const () as usize)
+}
+
+/// arm64ec: [`crate::x86::after_blob`], the same thunk as x86-64 bytes,
+/// placed once.
+#[cfg(target_arch = "arm64ec")]
+fn thunk() -> Result<usize, DetourError> {
+    static PLACED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let placed = *PLACED.get_or_init(|| {
+        let values = [(0x0BAD_C0DE_0A00_0001, enter as *const () as u64), (0x0BAD_C0DE_0A00_0002, leave as *const () as u64)];
+        // SAFETY: the generated thunk, with the two functions it calls.
+        match unsafe { crate::x86code::place_x86(&crate::x86::after_blob::CODE, &values) } {
+            Ok(base) => Some(base + crate::x86::after_blob::AFTER_THUNK),
+            Err(e) => {
+                tracing::warn!("call_after: x86-64 thunk not placed: {e}");
+                None
+            }
+        }
+    });
+    placed.ok_or(DetourError::NoRoom(0))
+}
+
 /// Makes the call at `target` (the bytes `old`, `E8 rel32`) run `after`
 /// when the function it names has returned, with the rcx that function
 /// was called with and `cookie`.
@@ -117,7 +141,7 @@ winmac_after_thunk:
 /// `target` is a call instruction of mapped title code with the bytes
 /// `old`; the function it names returns to its caller (no jump out past
 /// it, no exception through it); no title code runs yet.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
 pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), cookie: usize) -> Result<(), DetourError> {
     const STUB: usize = 24;
     let callee = (target + 5).wrapping_add_signed(i32::from_le_bytes([old[1], old[2], old[3], old[4]]) as isize);
@@ -131,7 +155,7 @@ pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), 
     code[..2].copy_from_slice(&[0x49, 0xBB]);
     code[2..10].copy_from_slice(&(site as u64).to_le_bytes());
     code[10..12].copy_from_slice(&[0x48, 0xB8]);
-    code[12..20].copy_from_slice(&(winmac_after_thunk as *const () as u64).to_le_bytes());
+    code[12..20].copy_from_slice(&(thunk().map_err(|_| DetourError::NoRoom(target))? as u64).to_le_bytes());
     code[20..22].copy_from_slice(&[0xFF, 0xE0]);
     // SAFETY: a fresh allocation of ours, written and then made executable;
     // the call is replaced as `call_site` requires, by contract.
@@ -147,7 +171,7 @@ pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), 
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "arm64ec")))]
 pub unsafe fn call_after(target: usize, _old: &[u8; 5], _after: fn(usize, usize), _cookie: usize) -> Result<(), DetourError> {
     Err(DetourError::NoRoom(target))
 }

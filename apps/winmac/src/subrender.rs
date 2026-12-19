@@ -261,6 +261,53 @@ unsafe extern "C" {
     fn winmac_track_clear_first();
 }
 
+/// Where the routines of the six instructions (`track_slots`) and the two
+/// shadow views are.
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
+struct Routines {
+    track: [usize; 6],
+    views: [usize; 2],
+}
+
+#[cfg(target_arch = "x86_64")]
+fn routines() -> Result<Routines, String> {
+    Ok(Routines {
+        track: [
+            winmac_track_load_first as *const () as usize,
+            winmac_track_store_first as *const () as usize,
+            winmac_track_clear_second as *const () as usize,
+            winmac_track_load_second as *const () as usize,
+            winmac_track_store_second as *const () as usize,
+            winmac_track_clear_first as *const () as usize,
+        ],
+        views: [winmac_shadow_view_r12 as *const () as usize, winmac_shadow_view_r15 as *const () as usize],
+    })
+}
+
+/// arm64ec (native ARM64 Wine): the same routines as x86-64 bytes
+/// (x86/subrender.s), placed once.
+#[cfg(target_arch = "arm64ec")]
+fn routines() -> Result<Routines, String> {
+    #[allow(dead_code)]
+    mod blob {
+        include!("x86/subrender_blob.rs");
+    }
+    let values = [(0x0BAD_C0DE_0C00_0001, track_cell as *const () as u64), (0x0BAD_C0DE_0C00_0002, shadow_view as *const () as u64)];
+    // SAFETY: the generated routines, with the two functions they call.
+    let base = unsafe { winmac_loader::place_x86(&blob::CODE, &values) }.map_err(|e| format!("x86-64 routines not placed: {e}"))?;
+    Ok(Routines {
+        track: [
+            base + blob::WINMAC_TRACK_LOAD_FIRST,
+            base + blob::WINMAC_TRACK_STORE_FIRST,
+            base + blob::WINMAC_TRACK_CLEAR_SECOND,
+            base + blob::WINMAC_TRACK_LOAD_SECOND,
+            base + blob::WINMAC_TRACK_STORE_SECOND,
+            base + blob::WINMAC_TRACK_CLEAR_FIRST,
+        ],
+        views: [base + blob::WINMAC_SHADOW_VIEW_R12, base + blob::WINMAC_SHADOW_VIEW_R15],
+    })
+}
+
 #[cfg(target_arch = "x86_64")]
 // One routine for each of the six instructions (`track_slots`), called in
 // its place: the instruction itself for a slot below five, else the same
@@ -495,7 +542,7 @@ winmac_track_clear_first:
 /// `frame_run_render_phases` as it was.
 static RUN_PHASES: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
 /// In place of `frame_run_render_phases(list)`, whose first call makes the
 /// recording threads: before that call, the added threads' elements of the
 /// arrays marked so become copies of the build's last one (which no thread
@@ -729,7 +776,7 @@ fn asked(most: usize) -> Option<usize> {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
 /// Gives the title in the image at `base` the recording threads
 /// [`asked`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
@@ -782,14 +829,14 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     }
 }
 
-/// arm64ec (native ARM64 Wine): the recording-thread patches are x86-64 routines, so the title keeps
-/// the five recording threads it was built for.
-#[cfg(not(target_arch = "x86_64"))]
+/// Without x86-64 routines the title keeps the five recording threads it
+/// was built for.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "arm64ec")))]
 pub fn recording_threads(_blake3_hex: &str, _base: usize) {
-    tracing::info!("recording threads: the title's {BUILT} on ARM64 (the extra ones need x86-64 routines)");
+    tracing::info!("recording threads: the title's {BUILT} (the extra ones need x86-64 routines)");
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
 /// Steps 3 to 5, the count last: with any of them missing the title keeps
 /// its five threads.
 fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<usize, String> {
@@ -867,26 +914,18 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     for bound in &s.rank_bounds {
         patch("a rank bound", bound.rva, bound.old, &with_last(bound, &[(BUILT + s.added.len() - 1) as u8]))?;
     }
-    let routines: [unsafe extern "C" fn(); 6] = [
-        winmac_track_load_first,
-        winmac_track_store_first,
-        winmac_track_clear_second,
-        winmac_track_load_second,
-        winmac_track_store_second,
-        winmac_track_clear_first,
-    ];
-    for (site, routine) in s.track_slots.iter().zip(routines) {
+    let r = routines()?;
+    for (site, routine) in s.track_slots.iter().zip(r.track) {
         // `jmp [rip]` and the routine's address: the title's call of the
         // stub goes on into the routine, which returns to the title.
         let mut stub = vec![0xFF, 0x25, 0, 0, 0, 0];
-        stub.extend((routine as usize as u64).to_le_bytes());
+        stub.extend((routine as u64).to_le_bytes());
         unsafe { winmac_loader::call_stub(base + site.rva, site.old, &stub) }
             .map_err(|e| format!("a state record's slot at title+{:#x} not patched: {e}", site.rva))?;
     }
-    let views: [unsafe extern "C" fn(); 2] = [winmac_shadow_view_r12, winmac_shadow_view_r15];
-    for (site, routine) in s.shadow_views.iter().zip(views) {
+    for (site, routine) in s.shadow_views.iter().zip(r.views) {
         let mut stub = vec![0xFF, 0x25, 0, 0, 0, 0];
-        stub.extend((routine as usize as u64).to_le_bytes());
+        stub.extend((routine as u64).to_le_bytes());
         unsafe { winmac_loader::call_stub(base + site.rva, site.old, &stub) }
             .map_err(|e| format!("a shadow map's view at title+{:#x} not patched: {e}", site.rva))?;
     }
