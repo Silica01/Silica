@@ -202,6 +202,10 @@ const BUDGET_ELASTIC: u8 = 2;
 static BUDGET_BASE: AtomicU64 = AtomicU64::new(0);
 static BASE_CATEGORIES: Mutex<[u64; CATEGORIES]> = Mutex::new([0; CATEGORIES]);
 static LAST_BUDGET_FRAME: AtomicU64 = AtomicU64::new(0);
+/// Hand-outs refused for the budget since the start, and that count at the last elastic change: a difference is
+/// a title starved since then ([`adjust_budget_for_headroom`]).
+static BUDGET_REFUSALS: AtomicU64 = AtomicU64::new(0);
+static BUDGET_REFUSALS_SEEN: AtomicU64 = AtomicU64::new(0);
 
 /// [`BUDGET_FROM`] in words, for the refusal line.
 fn budget_from(from: u8) -> &'static str {
@@ -228,15 +232,53 @@ fn record_base_budgets(t: &Title, current: u64) {
     BUDGET_BASE.store(current, Ordering::Release);
 }
 
+/// What [`elastic_step`] decides from: the title's pool budget, its baseline and the title's use of it, and the
+/// device's use and target (the Metal governor's), all in bytes; `starved`: hand-outs were refused for the budget
+/// since the last change.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct Elastic {
+    current: u64,
+    base: u64,
+    pool_used: u64,
+    used: u64,
+    target: u64,
+    starved: bool,
+}
+
+/// The next pool budget, or `None` to keep it. Over the device's target it shrinks by a step, to no less than
+/// half the baseline and never under what the title already holds (a budget under its use refuses every map, and
+/// the title does not give back enough to get under it again: the world stops streaming in). Under the target it
+/// grows back by a step with room to spare, and at once while the title is starved: the target's own passes trim
+/// textures if the step goes over it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn elastic_step(e: Elastic) -> Option<u64> {
+    const SHRINK_STEP: u64 = 64 << 20;
+    const GROW_STEP: u64 = 32 << 20;
+    const GROW_HEADROOM: u64 = 256 << 20;
+    const MIN_FLOOR: u64 = 512 << 20;
+    const ALIGN: u64 = 0xFFFF;
+    let floor = MIN_FLOOR.min(e.base).max((e.base / 2) & !ALIGN);
+    let next = if e.used > e.target {
+        let floor = floor.max((e.pool_used + ALIGN) & !ALIGN).min(e.base);
+        if e.current <= floor {
+            return None;
+        }
+        e.current.saturating_sub(SHRINK_STEP).max(floor) & !ALIGN
+    } else if e.current < e.base && (e.starved || e.used.saturating_add(GROW_HEADROOM) <= e.target) {
+        let at_least = if e.starved { (e.pool_used + ALIGN) & !ALIGN } else { 0 };
+        e.current.saturating_add(GROW_STEP).max(at_least).min(e.base) & !ALIGN
+    } else {
+        return None;
+    };
+    (next != e.current).then_some(next)
+}
+
 /// Adjusts the title's stream pool budget elastically based on Metal governor
 /// headroom so the title throttles streaming before hitting macOS working-set
 /// limits, and steps back up smoothly once headroom recovers.
 #[cfg(windows)]
 pub(crate) fn adjust_budget_for_headroom(frame: u64, used: u64, target: u64) {
-    const SHRINK_STEP: u64 = 64 << 20;
-    const GROW_STEP: u64 = 32 << 20;
-    const GROW_HEADROOM: u64 = 256 << 20;
-    const MIN_FLOOR: u64 = 512 << 20;
     const GROW_EVERY_FRAMES: u64 = 30;
     const SHRINK_EVERY_FRAMES: u64 = 5;
 
@@ -253,23 +295,16 @@ pub(crate) fn adjust_budget_for_headroom(frame: u64, used: u64, target: u64) {
     if frame < last.saturating_add(interval) {
         return;
     }
-    // SAFETY: the title's pool budget, eight bytes in its mapped image.
-    let current = unsafe { (t.budget as *const u64).read_volatile() };
-    let floor = MIN_FLOOR.min(base).max((base / 2) & !0xFFFF);
-    let next = if over {
-        if current <= floor {
-            return;
-        }
-        current.saturating_sub(SHRINK_STEP).max(floor) & !0xFFFF
-    } else if used.saturating_add(GROW_HEADROOM) <= target && current < base {
-        current.saturating_add(GROW_STEP).min(base) & !0xFFFF
-    } else {
+    // SAFETY: the title's pool budget and its use of it, eight bytes each in its mapped image.
+    let (current, pool_used) =
+        unsafe { ((t.budget as *const u64).read_volatile(), (t.used as *const u64).read_volatile()) };
+    let refusals = BUDGET_REFUSALS.load(Relaxed);
+    let starved = refusals != BUDGET_REFUSALS_SEEN.load(Relaxed);
+    let Some(next) = elastic_step(Elastic { current, base, pool_used, used, target, starved }) else {
         return;
     };
-    if next == current {
-        return;
-    }
     LAST_BUDGET_FRAME.store(frame, Relaxed);
+    BUDGET_REFUSALS_SEEN.store(refusals, Relaxed);
     let cats = *BASE_CATEGORIES.lock().unwrap_or_else(|e| e.into_inner());
     let _lock = Locked::take();
     for (i, &base_cat) in cats.iter().enumerate() {
@@ -1512,6 +1547,9 @@ fn add(i: usize, n: u64) {
 /// A hand-out of `bytes` refused for the reason `i` ([`REFUSED_BUDGET`] or
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
+    if i == REFUSED_BUDGET {
+        BUDGET_REFUSALS.fetch_add(1, Relaxed);
+    }
     add(i, 1);
     add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
 }
@@ -1983,6 +2021,40 @@ fn decommit_step(at: usize, len: usize) -> bool {
         );
     }
     done
+}
+
+#[cfg(test)]
+mod elastic_tests {
+    use super::{Elastic, elastic_step};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    fn at(current: u64, pool_used: u64, used: u64, starved: bool) -> Option<u64> {
+        elastic_step(Elastic { current, base: 4 * GIB, pool_used, used, target: 12 * GIB, starved })
+    }
+
+    #[test]
+    fn over_the_target_it_shrinks_but_never_under_the_titles_use() {
+        assert_eq!(at(4 * GIB, GIB, 13 * GIB, false), Some(4 * GIB - 64 * MIB));
+        // The title holds 3.98 GiB: the budget stops there, not at the half.
+        assert_eq!(at(4 * GIB, 4 * GIB - 20 * MIB, 13 * GIB, false), Some(4 * GIB - 20 * MIB));
+        assert_eq!(at(4 * GIB - 20 * MIB, 4 * GIB - 20 * MIB, 13 * GIB, false), None);
+        // Down to half the baseline at most.
+        assert_eq!(at(2 * GIB, 0, 13 * GIB, false), None);
+    }
+
+    #[test]
+    fn a_starved_title_gets_room_back_without_the_headroom() {
+        // 50 MiB under the target: no growth for a title that is not short.
+        assert_eq!(at(2 * GIB, GIB, 12 * GIB - 50 * MIB, false), None);
+        // Starved, with its use above the budget (an old shrink): back to its use and a step at once.
+        assert_eq!(at(2 * GIB, 3 * GIB, 12 * GIB - 50 * MIB, true), Some(3 * GIB));
+        assert_eq!(at(3 * GIB, 3 * GIB, 12 * GIB - 50 * MIB, true), Some(3 * GIB + 32 * MIB));
+        // Never past the baseline; with room to spare it grows as before.
+        assert_eq!(at(4 * GIB, 4 * GIB, 11 * GIB, true), None);
+        assert_eq!(at(2 * GIB, GIB, 11 * GIB, false), Some(2 * GIB + 32 * MIB));
+    }
 }
 
 #[cfg(test)]

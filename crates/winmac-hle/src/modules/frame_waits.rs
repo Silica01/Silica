@@ -16,6 +16,18 @@
 //! names the places that stood longest: calls, milliseconds a second (of
 //! all threads together), the longest call, and how many threads called.
 //! Places are offsets in the title's image; nothing of the title is kept.
+//!
+//! A single call of [`LONG`] or more is also said at once, with the thread, the
+//! object, the limit asked for, the time it took and its result: a stall of a
+//! second or more shows which wait stood in it, and whether it ended by its
+//! limit (`WAIT_TIMEOUT` 258) or was answered. On ARM64EC the caller is not
+//! known (places read as "outside the title"); the thread id matches the ones
+//! of `WINMAC_METAL_HITCH_STACKS`.
+//!
+//! The title's `SetEvent` and `ReleaseSemaphore` are bound here as well: each
+//! notes the thread that signalled a handle and when, and a long wait that was
+//! answered names the last thread that signalled what it waited for, so a
+//! stall can be followed back to the thread that ended it.
 #![allow(non_snake_case)]
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -68,8 +80,52 @@ fn place(key: usize) -> &'static Place {
     &COUNTED[PLACES]
 }
 
-/// Call `call` (its number in [`NAMES`]) made from `caller` took `wait`; `ms` is the time limit it asked for.
-fn counted<R>(call: usize, caller: usize, ms: u32, wait: impl FnOnce() -> R) -> R {
+/// A single wait this long or longer is said at once.
+const LONG: Duration = Duration::from_millis(500);
+
+/// Signals noted, by a handle's low bits: the handle, the thread that signalled
+/// it last, and when (nanoseconds since [`EPOCH`]).
+const SIGNAL_SLOTS: usize = 4096;
+static SIGNAL_HANDLE: [AtomicUsize; SIGNAL_SLOTS] = [const { AtomicUsize::new(0) }; SIGNAL_SLOTS];
+static SIGNAL_THREAD: [AtomicU64; SIGNAL_SLOTS] = [const { AtomicU64::new(0) }; SIGNAL_SLOTS];
+static SIGNAL_AT: [AtomicU64; SIGNAL_SLOTS] = [const { AtomicU64::new(0) }; SIGNAL_SLOTS];
+static EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
+fn signal_slot(handle: usize) -> usize {
+    (handle >> 2) % SIGNAL_SLOTS
+}
+
+/// `handle` was signalled by this thread now.
+fn note_signal(handle: usize) {
+    let i = signal_slot(handle);
+    // SAFETY: no arguments.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    SIGNAL_THREAD[i].store(thread as u64, Relaxed);
+    SIGNAL_AT[i].store(EPOCH.elapsed().as_nanos() as u64, Relaxed);
+    SIGNAL_HANDLE[i].store(handle, Relaxed);
+}
+
+/// The thread that signalled `handle` last, and how many milliseconds before now; `None` if none is noted.
+fn last_signal(handle: usize) -> Option<(u64, u64)> {
+    let i = signal_slot(handle);
+    (handle != 0 && SIGNAL_HANDLE[i].load(Relaxed) == handle).then(|| {
+        let ago = (EPOCH.elapsed().as_nanos() as u64).saturating_sub(SIGNAL_AT[i].load(Relaxed));
+        (SIGNAL_THREAD[i].load(Relaxed), ago / 1_000_000)
+    })
+}
+
+/// What a long wait's line says of the object's last signal.
+fn signal_text(handle: usize) -> String {
+    match last_signal(handle) {
+        Some((thread, ago)) => format!("thread {thread}, {ago} ms ago"),
+        None => "none noted".to_owned(),
+    }
+}
+
+/// Call `call` (its number in [`NAMES`]) made from `caller` took `wait`; `ms` is the time limit it asked for,
+/// `what` the object it waits for (a handle or an address; 0 for none); `signalled` names, for a long one, the
+/// handle whose last signal is said (0 for none).
+fn counted<R: std::fmt::Debug>(call: usize, caller: usize, ms: u32, what: usize, signalled: impl FnOnce(&R) -> usize, wait: impl FnOnce() -> R) -> R {
     // An address outside the image is a caller above the title, and reads as one.
     let offset = runtime::main_image().and_then(|base| caller.checked_sub(base)).filter(|&o| o < 1 << 40).unwrap_or(0);
     let place = place((call << 56 | offset) + 1);
@@ -86,6 +142,22 @@ fn counted<R>(call: usize, caller: usize, ms: u32, wait: impl FnOnce() -> R) -> 
     // SAFETY: no arguments.
     let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     place.threads.fetch_or(1 << ((thread >> 2) & 63), Relaxed);
+    if nanos >= LONG.as_nanos() as u64 {
+        let asked = if ms == u32::MAX { "none".to_owned() } else { format!("{ms} ms") };
+        let handle = signalled(&result);
+        let signal = if handle == 0 { "-".to_owned() } else { signal_text(handle) };
+        tracing::info!(
+            call = NAMES.get(call).copied().unwrap_or("?"),
+            thread,
+            object = format_args!("{what:#x}"),
+            caller = format_args!("{offset:#x}"),
+            limit = asked,
+            took_ms = nanos / 1_000_000,
+            result = ?result,
+            signalled_by = signal,
+            "title wait: a long one ({SWITCH})"
+        );
+    }
     result
 }
 
@@ -143,7 +215,7 @@ extern "system" fn Sleep(ms: u32) {
 
 extern "system" fn sleep_from(ms: u32, caller: usize) {
     // The title's call, passed on (through `WINMAC_SLEEP_DIRECT` where that is on).
-    counted(0, caller, ms, || super::sleep_direct::sleep(ms));
+    counted(0, caller, ms, 0, |_| 0, || super::sleep_direct::sleep(ms));
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -159,7 +231,7 @@ extern "system" fn WaitForSingleObject(handle: isize, ms: u32) -> u32 {
 
 extern "system" fn wait_one_from(handle: isize, ms: u32, caller: usize) -> u32 {
     // SAFETY: the title's call, passed on.
-    counted(1, caller, ms, || unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(handle as _, ms) })
+    counted(1, caller, ms, handle as usize, |&r| if r == 0 { handle as usize } else { 0 }, || unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(handle as _, ms) })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -175,7 +247,7 @@ extern "system" fn WaitForSingleObjectEx(handle: isize, ms: u32, alertable: i32)
 
 extern "system" fn wait_one_ex_from(handle: isize, ms: u32, alertable: i32, caller: usize) -> u32 {
     // SAFETY: the title's call, passed on.
-    counted(2, caller, ms, || unsafe { windows_sys::Win32::System::Threading::WaitForSingleObjectEx(handle as _, ms, alertable) })
+    counted(2, caller, ms, handle as usize, |&r| if r == 0 { handle as usize } else { 0 }, || unsafe { windows_sys::Win32::System::Threading::WaitForSingleObjectEx(handle as _, ms, alertable) })
 }
 
 /// Four arguments in registers: the place goes on the stack as a fifth, in a
@@ -202,7 +274,11 @@ extern "system" fn WaitForMultipleObjects(count: u32, handles: *const isize, all
 
 extern "system" fn wait_many_from(count: u32, handles: *const isize, all: i32, ms: u32, caller: usize) -> u32 {
     // SAFETY: the title's call, passed on.
-    counted(3, caller, ms, || unsafe { windows_sys::Win32::System::Threading::WaitForMultipleObjects(count, handles.cast(), all, ms) })
+    let answered = |&r: &u32| {
+        // SAFETY: the title's array of `count` handles, live for its call.
+        if r < count && !handles.is_null() { unsafe { *handles.add(r as usize) as usize } } else { 0 }
+    };
+    counted(3, caller, ms, if count > 0 { handles as usize } else { 0 }, answered, || unsafe { windows_sys::Win32::System::Threading::WaitForMultipleObjects(count, handles.cast(), all, ms) })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -218,7 +294,21 @@ extern "system" fn SleepConditionVariableCS(variable: *mut core::ffi::c_void, se
 
 extern "system" fn sleep_condition_from(variable: *mut core::ffi::c_void, section: *mut core::ffi::c_void, ms: u32, caller: usize) -> i32 {
     // SAFETY: the title's call, passed on.
-    counted(4, caller, ms, || unsafe { windows_sys::Win32::System::Threading::SleepConditionVariableCS(variable.cast(), section.cast(), ms) })
+    counted(4, caller, ms, variable as usize, |_| 0, || unsafe { windows_sys::Win32::System::Threading::SleepConditionVariableCS(variable.cast(), section.cast(), ms) })
+}
+
+/// `SetEvent`, passed on; the signal is noted.
+extern "system" fn SetEvent(handle: isize) -> i32 {
+    note_signal(handle as usize);
+    // SAFETY: the title's call, passed on.
+    unsafe { windows_sys::Win32::System::Threading::SetEvent(handle as _) }
+}
+
+/// `ReleaseSemaphore`, passed on; the signal is noted.
+extern "system" fn ReleaseSemaphore(handle: isize, count: i32, previous: *mut i32) -> i32 {
+    note_signal(handle as usize);
+    // SAFETY: the title's call, passed on.
+    unsafe { windows_sys::Win32::System::Threading::ReleaseSemaphore(handle as _, count, previous) }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -241,6 +331,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(WaitForSingleObjectEx),
             hle_export!(WaitForMultipleObjects),
             hle_export!(SleepConditionVariableCS),
+            hle_export!(SetEvent),
+            hle_export!(ReleaseSemaphore),
         ],
     }
 }
