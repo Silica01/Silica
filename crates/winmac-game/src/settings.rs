@@ -65,7 +65,13 @@ pub enum Target {
     /// Live road and parked traffic density, as a multiplier of what the
     /// title's population getters return (`winmac_hle::population`).
     TrafficDensity,
+    /// mac: one of the native DualSense's output controls (`winmac_gpu::dualsense::Control`, by its number;
+    /// [`DUALSENSE_LIMITER`] the speed limiter). From sahib453/WinMac; the DualSense page.
+    DualSense(u8),
 }
+
+/// [`Target::DualSense`]'s number for the adaptive speed limiter (not a pad output).
+pub const DUALSENSE_LIMITER: u8 = 14;
 
 /// mac: the controls the Controls page sets (`winmac_hle` `gameinput`): each left at
 /// default is as its environment variable has it, which the launcher sets.
@@ -103,6 +109,7 @@ impl Target {
             Target::FrameCounter => Some("launcher's"),
             Target::Control(_) => Some("launcher's"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
+            Target::DualSense(_) => Some("launcher's"),
         }
     }
 
@@ -118,7 +125,8 @@ impl Target {
             | Target::FrameCounter
             | Target::Control(_)
             | Target::CrowdDensity
-            | Target::TrafficDensity => false,
+            | Target::TrafficDensity
+            | Target::DualSense(_) => false,
         }
     }
 }
@@ -170,6 +178,8 @@ pub enum Page {
     Untested,
     /// mac: the keyboard, mouse and trackpad (the layer's own).
     Controls,
+    /// mac: the native DualSense (the layer's own, `WINMAC_DUALSENSE=1`).
+    DualSense,
 }
 
 /// One value offered: its text in the file and the menu, and the number
@@ -203,6 +213,30 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// Off, then 1 to 10 (the DualSense page's strengths).
+const STRENGTH: &[Choice] = &[
+    c("off", 0.0),
+    c("1", 1.0),
+    c("2", 2.0),
+    c("3", 3.0),
+    c("4", 4.0),
+    c("5", 5.0),
+    c("6", 6.0),
+    c("7", 7.0),
+    c("8", 8.0),
+    c("9", 9.0),
+    c("10", 10.0),
+];
+
+const fn dualsense(
+    key: &'static str,
+    label: &'static str,
+    about: &'static str,
+    control: u8,
+    choices: &'static [Choice],
+) -> Setting {
+    Setting { key, page: Page::DualSense, label, about, target: Target::DualSense(control), choices, when: When::Now, env: None }
+}
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -432,6 +466,71 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: None,
     },
+    // mac: the native DualSense (sahib453/WinMac's DualSense page, Bluetooth rows). Numbers: winmac_gpu::dualsense::Control.
+    dualsense("dualsense_grip", "Grip vibration", "Both grips from off to 10. Trigger vibration and resistance have their own rows.", 0, STRENGTH),
+    dualsense(
+        "dualsense_boost",
+        "Soft vibration boost",
+        "Faint grip vibrations easier to feel. Silence stays silent, full-strength impacts stay the same.",
+        1,
+        &[c("off", 0.0), c("light", 1.0), c("medium", 2.0), c("high", 3.0)],
+    ),
+    dualsense("dualsense_pulses", "Short grip pulses", "Keep brief grip vibrations that would end between controller updates.", 2, SWITCH),
+    dualsense(
+        "dualsense_split",
+        "Grip routing",
+        "Split: low tones left, high tones right; combined where separate grips are not available.",
+        3,
+        &[c("combined", 0.0), c("split", 1.0)],
+    ),
+    dualsense("dualsense_trigger", "Trigger vibration", "L2 and R2 vibration from off to 10. A vehicle stop wins while active.", 4, STRENGTH),
+    dualsense(
+        "dualsense_resistance",
+        "Vehicle resistance",
+        "Strength of the accelerator and brake stops near 70% travel (WINMAC_DUALSENSE_NOTCH=1).",
+        5,
+        &[
+            c("off", 0.0),
+            c("10%", 10.0),
+            c("15%", 15.0),
+            c("20%", 20.0),
+            c("25%", 25.0),
+            c("30%", 30.0),
+            c("35%", 35.0),
+            c("40%", 40.0),
+        ],
+    ),
+    dualsense(
+        "dualsense_speed_limiter",
+        "Adaptive speed limiter",
+        "Follow the road speed target while accelerating; brake or squeeze R2 to 88% to override (WINMAC_DUALSENSE_SPEED_LIMITER=1 at start).",
+        DUALSENSE_LIMITER,
+        SWITCH,
+    ),
+    dualsense("dualsense_adaptive", "Adaptive resistance", "Strength of the game's trigger effects (weapons and the like) from off to 10.", 6, STRENGTH),
+    dualsense(
+        "dualsense_light",
+        "Light bar",
+        "Follow the game's colours, the system colour, off, or a fixed colour. Custom: WINMAC_DUALSENSE_LIGHT (RRGGBB).",
+        7,
+        &[
+            c("system", 0.0),
+            c("game", 1.0),
+            c("custom", 2.0),
+            c("off", 3.0),
+            c("blue", 4.0),
+            c("red", 5.0),
+            c("amber", 6.0),
+            c("white", 7.0),
+        ],
+    ),
+    dualsense(
+        "dualsense_touchpad",
+        "Touchpad",
+        "Drag the open map with one finger, pinch with two; swipes tap the D-pad outside the map. A click is always View.",
+        10,
+        &[c("click", 0.0), c("map", 1.0), c("swipes", 2.0), c("both", 3.0)],
+    ),
     Setting {
         key: "scaling_mode",
         page: Page::Picture,

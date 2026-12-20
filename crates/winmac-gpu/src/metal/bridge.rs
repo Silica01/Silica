@@ -20,7 +20,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 30;
+pub(crate) const ABI: u64 = 31;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -54,6 +54,8 @@ pub(crate) enum Call {
     VmRemap = 24,
     VmDetach = 25,
     HostMemory = 26,
+    /// Native DualSense (`tools/metal/bridge/dualsense.h`, `crate::dualsense`).
+    DualSense = 27,
 }
 
 /// Alias `[src, src + size)` onto `[target, target + size)` in this task (`vm_remap`).

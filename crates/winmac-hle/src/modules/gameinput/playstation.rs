@@ -218,9 +218,11 @@ pub(super) fn enabled() -> bool {
     }
 }
 
+/// Arms the R2 notch and the PS5 rumble curve while a PlayStation pad is in use: one on HID, or the native
+/// DualSense (`super::dualsense`, which calls this when it connects or goes).
 #[cfg(windows)]
-fn sync_active_hooks() {
-    let active = enabled();
+pub(super) fn sync_active_hooks() {
+    let active = enabled() || super::dualsense::connection() != 0;
     winmac_loader::vehicle_notch::set_active(active);
     winmac_loader::ps5_rumble::set_active(active);
 }
@@ -596,6 +598,10 @@ pub(super) fn install_hook() {
         )
     };
     ORIGINAL.store(original, Ordering::Release);
+    // Native DualSense: the title's effects reach the pad from here (F10 shows its adaptive rows).
+    if super::dualsense::enabled() {
+        winmac_gpu::dualsense::Observer::Effects.installed();
+    }
     if active {
         tracing::info!("adaptive triggers: forwarding the title's DualSense effects");
     } else {
@@ -607,7 +613,12 @@ pub(super) fn install_hook() {
     // SAFETY: `base` is the mapped title image (`size` bytes) and title
     // code is not running yet.
     unsafe {
-        winmac_loader::vehicle_notch::install(base, size, log, active);
+        // Native DualSense with `WINMAC_DUALSENSE_NOTCH=1`: the app's vehicle observer (`vehicle_notch.rs`, from
+        // sahib453/WinMac) takes the producer's call instead and gives the bridge its R2 stop. Without it this
+        // notch has the title send its PS5 R2 profile, which reaches a native pad as a title effect.
+        if !(super::dualsense::enabled() && env_flag("WINMAC_DUALSENSE_NOTCH")) {
+            winmac_loader::vehicle_notch::install(base, size, log, active);
+        }
         winmac_loader::ps5_rumble::install(base, size, active);
     }
 }
@@ -631,6 +642,15 @@ unsafe extern "system" fn apply_hook(
         unsafe { std::mem::transmute(original) };
     // SAFETY: forwarded from the title's call.
     let result = unsafe { original(pad, list) };
+    // Native DualSense (sahib453/WinMac): the same effects go to the GameController pad.
+    if super::dualsense::connection() != 0
+        && !RELEASING.load(Ordering::Acquire)
+        && let Some(base) = crate::runtime::main_image()
+    {
+        // SAFETY: the list is the title's, and `entries` checks every pointer.
+        let entries = unsafe { entries(base, list) };
+        super::native_effects::apply(entries.as_deref());
+    }
     if enabled()
         && !RELEASING.load(Ordering::Acquire)
         && let Some(base) = crate::runtime::main_image()
@@ -639,6 +659,54 @@ unsafe extern "system" fn apply_hook(
         unsafe { capture(base, list) };
     }
     result
+}
+
+/// The title's effect list as (target, kind, values), every pointer checked;
+/// `None` for a malformed list. Kinds whose getter is outside the image are
+/// `None`.
+#[cfg(windows)]
+unsafe fn entries(base: usize, list: *const std::ffi::c_void) -> Option<Vec<super::native_effects::Entry>> {
+    if list.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes this layout.
+    let objects = unsafe { std::ptr::read_unaligned(list.cast::<*const *const std::ffi::c_void>()) };
+    let count = unsafe { std::ptr::read_unaligned((list as *const u8).add(8).cast::<u32>()) };
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    if objects.is_null() || count > 64 {
+        return None;
+    }
+    let in_image =
+        |address: usize, size: usize| address >= base && address.saturating_add(size) <= base.saturating_add(IMAGE_MAX);
+    let mut out = Vec::with_capacity(count as usize);
+    for index in 0..count as usize {
+        // SAFETY: checked pointer array.
+        let object = unsafe { std::ptr::read_unaligned(objects.add(index)) };
+        if object.is_null() {
+            return None;
+        }
+        // SAFETY: the object has its target at +8 and its values from +0x10.
+        let target = unsafe { std::ptr::read_unaligned((object as *const u8).add(8).cast::<u32>()) };
+        let values = unsafe { std::ptr::read_unaligned((object as *const u8).add(0x10).cast::<[u8; 16]>()) };
+        // SAFETY: the object starts with its vtable.
+        let vtable = unsafe { std::ptr::read_unaligned(object.cast::<usize>()) };
+        let kind = in_image(vtable, 16)
+            .then(|| {
+                // SAFETY: the type getter is the object's second vtable method.
+                let getter = unsafe { std::ptr::read_unaligned((vtable as *const usize).add(1)) };
+                in_image(getter, 1).then(|| {
+                    let getter: unsafe extern "system" fn(*const std::ffi::c_void) -> i32 =
+                        unsafe { std::mem::transmute(getter) };
+                    // SAFETY: a method of this object's vtable.
+                    unsafe { getter(object) }
+                })
+            })
+            .flatten();
+        out.push((target, kind, values));
+    }
+    Some(out)
 }
 
 /// Logs each effect kind and target the first time the title sends it.

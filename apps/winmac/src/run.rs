@@ -4,6 +4,14 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+// Native DualSense (from sahib453/WinMac): the vehicle R2 stop and speed limiter, and the touchpad's map gestures.
+#[cfg(any(windows, test))]
+#[path = "vehicle_notch.rs"]
+mod vehicle_notch;
+#[cfg(any(windows, test))]
+#[path = "pad_map.rs"]
+mod pad_map;
+
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "WINMAC_SKIP_CPU_CHECK";
 
@@ -518,6 +526,18 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // Native DualSense (sahib453/WinMac). SAFETY: bound, before any title thread starts; the observers check the
+    // code locations and the calls before installing.
+    unsafe { vehicle_notch::install(&image) };
+    if std::env::var("WINMAC_DUALSENSE_MAP").as_deref() == Ok("1")
+        && winmac_hle::modules::gameinput::native_dualsense_requested()
+    {
+        // SAFETY: installation phase as above; every routine's bytes are compared first.
+        match unsafe { pad_map::install(&image) } {
+            Ok(()) => println!("DualSense      map gestures installed"),
+            Err(e) => println!("DualSense      map gestures unavailable ({e})"),
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(0);
@@ -537,7 +557,8 @@ pub fn run(
     // PlayStation button prompts (from larp-macos via mtl4): Cross / Circle /
     // Square / Triangle, L1-R2, Touchpad in place of the Xbox letters, chosen
     // once:
-    //   WINMAC_PROMPTS=auto (default): PlayStation symbols while a DualSense
+    //   WINMAC_PROMPTS=auto (default): PlayStation symbols with the native
+    //     DualSense asked for (WINMAC_DUALSENSE=1 on Metal) or while a DualSense
     //     or DualShock 4 is connected over HID, else the title's own;
     //   WINMAC_PROMPTS=playstation|ps|dualsense: always PlayStation symbols;
     //   WINMAC_PROMPTS=xbox: always the title's own.
@@ -1010,8 +1031,12 @@ fn prompt_style() -> Option<winmac_game::prompts::Style> {
         "xbox" => None,
         "playstation" | "ps" | "dualsense" => Some(Style::PlayStation),
         _ => {
-            let pad = winmac_hle::modules::gameinput::playstation_pad_present();
+            // The native pad connects after the bridge is made, later than this: it is asked for, so it counts.
+            let native = winmac_hle::modules::gameinput::native_dualsense_requested()
+                && std::env::var("WINMAC_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
+            let pad = native || winmac_hle::modules::gameinput::playstation_pad_present();
             tracing::info!(
+                native_dualsense = native,
                 playstation_pad = pad,
                 "prompts: WINMAC_PROMPTS=auto picked {}",
                 if pad { "PlayStation symbols" } else { "the title's own" }

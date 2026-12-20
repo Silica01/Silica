@@ -33,6 +33,7 @@ pub(super) fn section(page: Page) -> &'static str {
         Page::Picture => "picture",
         Page::Untested => "untested",
         Page::Controls => "controls",
+        Page::DualSense => "dualsense",
     }
 }
 
@@ -156,11 +157,12 @@ pub(super) fn default_text() -> String {
 ; Unknown keys and values not listed are reported in the log and ignored.
 ",
     );
-    for page in [Page::Picture, Page::Controls, Page::Untested] {
+    for page in [Page::Picture, Page::Controls, Page::DualSense, Page::Untested] {
         out.push('\n');
         match page {
             Page::Picture => out.push_str("; Settings whose effect was read in the title's code.\n"),
             Page::Controls => out.push_str("; Controls: the keyboard, the mouse and the trackpad (the layer's own).\n"),
+            Page::DualSense => out.push_str("; DualSense: the native DualSense's feedback and touchpad (the layer's own).\n"),
             Page::Untested => out.push_str(
                 "; Untested: settings the title reads whose effect on this host is not known. Quality levels:\n\
                  ; low, medium, high, ultra.\n",

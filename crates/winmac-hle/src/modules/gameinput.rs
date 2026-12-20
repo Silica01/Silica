@@ -38,6 +38,34 @@ mod menu;
 // curve).
 mod playstation;
 mod ps5_trigger;
+// Native DualSense (from sahib453/WinMac): one DualSense read through Apple's
+// GameController in the Metal bridge, `WINMAC_DUALSENSE=1`.
+#[cfg(any(windows, test))]
+#[path = "gameinput_dualsense.rs"]
+mod dualsense;
+#[cfg(windows)]
+#[path = "gameinput_native_effects.rs"]
+mod native_effects;
+
+/// Whether the native DualSense path is asked for (`WINMAC_DUALSENSE=1`, host pads on).
+#[cfg(windows)]
+pub fn native_dualsense_requested() -> bool {
+    dualsense::enabled()
+}
+
+/// Whether a native DualSense is connected right now.
+#[cfg(windows)]
+pub fn native_dualsense_connected() -> bool {
+    dualsense::connection() != 0
+}
+
+/// Releases the native DualSense's motors, triggers and light.
+#[cfg(windows)]
+pub fn stop_dualsense() {
+    if dualsense::enabled() {
+        winmac_gpu::dualsense::stop();
+    }
+}
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, DualShock 4) is
 /// connected over HID.
@@ -75,6 +103,7 @@ pub fn shutdown() {
     #[cfg(windows)]
     {
         playstation::stop_rumble();
+        stop_dualsense();
     }
 }
 
@@ -838,6 +867,11 @@ impl Hub {
         // The settings menu's share: while it takes the input
         // The title gets pads at rest and no keys.
         let (pads, mut keys, taken) = menu_input(pads, keys);
+        // Native DualSense: touchpad gestures stay out of the map while the menu is open.
+        #[cfg(windows)]
+        if dualsense::enabled() {
+            winmac_gpu::dualsense::menu_active(taken);
+        }
         if !taken {
             // F11 (VK_F11 = 0x7A) shows or hides the Metal Performance Advisor (from sahib453/WinMac 68b0f32).
             static F11_HELD: AtomicBool = AtomicBool::new(false);
@@ -1524,6 +1558,20 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         playstation::set_levels(left_trigger, right_trigger);
     }
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+    // Native DualSense: the first pad's motors and trigger levels go to it, never to Wine's duplicate.
+    #[cfg(windows)]
+    {
+        let native = dualsense::connection();
+        if native != 0 && (device.index == 0 || one_pad) {
+            if dualsense::feedback_enabled() {
+                winmac_gpu::dualsense::feedback(
+                    native,
+                    [speed(low), speed(high), speed(left_trigger), speed(right_trigger)],
+                );
+            }
+            return;
+        }
+    }
     // The host pads the one pad takes in (asking the host again here would
     // move the pad watchdog's and watch's counts).
     let hosts = if one_pad {
@@ -2303,6 +2351,8 @@ mod host {
         /// DualSense port: which slots XInput had a pad in at the last poll.
         xinput_slot: [bool; PADS],
         empty_until: [Option<Instant>; PADS],
+        /// Native DualSense (`WINMAC_DUALSENSE=1`): while connected it owns every slot.
+        native: super::dualsense::NativePad,
         /// macOS port: `WINMAC_INPUT_REFOCUS`.
         refocus: super::mac::Refocus,
         /// macOS port: `WINMAC_INPUT_WATCH`.
@@ -2334,7 +2384,35 @@ mod host {
         fn pad_or_playstation(&mut self, slot: usize) -> Option<PadState> {
             use super::playstation::{self, Mode};
             use std::sync::atomic::Ordering;
-            let mode = playstation::mode();
+            // Native DualSense first: one GameController sample per poll; Wine's SDL copy of the
+            // same pad is left out while it is connected.
+            if super::dualsense::enabled() && host_pads_enabled() {
+                use super::dualsense::Route;
+                let before = self.native.connection;
+                let route = self.native.pad(slot, winmac_gpu::dualsense::poll);
+                if before != self.native.connection {
+                    self.empty_until.fill(None);
+                    playstation::sync_active_hooks();
+                    tracing::info!(connection = self.native.connection, "DualSense route (0 = Wine)");
+                }
+                match route {
+                    Route::Wine => {}
+                    Route::Empty => {
+                        PS_SLOT_IDS[slot].store(u64::MAX, Ordering::Relaxed);
+                        return None;
+                    }
+                    Route::Native(pad, packet) => {
+                        PS_SLOT_IDS[slot].store(u64::MAX, Ordering::Relaxed);
+                        super::native_effects::refresh(self.native.connection);
+                        self.watch.pad(slot, Some((pad, packet)), now());
+                        return Some(pad);
+                    }
+                }
+            }
+            // With the native DualSense asked for, the HID reader stays off even while the native pad is not in
+            // yet (the first polls, before the bridge is made): opened over HID too, the pad would get the
+            // reader's trigger and rumble reports beside GameController's, and each would undo the other's.
+            let mode = if super::dualsense::enabled() { Mode::Off } else { playstation::mode() };
             if slot == 0 {
                 if mode == Mode::Off {
                     self.ps_cache.clear();

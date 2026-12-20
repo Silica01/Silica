@@ -17,6 +17,17 @@ set -e
 out="$1"
 cc="$2"
 [ -n "$out" ] && [ -n "$cc" ] || { echo "usage: $0 OUTPUT_DIR WINDOWS_CC" >&2; exit 2; }
+# Native DualSense (WINMAC_DUALSENSE=1, from sahib453/WinMac v0.1.8 and after): one DualSense read through
+# Apple's GameController, entry 27 (tools/metal/bridge/dualsense.m). Bluetooth feedback only: the wired pad's
+# USB haptics, speaker and volume guard of upstream are not built (WM_USB_AUDIO_TRIAL unset).
+bridge="$(dirname "$0")/../metal/bridge"
+controller="$bridge/dualsense.m"
+usb_flags="-framework IOKit"
+# Never build the scripted pad into a playable bridge.
+if [ "${3:-}" = --test-dualsense ]; then
+    [ "$out" = target/metal-dualsense-test ] || exit 2
+    controller="$bridge/test-dualsense-wine.m"
+fi
 # WINMAC_BRIDGE_ARCH=arm64 (tools/macos/repro-native.sh under native ARM64 Wine, from sahib453/WinMac 38b4462):
 # an arm64 library in aarch64-unix and, with an arm64ec WINDOWS_CC, the PE stub in aarch64-windows.
 bridge_arch="${WINMAC_BRIDGE_ARCH:-x86_64}"
@@ -28,6 +39,8 @@ esac
 mkdir -p "$out/$unix_dir" "$out/$win_dir"
 so="$out/$unix_dir/winmac_metal.so"
 dll="$out/$win_dir/winmac_metal.dll"
+# No USB volume guard beside a Bluetooth-only bridge.
+rm -f "$out/$unix_dir/dualsense-volume"
 
 # The source goes to a file: it is built twice, as this library and into the
 # native host (WINMAC_METAL_HOST=1, below).
@@ -57,6 +70,7 @@ cat > "$src" <<'OBJC'
 // space, so the PE side's memory (command streams, argument bytes, uploads)
 // is read here in place.
 #import <AppKit/AppKit.h>
+#include "dualsense.h"
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #ifdef WINMAC_HAVE_FSR4
@@ -106,7 +120,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 30
+#define ABI 31
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -10449,7 +10463,7 @@ static NTSTATUS host_memory(void *p)
 
 // The native host's side of the entries (WINMAC_METAL_HOST=1): each entry's
 // argument struct, copied to the host's call page and back.
-#define ENTRIES 27
+#define ENTRIES 28
 static const u64 entry_arg_bytes[ENTRIES] = {
     sizeof(struct init_args), 0, sizeof(struct layer_args), sizeof(struct present_args), sizeof(struct wrap_args),
     sizeof(struct release_args), sizeof(struct pipeline_args), sizeof(struct submit_args), sizeof(struct wait_args),
@@ -10458,7 +10472,7 @@ static const u64 entry_arg_bytes[ENTRIES] = {
     sizeof(struct buffer_view_args), sizeof(struct new_buffer_args), sizeof(struct resident_args),
     sizeof(struct panel_args), sizeof(struct thread_qos_args), sizeof(struct memory_args), sizeof(struct placed_args),
     sizeof(struct structure_args), sizeof(struct poll_mouse_args), sizeof(struct vm_remap_args),
-    sizeof(struct vm_detach_args), sizeof(struct host_memory_args)};
+    sizeof(struct vm_detach_args), sizeof(struct host_memory_args), sizeof(struct wm_dualsense)};
 
 // Runs `entry` in the host on a copy of its arguments and copies them back.
 // `in` (moved) is a memory entry the host maps for the call, `in_size` bytes,
@@ -10987,6 +11001,13 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     bridge_vm_remap,
     vm_detach,
     host_memory,
+    // 27: native DualSense (tools/metal/bridge/dualsense.m), always run here: GameController lives in
+    // the title's process, never in the native host.
+#ifdef WINMAC_HOST_BUILD
+    nop_ct,
+#else
+    wm_dualsense_call,
+#endif
 };
 _Static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ENTRIES, "one name per entry");
 
@@ -11063,7 +11084,9 @@ OBJC
 so_tmp="$so.tmp.$$"
 /usr/bin/clang -arch "$clang_arch" -O2 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so_tmp" \
-    -iquote "$(dirname "$0")/../metal/bridge" -x objective-c "$src" "$@" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
+    -iquote "$(dirname "$0")/../metal/bridge" -I"$bridge" "$controller" $usb_flags \
+    -framework CoreAudio -framework GameController -framework CoreHaptics \
+    -x objective-c "$src" "$@" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
 codesign -s - -f "$so_tmp" 2>/dev/null
 mv -f "$so_tmp" "$so"
 rm -rf "$so_tmp.dSYM"

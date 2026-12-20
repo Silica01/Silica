@@ -64,13 +64,14 @@ pub(super) struct Menu {
 
 // Every per-page array is sized by this list (the cursor and the first row shown): with the Controls page added the
 // two were left at 2, and paging to the third page panicked on the input thread, which stopped all input (9 Dec 2026).
-const PAGES: [Page; 3] = [Page::Picture, Page::Controls, Page::Untested];
+const PAGES: [Page; 4] = [Page::Picture, Page::Controls, Page::DualSense, Page::Untested];
 
 /// A page's name in the menu's title row.
 fn page_name(page: Page) -> &'static str {
     match page {
         Page::Picture => "Picture",
         Page::Controls => "Controls",
+        Page::DualSense => "DualSense",
         Page::Untested => "Untested",
     }
 }
@@ -331,6 +332,7 @@ fn show(s: &State) {
         Page::Picture => "Read in the title's code.",
         Page::Untested => "Read by the title; their effect on this host is not known.",
         Page::Controls => "Keyboard, mouse and trackpad; changes take effect at once.",
+        Page::DualSense => "The native DualSense; changes take effect at once.",
     };
     rows.push(row(
         Band::Plain,

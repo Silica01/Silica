@@ -60,6 +60,23 @@ Each change takes effect at once unless it says otherwise, and is written at onc
 | W / S at the wheel | off, on | W throttle, S brake in a driver's seat |
 | Mouse look speed | 0.5x to 3x | Camera speed for the mouse and trackpad |
 
+### DualSense page
+
+For the native DualSense (`WINMAC_DUALSENSE=1`, on by default in the launchers). The DualSense's touchpad click with Options opens the menu as View and Menu do. Each row's line below the list says whether a native pad is connected and what a row still needs at start.
+
+| Option | Values | Notes |
+|---|---|---|
+| Grip vibration | off, 1 to 10 | Both grips. Default 10 |
+| Soft vibration boost | off, light, medium, high | Faint vibrations easier to feel |
+| Short grip pulses | off, on | Keeps brief vibrations that would end between controller updates (`WINMAC_DUALSENSE_PULSES`) |
+| Grip routing | combined, split | Split: low tones left, high tones right (`WINMAC_DUALSENSE_SPLIT`) |
+| Trigger vibration | off, 1 to 10 | The title's L2/R2 motor levels. Default 10 |
+| Vehicle resistance | off, 10 % to 40 % | The R2 stop near 70 % in vehicles: the title's stop raised to this strength, or the bridge's own with `WINMAC_DUALSENSE_NOTCH=1`. Default 20 % |
+| Adaptive speed limiter | off, on | Needs `WINMAC_DUALSENSE_NOTCH=1` and `WINMAC_DUALSENSE_SPEED_LIMITER=1` at start; changes the driving controls |
+| Adaptive resistance | off, 1 to 10 | The title's own trigger effects (weapons and the like). Default 5 with `WINMAC_DUALSENSE_EFFECTS=1` |
+| Light bar | system, game, custom, off, blue, red, amber, white | `game` follows the title's colours; `custom` is `WINMAC_DUALSENSE_LIGHT` (RRGGBB) |
+| Touchpad | click, map, swipes, both | One finger drags the open map, two pinch; swipes tap the d-pad outside the map. A click is always View |
+
 ### Untested page
 
 About 80 of the title's quality levels and distances (lighting, shadows, reflections, textures, detail distances, ray-traced shadows). They are passed to the title as its own menu would; their effect on a Mac is not measured. The one that matters most is below.
@@ -105,7 +122,31 @@ WINMAC_GI_QUALITY= WINMAC_UPSCALER_MODE= tools/macos/repro-native.sh "<exe>"
 | `WINMAC_MOUSE_SENS`, `WINMAC_MOUSE_DEADZONE` | | Mouse look speed and dead zone |
 | `WINMAC_STEER_RAMP` | on | A / D steering ramps to full lock in about 110 ms; `0` is instant |
 | `WINMAC_STICK_DEADZONE` | `0.15` | A pad's stick dead zone |
-| `WINMAC_PAD_RUMBLE` | `0` | `1` turns pad rumble on |
+| `WINMAC_PAD_RUMBLE` | `0` | `1` turns pad rumble on (Wine's pads; the native DualSense has its own) |
+
+### DualSense (PlayStation 5 controller)
+
+The DualSense is read natively, over Bluetooth, through Apple's GameController in the Metal bridge (from
+sahib453/WinMac). It needs no Wine HID setting. Pair it in System Settings → Bluetooth before the start. While it is
+connected it is the only pad; Wine's copy of it is left out.
+
+| Variable | Default in the launchers | Effect |
+|---|---|---|
+| `WINMAC_DUALSENSE` | `1` | `1` reads one DualSense natively (Metal backend only). `0`: Wine's pad, and the HID reader below |
+| `WINMAC_DUALSENSE_EFFECTS` | `1` | The title's adaptive trigger effects (Adaptive resistance 5) and its light-bar colours |
+| `WINMAC_DUALSENSE_MAP` | `1` | Touchpad gestures on the open map |
+| `WINMAC_DUALSENSE_FEEDBACK` | `1` | `0` turns grip vibration and every trigger effect off |
+| `WINMAC_DUALSENSE_NOTCH` | `0` | `1`: the bridge's own R2 stop in vehicles at 70 % travel; it takes over R2 and L2 in vehicles. `0`: the title's PS5 curves reach the pad, and its R2 driving stop (one zone at 1/8) is raised to Vehicle resistance |
+| `WINMAC_DUALSENSE_BRAKE` | `0` | `1`: the title's heavy-brake L2 curves become an L2 stop. `WINMAC_DUALSENSE_EARLY_BRAKE=1` prepares it between throttle and brake |
+| `WINMAC_DUALSENSE_SPEED_LIMITER` | `0` | With the notch: the adaptive speed limiter and its F10 row |
+| `WINMAC_DUALSENSE_GRIP`, `_TRIGGER`, `_ADAPTIVE`, `_RESISTANCE`, `_BOOST`, `_LIGHT_MODE`, `_TOUCHPAD` | | Start values of the F10 rows above |
+| `WINMAC_DUALSENSE_TRACE` | `0` | `1` logs every title effect sent to the pad |
+| `WINMAC_PROMPTS` | `auto` | `auto`: PlayStation symbols with the native DualSense asked for or a PlayStation pad on HID; `playstation` always; `xbox` the title's own |
+
+Without the native path (`WINMAC_DUALSENSE=0`, or not on Metal) a PlayStation pad is read from Wine's HID
+(`WINMAC_DS_TRIGGERS`, `WINMAC_DS_TRIGGER_STRENGTH`, `WINMAC_DS_LIGHTBAR`); that needs the Wine prefix's raw HID
+(`DisableHidraw` unset), which `setup-arm64.sh` turns off. USB haptics, the controller speaker and the USB volume
+guard of upstream are not built.
 
 The pressure throttle reads which seat the player is in, for the one supported build of the title only. On any other build pressure stays off and a click is a full press.
 

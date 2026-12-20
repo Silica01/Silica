@@ -75,7 +75,8 @@ if [ "$WINE_IS_ARM64" = 1 ]; then
     if [ "$BRIDGE_DIR" = metal-arm64 ] && { [ ! -f "$bridge_root/$WIN_SUB/winmac_metal.dll" ] ||
        [ ! -f "$bridge_root/$UNIX_SUB/winmac_metal.so" ] ||
        [ "$REPO/tools/macos/metal-bridge.sh" -nt "$bridge_root/$UNIX_SUB/winmac_metal.so" ] ||
-       [ "$REPO/tools/metal/bridge/arm64-wine.h" -nt "$bridge_root/$UNIX_SUB/winmac_metal.so" ]; }; then
+       [ "$REPO/tools/metal/bridge/arm64-wine.h" -nt "$bridge_root/$UNIX_SUB/winmac_metal.so" ] ||
+       [ -n "$(find "$REPO/tools/metal/bridge" -name 'dualsense*' -newer "$bridge_root/$UNIX_SUB/winmac_metal.so" 2>/dev/null)" ]; }; then
         if [ -n "${WINMAC_METAL_CC:-}" ]; then
             CC_WIN="$WINMAC_METAL_CC"
         elif [ -n "${WINMAC_LLVM_MINGW:-}" ] && [ -x "$WINMAC_LLVM_MINGW/bin/arm64ec-w64-mingw32-clang" ]; then
@@ -121,6 +122,16 @@ else
         export WINMAC_MSC_LIB="$_msc_default"
     fi
 fi
+# Native DualSense (from sahib453/WinMac): the pad is read through Apple's GameController in the Metal bridge
+# (Bluetooth), with PlayStation prompts, rumble, trigger vibration, the title's adaptive trigger effects and light
+# bar, and the touchpad on the map. WINMAC_DUALSENSE=0 goes back to Wine's pad (and the HID reader).
+# The title's own trigger curves stay in charge in vehicles (engine start, L2 when reversing); the bridge raises
+# its weak R2 driving stop to F10 -> DualSense -> Vehicle resistance. WINMAC_DUALSENSE_NOTCH=1 is the bridge's
+# own R2 stop instead, which takes over R2 and L2 in vehicles (WINMAC_DUALSENSE_SPEED_LIMITER=1 its limiter,
+# WINMAC_DUALSENSE_BRAKE=1 the L2 brake stop).
+d WINMAC_DUALSENSE 1
+d WINMAC_DUALSENSE_EFFECTS 1
+d WINMAC_DUALSENSE_MAP 1
 d WINMAC_NATIVE_CLEAR_LOOPS 1
 d WINMAC_NATIVE_SSE4A 1
 d WINMAC_METAL_MEMLOG 1

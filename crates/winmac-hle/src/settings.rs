@@ -210,7 +210,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::FrameGenerationClean
         | Target::PresentFilter
         | Target::FrameCounter
-        | Target::Control(_) => None,
+        | Target::Control(_)
+        | Target::DualSense(_) => None,
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -264,6 +265,11 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Control(control) => crate::modules::gameinput::controls::set(control, value),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+        Target::DualSense(n) => {
+            if let Some(control) = winmac_gpu::dualsense::Control::of(n) {
+                winmac_gpu::dualsense::ask(control, number);
+            }
+        }
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -295,7 +301,27 @@ fn ours_status(target: Target) -> String {
         Target::Control(control) => crate::modules::gameinput::controls::status(control),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
+        Target::DualSense(n) => dualsense_status(n),
         Target::FrameCounter | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+    }
+}
+
+/// The DualSense page's line for one row (sahib453/WinMac's native DualSense).
+fn dualsense_status(n: u8) -> String {
+    use winmac_gpu::dualsense::{self, Observer};
+    if !dualsense::available() {
+        return "No native DualSense connected (WINMAC_DUALSENSE=1 on Metal, over Bluetooth).".to_owned();
+    }
+    match n {
+        5 if !Observer::Vehicle.ready() && !Observer::Effects.ready() => {
+            "Needs the title's effects (WINMAC_DS_TRIGGERS) or WINMAC_DUALSENSE_NOTCH=1 at start.".to_owned()
+        }
+        winmac_game::settings::DUALSENSE_LIMITER if !Observer::Limiter.ready() => {
+            "Needs WINMAC_DUALSENSE_NOTCH=1 and WINMAC_DUALSENSE_SPEED_LIMITER=1 at start.".to_owned()
+        }
+        6 if !Observer::Effects.ready() => "The title's effects are not forwarded (WINMAC_DS_TRIGGERS=0?).".to_owned(),
+        10 if !Observer::Map.ready() => "Map gestures need WINMAC_DUALSENSE_MAP=1 at start; swipes work.".to_owned(),
+        _ => "Native DualSense connected.".to_owned(),
     }
 }
 
@@ -568,7 +594,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameCounter
             | Target::Control(_)
             | Target::CrowdDensity
-            | Target::TrafficDensity => None,
+            | Target::TrafficDensity
+            | Target::DualSense(_) => None,
         }
     }
 }
@@ -596,7 +623,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameCounter
             | Target::Control(_)
             | Target::CrowdDensity
-            | Target::TrafficDensity => {}
+            | Target::TrafficDensity
+            | Target::DualSense(_) => {}
         }
     }
 }

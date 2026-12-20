@@ -64,6 +64,8 @@ mod composite;
 #[cfg(windows)]
 mod compute;
 pub mod console;
+/// Native DualSense through the Metal bridge's GameController entry (from sahib453/WinMac).
+pub mod dualsense;
 // mac: `WINMAC_COPY_BACK_RACE_COUNT=1`, a count only; plain std, so its
 // tests run everywhere.
 #[cfg(any(windows, test))]
