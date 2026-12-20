@@ -54,6 +54,22 @@ fn colour() -> Vec<u32> {
     w
 }
 
+#[test]
+fn glass_highlights_require_a_full_rgb_export_to_target_zero() {
+    let off = Mac::default();
+    let on = Mac { reflection_limit: Some(0.25f32.to_bits()), ..off };
+    let mut words = colour();
+    let render = |words: &[u32], output, setting| lowered(&pixel(words, 0x50, POSITION), vec![output], setting).dxil;
+    assert_ne!(render(&words, target(), off), render(&words, target(), on));
+    let invalid = Mac { reflection_limit: Some(f32::NAN.to_bits()), ..off };
+    assert_eq!(render(&words, target(), off), render(&words, target(), invalid));
+    words[4] = 0xF800_1808;
+    assert_eq!(render(&words, target(), off), render(&words, target(), on));
+    words[4] = 0xF800_181F;
+    let second = || element("SV_Target", 16, 9, Some(1), 4);
+    assert_eq!(render(&words, second(), off), render(&words, second(), on));
+}
+
 /// A pixel program that also exports depth (`exp mrtz v0`), not last.
 fn colour_and_depth() -> Vec<u32> {
     let mut w: Vec<u32> = (0..4).map(|k| v_mov(k, 128 + u32::from(k))).collect();
@@ -123,8 +139,7 @@ fn lowered_with(
 }
 
 const EARLY: Mac = Mac {
-    limit_exits: false,
-    native_f16: false,
+    native_metal: false,
     early_depth: true,
     lock_helpers: false,
     lock_keys: false,
@@ -137,6 +152,9 @@ const EARLY: Mac = Mac {
     across: false,
     wide_loads: false,
     f16_host: false,
+    native_f16_rne: false,
+    native_f16: false,
+    f16_lean: false,
     quad_swap: false,
     bvh_miss: false,
     bvh_branch: 0,
@@ -147,18 +165,16 @@ const EARLY: Mac = Mac {
     code_table_loads: false,
     cross_page_reads: false,
     frame_seconds_at: None,
-    half_rate: 0,
-        loose_math: false,
     uniform_strict: false,
     halves_order: false,
     fast_math: false,
     fast_first: false,
     exec_half_ballot: false,
     fast_flush: false,
-    host_flush: false,
-    f16_lean: false,
-    bool_hoist: false,
-        handle_local: false,
+    fast_minmax: false,
+    fast_legacy_mul: false,
+    dxil_fast_math: false,
+    reflection_limit: None,
     no_read_marks: false,
     no_write_marks: false,
     host_read_marks: false,
@@ -308,8 +324,7 @@ fn the_early_depth_option_reaches_the_translation() {
 // ---- Lock writers (`Mac::lock_helpers`, `Mac::lock_keys`) ----
 
 const WRITERS: Mac = Mac {
-    limit_exits: false,
-    native_f16: false,
+    native_metal: false,
     early_depth: false,
     lock_helpers: true,
     lock_keys: true,
@@ -322,6 +337,9 @@ const WRITERS: Mac = Mac {
     across: false,
     wide_loads: false,
     f16_host: false,
+    native_f16_rne: false,
+    native_f16: false,
+    f16_lean: false,
     quad_swap: false,
     bvh_miss: false,
     bvh_branch: 0,
@@ -332,18 +350,16 @@ const WRITERS: Mac = Mac {
     code_table_loads: false,
     cross_page_reads: false,
     frame_seconds_at: None,
-    half_rate: 0,
-        loose_math: false,
     uniform_strict: false,
     halves_order: false,
     fast_math: false,
     fast_first: false,
     exec_half_ballot: false,
     fast_flush: false,
-    host_flush: false,
-    f16_lean: false,
-    bool_hoist: false,
-        handle_local: false,
+    fast_minmax: false,
+    fast_legacy_mul: false,
+    dxil_fast_math: false,
+    reflection_limit: None,
     no_read_marks: false,
     no_write_marks: false,
     host_read_marks: false,

@@ -685,8 +685,6 @@ impl State {
             (_, RootType::Other(winmac_shader::emit::USER_FRAME_SECONDS)) => {
                 crate::exposure_rate::step_bits()
             }
-            // mac: the frame's number (`WINMAC_HALF_RATE`).
-            (_, RootType::Other(winmac_shader::emit::USER_FRAME_INDEX)) => crate::queue::presented() as u32,
             (Some(Root::View(address)), RootType::Descriptor) if dword < 2 => {
                 (address >> (32 * dword)) as u32
             }

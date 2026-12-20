@@ -429,10 +429,6 @@ impl Shader {
                             kernel_ms,
                             "shader translated"
                         );
-                        if crate::mac_switches::halves_coalesce() && !cached {
-                            let (modules, barriers) = winmac_shader::emit::halves_coalesce_stats();
-                            tracing::info!(modules, barriers, "WINMAC_HALVES_COALESCE: modules changed and group barriers left out so far");
-                        }
                         // Its DXIL can be given back while idle, if the
                         // container is on disk to make it again.
                         if let Some(full) = self.spilled.get() {
@@ -611,6 +607,14 @@ fn with_resources(
         None => None,
     };
     let format = program.as_ref().is_some_and(|p| reads_formats(&p.code));
+    // mac (`WINMAC_METAL_RT=only`): a compute program with a node test walks the console's ray-tracing
+    // structures, which that mode never builds (`crate::shader_replace::walks`).
+    if let Some(p) = &program
+        && matches!(p.stage, HwStage::Cs)
+        && tests_nodes(&p.code)
+    {
+        crate::shader_replace::note_walks(&blake3::hash(container).to_hex()[..16]);
+    }
     // mac (`WINMAC_SHADER_REPLACE`): a named program's replacement has its host-computed
     // user-data words after the console layout's own.
     if crate::shader_replace::on()
@@ -651,6 +655,13 @@ pub(crate) fn replaced(s: &Arc<Shader>) -> Option<Arc<Shader>> {
 
 /// Whether console code has a buffer access with a format; code that
 /// does not decode counts as having one.
+/// Whether console code has a test of a ray against a node of a ray-tracing structure
+/// (`image_bvh_intersect_ray`, `image_bvh64_intersect_ray`); code that does not decode counts as having none.
+pub(crate) fn tests_nodes(code: &[u8]) -> bool {
+    winmac_shader::gfx10::decode(code)
+        .is_ok_and(|all| all.iter().filter_map(|i| i.name()).any(|n| n.starts_with("image_bvh") && n.ends_with("_intersect_ray")))
+}
+
 pub(crate) fn reads_formats(code: &[u8]) -> bool {
     winmac_shader::gfx10::decode(code).map_or(true, |all| {
         all.iter().filter_map(|i| i.name()).any(|n| {

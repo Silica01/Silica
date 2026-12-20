@@ -187,17 +187,11 @@ fn scan_one(container: &[u8]) -> Option<One> {
 
 /// The translation options of a run with `shared/play.sh`'s defaults under
 /// Wine (D3DMetal, 32-lane waves), for [`halves_scan`]; `hash` names the
-/// container (its file name) for the per-program lists.
+/// container (its file name) for the per-program lists, which are the run's
+/// switches as this scan is given them (`WINMAC_HALVES_WHOLE_WAVE_LDS`,
+/// `WINMAC_UAV_SIZE_LEVEL0`: the title profile's `[shaders]`).
 pub(super) fn run_options(hash: &str) -> crate::emit::Options {
-    const WHOLE_WAVE_LDS: [&str; 7] = [
-        "03e3e26783a5799b",
-        "fd8393c7f4e0e3da",
-        "7168dd781ca7efb9",
-        "d2b169b82f67ec5b",
-        "edb8e66237fc38e6",
-        "049459e0c78e0d50",
-        "11276d0c8bbe180a",
-    ];
+    let listed = |name: &str| std::env::var(name).unwrap_or_default().split(',').any(|h| h.trim().eq_ignore_ascii_case(hash));
     crate::emit::Options {
         view_marks: true,
         atomic_locks: true,
@@ -211,13 +205,13 @@ pub(super) fn run_options(hash: &str) -> crate::emit::Options {
         atomic_lock_helpers: true,
         atomic_lock_keys: true,
         halves_exchange: true,
-        uav_size_level0: hash == "07f451a14b13fecb",
+        uav_size_level0: listed("WINMAC_UAV_SIZE_LEVEL0"),
         halves_walk: true,
         wide_loads: true,
         lds_rounds: true,
         descriptor_as_data: true,
         halves_whole_wave: true,
-        halves_whole_wave_no_lds: !WHOLE_WAVE_LDS.contains(&hash),
+        halves_whole_wave_no_lds: !listed("WINMAC_HALVES_WHOLE_WAVE_LDS"),
         ..Default::default()
     }
 }
@@ -700,6 +694,10 @@ fn compare_dump() {
                     if std::env::var("COMPARE_NO_MARKS").is_ok_and(|v| v == "1") {
                         run.view_marks = false;
                     }
+                    // COMPARE_RAY_QUERIES=1: walks as host ray queries (`emit::queries`).
+                    if std::env::var("COMPARE_RAY_QUERIES").is_ok_and(|v| v == "1") {
+                        run.ray_queries = true;
+                    }
                     let made = catch_unwind(AssertUnwindSafe(|| crate::emit::translate_with(&bytes, run)));
                     let (stage, w64, vgprs, insts) = native
                         .map(|(s, w, v, i)| (s, w.to_string(), v.to_string(), i.map_or("-".into(), |i| i.to_string())))
@@ -707,7 +705,10 @@ fn compare_dump() {
                     let what = match made {
                         Ok(Ok(h)) => {
                             std::fs::write(out.join(format!("{hash}.dxil")), &h.dxil).unwrap();
-                            h.dxil.len().to_string()
+                            match crate::emit::queries::last_why() {
+                                Some(why) => format!("{} (no queries: {why})", h.dxil.len()),
+                                None => h.dxil.len().to_string(),
+                            }
                         }
                         Ok(Err(e)) => format!("refused: {e}").replace(['\t', '\n'], " "),
                         Err(_) => "panicked".into(),
@@ -853,4 +854,169 @@ fn marks_census() {
         writeln!(f, "{l}").unwrap();
     }
     println!("programs {}", lines.len());
+}
+
+/// The console code of the programs in `COMPARE_LIST`, one instruction a line with its
+/// block (`COMPARE_OUT/<hash>.lst`): what a walk's recognition is read against. Game
+/// data: `COMPARE_OUT` is never in the repository. Usage as [`compare_dump`], with
+/// `capture_scan::listings`.
+#[test]
+#[ignore]
+fn listings() {
+    let Ok(dir) = std::env::var("CAPTURE_SCAN_DIR") else {
+        return;
+    };
+    let out = std::path::PathBuf::from(std::env::var("COMPARE_OUT").unwrap());
+    std::fs::create_dir_all(&out).unwrap();
+    let list = std::fs::read_to_string(std::env::var("COMPARE_LIST").unwrap()).unwrap();
+    for hash in list.lines().map(|l| l.split_whitespace().next().unwrap_or("")).filter(|h| h.len() == 16) {
+        let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(format!("{hash}.cdxil"))) else {
+            continue;
+        };
+        let text = catch_unwind(AssertUnwindSafe(|| {
+            let c = crate::dxbc::Container::parse(&bytes).ok()?;
+            let dxil = c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC))?;
+            let n = crate::native_programs(dxil.data).ok()?.into_iter().find(|p| matches!(p.stage, HwStage::Cs))?;
+            let (p, _) = crate::range::build(&n.patched_code(), n.wave64, n.vgprs).ok()?;
+            let mut text = format!("; {hash} wave64={} vgprs={} blocks={}\n", n.wave64, n.vgprs, p.blocks.len());
+            for (b, block) in p.blocks.iter().enumerate() {
+                text.push_str(&format!("block {b}:\n"));
+                for inst in &block.insts {
+                    text.push_str(&format!("  {:#06x}: {}\n", inst.machine.offset, inst.machine.text(n.wave64)));
+                }
+            }
+            Some(text)
+        }));
+        if let Ok(Some(text)) = text {
+            std::fs::write(out.join(format!("{hash}.lst")), text).unwrap();
+        }
+    }
+}
+
+/// The walks [`crate::ir::sites::sites`] finds in the programs in `COMPARE_LIST`: one line a
+/// site to `COMPARE_OUT/sites.tsv` (hash, entry and exit offsets, node tests, the ray's
+/// words, the result registers). Usage as [`compare_dump`], with `capture_scan::walk_sites`.
+#[test]
+#[ignore]
+fn walk_sites() {
+    use crate::ir::sites::{Word, sites};
+    let Ok(dir) = std::env::var("CAPTURE_SCAN_DIR") else {
+        return;
+    };
+    let out = std::path::PathBuf::from(std::env::var("COMPARE_OUT").unwrap());
+    std::fs::create_dir_all(&out).unwrap();
+    let list = std::fs::read_to_string(std::env::var("COMPARE_LIST").unwrap()).unwrap();
+    let mut f = std::fs::File::create(out.join("sites.tsv")).unwrap();
+    let (mut programs, mut found, mut known, mut explained) = (0, 0, 0, 0);
+    let mut roles = BTreeMap::<String, usize>::new();
+    let mut taken = BTreeMap::<String, usize>::new();
+    let (mut whole, mut whole_sites) = (0usize, 0usize);
+    let mut not_whole = BTreeMap::<String, usize>::new();
+    for hash in list.lines().map(|l| l.split_whitespace().next().unwrap_or("")).filter(|h| h.len() == 16) {
+        let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(format!("{hash}.cdxil"))) else {
+            continue;
+        };
+        let p = catch_unwind(AssertUnwindSafe(|| {
+            let c = crate::dxbc::Container::parse(&bytes).ok()?;
+            let dxil = c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC))?;
+            let n = crate::native_programs(dxil.data).ok()?.into_iter().find(|p| matches!(p.stage, HwStage::Cs))?;
+            crate::range::build(&n.patched_code(), n.wave64, n.vgprs).ok().map(|(p, _)| p)
+        }));
+        let Ok(Some(p)) = p else {
+            writeln!(f, "{hash}\tnot built").unwrap();
+            continue;
+        };
+        programs += 1;
+        let all = sites(&p);
+        writeln!(f, "{hash}\tsites={} wave64={}", all.len(), p.wave64).unwrap();
+        // The program with every walk taken (`emit::queries::take_all`).
+        match crate::emit::queries::take_all(&p) {
+            Some((_, q)) => {
+                whole += 1;
+                whole_sites += q.len();
+                let mut each: Vec<String> =
+                    q.iter().map(|q| format!("{:#x}:mask={:#x},cull={:?},{:?},tmin={}", q.at, q.mask, q.cull, q.opaque, if q.t_min == crate::ir::sites::TMin::Zero { "0" } else { "reg" })).collect();
+                each.sort();
+                writeln!(f, "{hash}\tall {} walks taken\t{}", q.len(), each.join(" ")).unwrap();
+            }
+            None => {
+                let why = crate::emit::queries::last_why().unwrap_or_default();
+                writeln!(f, "{hash}\tnot all taken: {why}").unwrap();
+                let why = why.split(": ").last().unwrap_or("").to_string();
+                *not_whole.entry(why).or_default() += 1usize;
+            }
+        }
+        // Each walk as a query, alone: whether it is taken, and whether the
+        // program without it still structures.
+        for s in &all {
+            let one = if crate::ir::sites::fed(&p, s) {
+                crate::ir::sites::feed(&p, s, &all)
+            } else {
+                crate::ir::sites::substitute(&p, s)
+            };
+            let what = match one {
+                Ok((q, query)) => match crate::structure::structure(&q) {
+                    Ok(_) if query.candidates.is_some() => {
+                        let c = query.candidates.as_ref().unwrap();
+                        format!(
+                            "fed mask={:?} cull={:?} {:?} view={} state={:?} kept={} more={:?} fed={:?} fixed={:?} inside={:?} after={:?}",
+                            c.mask, query.cull, query.opaque, query.view.is_some(), c.state, c.state_kept, c.more, c.fed, c.fixed, c.fields, query.fields
+                        )
+                    }
+                    Ok(_) => format!(
+                        "taken mask={:#x} cull={:?} view={} root={} results={}",
+                        query.mask,
+                        query.cull,
+                        query.view.is_some(),
+                        query.root.is_some(),
+                        query.results.len()
+                    ),
+                    Err(e) => format!("taken, then not structured: {e}"),
+                },
+                Err(why) => format!("not taken: {why}"),
+            };
+            *taken.entry(what.split(" mask=").next().unwrap().split(": feed").next().unwrap().to_string()).or_default() += 1usize;
+            writeln!(f, "{hash}\tquery entry={:#x}\t{what}", p.blocks[s.entry].offset).unwrap();
+        }
+        for s in &all {
+            found += 1;
+            known += usize::from(s.ray_known());
+            let ray = s.ray.map_or("-".to_string(), |r| {
+                r.iter()
+                    .map(|w| match w {
+                        Word::Before(_) => 'b',
+                        Word::Carried { .. } => 'c',
+                        Word::Inside => 'i',
+                    })
+                    .collect()
+            });
+            let exits: Vec<String> = s.exits.iter().map(|&b| format!("{:#x}", p.blocks[b].offset)).collect();
+            let tests: Vec<String> =
+                s.tests.iter().map(|t| format!("{:#x}{}", t.offset, if t.wide { "w" } else { "" })).collect();
+            let results: Vec<String> = s.results.iter().map(|(r, role)| format!("{r:?}:{role:?}")).collect();
+            explained += usize::from(s.results_known());
+            for (_, role) in &s.results {
+                *roles.entry(format!("{role:?}")).or_default() += 1usize;
+            }
+            writeln!(
+                f,
+                "{hash}\tentry={:#x}\tblocks={}\texits={}\ttests={}\tray={ray}\tresults={}",
+                p.blocks[s.entry].offset,
+                s.blocks.len(),
+                exits.join(","),
+                tests.join(","),
+                results.join(",")
+            )
+            .unwrap();
+        }
+    }
+    println!("programs {programs}, sites {found}, of them with a known ray {known}, with every result explained {explained}");
+    println!("results by role: {roles:?}");
+    for (what, n) in &taken {
+        println!("{n:5} {what}");
+    }
+    println!("programs with every walk taken: {whole} ({whole_sites} walks); the others by their first reason:");
+    for (what, n) in &not_whole {
+        println!("{n:5} {what}");
+    }
 }

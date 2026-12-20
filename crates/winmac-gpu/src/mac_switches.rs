@@ -87,7 +87,8 @@ fn quick(value: Option<&str>, default: bool) -> [bool; 2] {
 /// (`winmac_shader::emit::Options::lds_order`,
 /// "Shared LDS"): only with `WINMAC_HALVES_LDS_ORDER=1`. Exact where it
 /// applies; a program it cannot order stays refused, or runs unsynced with
-/// `WINMAC_HALVES_SHARED_LDS=1`.
+/// `WINMAC_HALVES_SHARED_LDS=1`. This global form is only the `=1` setting;
+/// a hash list is read per container by [`lds_order_for`].
 pub(crate) fn lds_order() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -99,6 +100,13 @@ pub(crate) fn lds_order() -> bool {
         }
         on
     })
+}
+
+/// Whether the program in `container` gets the LDS order: with
+/// `WINMAC_HALVES_LDS_ORDER=1`, or when the variable lists its hash.
+pub(crate) fn lds_order_for(container: &[u8]) -> bool {
+    let (all, only) = order_rule("WINMAC_HALVES_LDS_ORDER");
+    all || (!only.is_empty() && only.contains(&blake3::hash(container).to_hex()[..16].to_owned()))
 }
 
 /// Whether a lane read across the two 32-lane halves of a console wave64,
@@ -149,7 +157,7 @@ pub(crate) fn across() -> bool {
 /// (`winmac_shader::emit::lower::lds_rounds`,
 /// `winmac_shader::emit::Options::lds_rounds`,
 /// "HairOnly, 27 November"): only with `WINMAC_HALVES_LDS_ROUNDS=1`. The
-/// title's hair shadow masks (`0a5ecfee6b79e13b`) then no longer race
+/// title's hair shadow masks then no longer race
 /// between the halves. Exact for the LDS where it applies; a program it
 /// does not order stays as it was (refused, or raced with
 /// `WINMAC_HALVES_SHARED_LDS=1`). It rests on a thread that has ended not
@@ -174,7 +182,8 @@ pub(crate) fn lds_rounds() -> bool {
 /// `WINMAC_HALVES_ORDER=1`. The console wave's lockstep orders such a load
 /// after another lane's store; two 32-lane host waves do not. The programs
 /// that have it are logged at translation either way ("UAV order across
-/// 32-lane halves").
+/// 32-lane halves"). This global form is only the `=1` setting; a hash list
+/// is read per container by [`halves_order_for`].
 pub(crate) fn halves_order() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -260,16 +269,51 @@ pub(crate) fn fast_flush() -> bool {
     })
 }
 
-/// Whether, with [`fast_flush`], the results of operations Apple GPUs flush
-/// themselves (float arithmetic, square roots, roundings...) are not flushed
-/// again (`winmac_shader::emit::Options::host_flush`). Only with
-/// `WINMAC_HOST_FLUSH=1`. The same results, bit for bit, on Apple GPUs.
-pub(crate) fn host_flush() -> bool {
+/// Whether float min/max/med3 lower directly to DXIL `FMin`/`FMax` without
+/// bitcast denormal flushes or signed-zero ordering
+/// (`winmac_shader::emit::Options::fast_minmax`). Only with
+/// `WINMAC_FAST_MINMAX=1` (off by default).
+pub(crate) fn fast_minmax() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = setting(std::env::var("WINMAC_HOST_FLUSH").ok().as_deref(), false);
+        let on = setting(std::env::var("WINMAC_FAST_MINMAX").ok().as_deref(), false);
         if on {
-            tracing::info!("WINMAC_HOST_FLUSH=1: results the host flushed are not flushed again");
+            tracing::info!(
+                "WINMAC_FAST_MINMAX=1: float min/max/med3 lower directly to DXIL FMin/FMax without bitcast flushes or signed-zero fix-ups"
+            );
+        }
+        on
+    })
+}
+
+/// Whether `v_mul_legacy_f32`, `v_mad_legacy_f32`, and `v_mac_legacy_f32` lower
+/// directly to plain `fmul`/`FMad` (`winmac_shader::emit::Options::fast_legacy_mul`).
+/// Only with `WINMAC_FAST_LEGACY_MUL=1` (off by default).
+pub(crate) fn fast_legacy_mul() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_FAST_LEGACY_MUL").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "WINMAC_FAST_LEGACY_MUL=1: legacy float mul/mad/mac lower directly to plain fmul/FMad"
+            );
+        }
+        on
+    })
+}
+
+/// Whether floating-point DXIL binary ops carry LLVM 3.7 fast-math flags
+/// (`UnsafeAlgebra | NoSignedZeros | AllowReciprocal`,
+/// `winmac_shader::emit::Options::dxil_fast_math`). Only with
+/// `WINMAC_DXIL_FAST_MATH=1` (off by default).
+pub(crate) fn dxil_fast_math() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_DXIL_FAST_MATH").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "WINMAC_DXIL_FAST_MATH=1: emitting LLVM fast-math flags on float DXIL binary ops"
+            );
         }
         on
     })
@@ -291,29 +335,33 @@ pub(crate) fn f16_lean() -> bool {
     })
 }
 
-/// Whether descriptors at root-given addresses are made in the block that
-/// reads them (`winmac_shader::emit::Options::handle_local`). Only with
-/// `WINMAC_HANDLE_LOCAL=1`. The same results, bit for bit.
-pub(crate) fn handle_local() -> bool {
+/// Whether f16 additions, subtractions, multiplications and multiply-adds use
+/// native binary16 arithmetic (`winmac_shader::emit::Options::native_f16`,
+/// `lower::native16`): only with `WINMAC_NATIVE_F16=1`.
+pub(crate) fn native_f16() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = setting(std::env::var("WINMAC_HANDLE_LOCAL").ok().as_deref(), false);
+        let on = setting(std::env::var("WINMAC_NATIVE_F16").ok().as_deref(), false);
         if on {
-            tracing::info!("WINMAC_HANDLE_LOCAL=1: descriptors are made in the block that reads them");
+            tracing::info!(
+                "WINMAC_NATIVE_F16=1: f16 sums, products and multiply-adds use native binary16 arithmetic"
+            );
         }
         on
     })
 }
 
-/// Whether lane booleans are made once where their atoms are all defined
-/// (`winmac_shader::emit::Options::bool_hoist`). Only with
-/// `WINMAC_BOOL_HOIST=1`. The same results, bit for bit.
-pub(crate) fn bool_hoist() -> bool {
+/// Whether `WINMAC_HALVES_WHOLE_WAVE=1` preserves non-trivial opened
+/// `s_cbranch_execz` skips as threadgroup-uniform lockstep branches instead of
+/// flattening them (`winmac_shader::emit::Options::halves_group_skip`).
+pub(crate) fn group_skip() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = setting(std::env::var("WINMAC_BOOL_HOIST").ok().as_deref(), false);
+        let on = setting(std::env::var("WINMAC_HALVES_GROUP_SKIP").ok().as_deref(), false);
         if on {
-            tracing::info!("WINMAC_BOOL_HOIST=1: lane booleans are made once where their parts are defined");
+            tracing::info!(
+                "WINMAC_HALVES_GROUP_SKIP=1: opened execz skips run as threadgroup-uniform lockstep branches so empty groups skip the body"
+            );
         }
         on
     })
@@ -344,13 +392,11 @@ pub(crate) fn uniform_strict() -> bool {
 /// (`winmac_shader::emit::Options::halves_whole_wave`):
 /// only with `WINMAC_HALVES_WHOLE_WAVE=1`, and only where
 /// `WINMAC_HALVES_EXCHANGE=1` and `WINMAC_HALVES_WALK=1` are on. The
-/// title's ray bin offsets (`sr_tracing:CS_GenerateRayBinOffsets`,
-/// `9d1d228b02e56a96`) and shader bin offsets
-/// (`shader_binning_utils:CS_GenerateShaderBinOffsets`, `8dd8d739047fe557`)
-/// then count over the whole console wave instead of each half alone, and
-/// one-wave groups whose LDS raced between the halves behind an early-out
-/// or `if` (`sr_tracing:CS_RayBudgeting_Cull_RayBinning`, `03e3e26783a5799b`,
-/// the ray pre-passes, particle emitters, reductions) get barriers instead.
+/// title's ray bin offsets and shader bin offsets then count over the
+/// whole console wave instead of each half alone, and one-wave groups whose
+/// LDS raced between the halves behind an early-out or `if` (the ray
+/// budgeting, the ray pre-passes, particle emitters, reductions) get
+/// barriers instead.
 /// Exact where it applies; a program it does not make exact stays as it was.
 pub(crate) fn whole_wave() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -365,34 +411,16 @@ pub(crate) fn whole_wave() -> bool {
     })
 }
 
-/// Whether multi-wave64 compute programs run each 64-lane console wave in one 32-thread host SIMD group,
-/// each host thread executing console lanes `n` and `n + 32` (`winmac_shader::emit::Options::paired_waves`,
-/// after the srt54558 MacBox GDK fork's `MACBOX_PAIRED_WAVES`): `WINMAC_PAIRED_WAVES=1`. Exact, with no group
-/// barriers or shared-memory hand-overs between the halves. Off unless set.
-pub(crate) fn paired_waves() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = crate::switch::on("WINMAC_PAIRED_WAVES");
-        if on {
-            tracing::info!(
-                "WINMAC_PAIRED_WAVES=1: multi-wave64 compute programs pair console lanes n and n+32 in one 32-lane host wave"
-            );
-        }
-        on
-    })
-}
-
 /// Whether the program `container` keeps the LDS part of
 /// `WINMAC_HALVES_WHOLE_WAVE=1` (the walk opening the code round unsynced
 /// one-wave LDS, which barriers then order):
 /// `WINMAC_HALVES_WHOLE_WAVE_LDS` unset or empty is every program (as
 /// before the list came), `0` none, a comma list of 16-digit shader hashes
-/// those programs only. The list to test (28 November) is the ray chain:
-/// `03e3e26783a5799b` (`CS_RayBudgeting_Cull_RayBinning`) and the six
-/// `CS_RayPrePass_*` (`fd8393c7f4e0e3da`, `7168dd781ca7efb9`,
-/// `d2b169b82f67ec5b`, `edb8e66237fc38e6`, `049459e0c78e0d50`,
-/// `11276d0c8bbe180a`): runs with the whole part showed a growing GPU cost
-/// in three of five boat runs.
+/// those programs only. The list to test (28 November) is the ray chain,
+/// the ray budgeting and the six ray pre-passes: runs
+/// with the whole part showed a growing GPU cost in three of five boat
+/// runs. Its default is the title profile's `[shaders]`
+/// (`crate::title_defaults`).
 pub(crate) fn whole_wave_lds_for(container: &[u8]) -> bool {
     match whole_wave_lds_rule() {
         None => true,
@@ -403,7 +431,7 @@ pub(crate) fn whole_wave_lds_for(container: &[u8]) -> bool {
 fn whole_wave_lds_rule() -> &'static Option<Vec<String>> {
     static RULE: OnceLock<Option<Vec<String>>> = OnceLock::new();
     RULE.get_or_init(|| {
-        let rule = whole_wave_lds(std::env::var("WINMAC_HALVES_WHOLE_WAVE_LDS").ok().as_deref());
+        let rule = whole_wave_lds(crate::title_defaults::switch("WINMAC_HALVES_WHOLE_WAVE_LDS").as_deref());
         if let Some(only) = &rule {
             tracing::info!(
                 programs = ?only,
@@ -465,7 +493,7 @@ pub(crate) fn uav_size_level0_for(container: &[u8]) -> bool {
 fn uav_size_rule() -> &'static (bool, Vec<String>) {
     static RULE: OnceLock<(bool, Vec<String>)> = OnceLock::new();
     RULE.get_or_init(|| {
-        let rule = uav_size(std::env::var("WINMAC_UAV_SIZE_LEVEL0").ok().as_deref());
+        let rule = uav_size(crate::title_defaults::switch("WINMAC_UAV_SIZE_LEVEL0").as_deref());
         if rule.0 {
             tracing::info!("WINMAC_UAV_SIZE_LEVEL0=1: size queries on writable images ask for level 0");
         } else if !rule.1.is_empty() {
@@ -476,6 +504,40 @@ fn uav_size_rule() -> &'static (bool, Vec<String>) {
         }
         rule
     })
+}
+
+/// Whether the program in `container` gets the UAV order: with
+/// `WINMAC_HALVES_ORDER=1`, or when the variable lists its hash.
+pub(crate) fn halves_order_for(container: &[u8]) -> bool {
+    let (all, only) = order_rule("WINMAC_HALVES_ORDER");
+    all || (!only.is_empty() && only.contains(&blake3::hash(container).to_hex()[..16].to_owned()))
+}
+
+fn order_rule(name: &'static str) -> (bool, Vec<String>) {
+    static RULES: OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str, (bool, Vec<String>)>>> = OnceLock::new();
+    let map = RULES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
+    m.entry(name)
+        .or_insert_with(|| {
+            let raw = std::env::var(name).ok();
+            let rule = uav_size(raw.as_deref());
+            if rule.0 {
+                tracing::info!(switch = name, "=1: order is attempted in every program that needs it");
+            } else if !rule.1.is_empty() {
+                tracing::info!(switch = name, programs = ?rule.1, "order is attempted in these programs only");
+            } else if raw.as_deref().is_some_and(|v| {
+                let v = v.trim();
+                !v.is_empty() && v != "0"
+            }) {
+                tracing::warn!(
+                    switch = name,
+                    value = ?raw,
+                    "not `1` or a comma list of 16-hex shader hashes; order is off"
+                );
+            }
+            rule
+        })
+        .clone()
 }
 
 /// `WINMAC_UAV_SIZE_LEVEL0`'s rule: `1` is every program; a list of
@@ -682,6 +744,56 @@ pub(crate) fn dispatch_batch_at(b: bool) -> bool {
     crate::ab::flag_at("WINMAC_DISPATCH_BATCH", b, asked, |v| dispatch_rule(Some(v)))
 }
 
+/// Whether a compute program's walks of a ray-tracing structure are translated as host ray queries
+/// (`winmac_shader::emit::Options::ray_queries`, `winmac_shader::emit::queries`): `WINMAC_RAY_QUERIES=1`, or
+/// `WINMAC_RAY_QUERIES=<hash>[,<hash>...]` for those programs only (16 hex digits each, as `shader translated`
+/// lines print them), to try one program at a time. Off by default. Only a program whose every walk the
+/// translator explains is taken. Needs the host structures (`WINMAC_METAL_RT`).
+pub(crate) fn ray_queries() -> bool {
+    let (all, only) = ray_queries_rule();
+    *all || !only.is_empty()
+}
+
+/// [`ray_queries`] for the program in `container`. A program `WINMAC_SHADER_REPLACE` names takes its
+/// replacement, which fits the translation that walks, not the one that traces: it is not one.
+pub(crate) fn ray_queries_for(container: &[u8]) -> bool {
+    let (all, only) = ray_queries_rule();
+    if !*all && only.is_empty() {
+        return false;
+    }
+    let hash = blake3::hash(container).to_hex()[..16].to_owned();
+    // (The replacements are the Windows build's, and the tests'.)
+    #[cfg(any(windows, test))]
+    let replaced = crate::shader_replace::names(&hash);
+    #[cfg(not(any(windows, test)))]
+    let replaced = false;
+    (*all || only.contains(&hash)) && !replaced
+}
+
+fn ray_queries_rule() -> &'static (bool, Vec<String>) {
+    static RULE: OnceLock<(bool, Vec<String>)> = OnceLock::new();
+    RULE.get_or_init(|| {
+        let value = std::env::var("WINMAC_RAY_QUERIES").unwrap_or_default();
+        let value = value.trim();
+        let all = value == "1";
+        let only: Vec<String> = if all {
+            Vec::new()
+        } else {
+            value
+                .split(',')
+                .map(|h| h.trim().to_owned())
+                .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+                .collect()
+        };
+        if all {
+            tracing::info!("WINMAC_RAY_QUERIES=1: walks of a ray-tracing structure the translator explains are translated as host ray queries");
+        } else if !only.is_empty() {
+            tracing::info!(programs = ?only, "WINMAC_RAY_QUERIES: walks are translated as host ray queries in these programs only");
+        }
+        (all, only)
+    })
+}
+
 /// Whether every BVH node test misses without reading the node
 /// (`winmac_shader::emit::Options::bvh_miss`): `WINMAC_BVH_MISS=1`. Off by default. This line holds the structure
 /// builder back, so the title's reflection rays walk memory that was never
@@ -704,7 +816,9 @@ pub(crate) fn bvh_miss() -> bool {
 /// each of the box and triangle tests in a branch on the node's kind
 /// (measured elsewhere: ray-tracing shaders went from 1.41 to 1.23 ms a
 /// frame); `=2`, that with a box node's bounds decoded on a branch per
-/// layout. Off (0) by default: both tests on every lane, as before.
+/// layout. Mode 3 adds compact handling of parallel rays.
+/// Mode 4 also branches before loading a box tail across a page.
+/// Off (0) by default: both tests on every lane, as before.
 /// Same results; it matters only where rays are traced
 /// (`WINMAC_BVH_BUILDER=1`, the ray passes not skipped).
 pub(crate) fn bvh_branch() -> u8 {
@@ -713,6 +827,8 @@ pub(crate) fn bvh_branch() -> u8 {
         let at = match std::env::var("WINMAC_BVH_BRANCH").as_deref().map(str::trim) {
             Ok("1") => 1,
             Ok("2") => 2,
+            Ok("3") => 3,
+            Ok("4") => 4,
             _ => 0,
         };
         if at != 0 {
@@ -948,11 +1064,11 @@ pub(crate) fn wide_loads() -> bool {
         let on = match env.as_deref() {
             Some(v) => shader_opt_wide(Some(v)),
             None => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 {
                     crate::metal::on()
                 }
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 {
                     false
                 }
@@ -972,51 +1088,6 @@ fn shader_opt_wide(value: Option<&str>) -> bool {
         None => v.parse().ok(),
     });
     bits.is_some_and(|b: u32| b & 64 != 0)
-}
-
-/// Consecutive hand-overs across the 32-lane halves of a console wave share one group barrier
-/// (`winmac_shader::emit::Options::halves_coalesce`, after the srt54558 MacBox GDK fork's
-/// `MACBOX_HALVES_COALESCE`): `WINMAC_HALVES_COALESCE=1`. Off by default. It changes the translations
-/// of wave64 programs with hand-overs, so the first run with it translates them again.
-pub(crate) fn halves_coalesce() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = setting(std::env::var("WINMAC_HALVES_COALESCE").ok().as_deref(), false);
-        if on {
-            tracing::info!("WINMAC_HALVES_COALESCE=1: consecutive hand-overs across 32-lane halves share one group barrier");
-        }
-        on
-    })
-}
-
-/// Compute loops whose back edges jump back untested get their iteration limit tested at an exit
-/// branch they have (`winmac_shader::emit::Options::limit_exits`, after VIctory Bogdy PR #157):
-/// `WINMAC_LIMIT_EXITS=1`. Off by default. It changes the translations of such compute programs, so
-/// the first run with it translates them again.
-pub(crate) fn limit_exits() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = setting(std::env::var("WINMAC_LIMIT_EXITS").ok().as_deref(), false);
-        if on {
-            tracing::info!("WINMAC_LIMIT_EXITS=1: compute loops test their iteration limit at an exit branch");
-        }
-        on
-    })
-}
-
-/// The console's 16-bit float arithmetic as native half operations where it rounds to nearest even
-/// (`winmac_shader::emit::Options::native_f16`, after VIctory Bogdy PR #154): `WINMAC_NATIVE_F16=1`.
-/// Off by default. It changes the translations of programs with 16-bit float math, so the first run
-/// with it translates them again.
-pub(crate) fn native_f16() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = setting(std::env::var("WINMAC_NATIVE_F16").ok().as_deref(), false);
-        if on {
-            tracing::info!("WINMAC_NATIVE_F16=1: 16-bit float math as native half operations");
-        }
-        on
-    })
 }
 
 /// The clean-up passes over each translated module
@@ -1106,6 +1177,19 @@ pub(crate) fn f16_host() -> bool {
         let on = setting(std::env::var("WINMAC_F16_HOST").ok().as_deref(), false);
         if on {
             tracing::info!("WINMAC_F16_HOST=1: 16-bit float results go through the host's conversion, fused f16 multiply-adds through an f32 multiply-add");
+        }
+        on
+    })
+}
+
+/// Explicit opt-in for verified Metal Shader Converter / GPU pairs. A DXIL
+/// half cast is distinct from the legacy, potentially truncating conversion.
+pub(crate) fn native_f16_rne() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WINMAC_METAL_F16_RNE").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("WINMAC_METAL_F16_RNE=1: native half narrowing for nearest-even results");
         }
         on
     })
@@ -1233,7 +1317,7 @@ pub(crate) fn census_batch() -> bool {
 /// sRGB partner (`crate::resource::castable_metal`):
 /// Metal views block-compressed memory only in its own compression and
 /// aborts the process (SIGABRT `0x80000101`) on a view in another; Series
-/// 1.0.2.1 reuses BC5 memory as BC7 in the world. Such memory then gets its
+/// A title can reuse BC5 memory as BC7. Such memory then gets its
 /// own host texture, as on hosts that refuse castable lists, and a copy that
 /// asked for a same-family cast (BC5 UNORM as SNORM) no longer finds it in the
 /// list. Only with `WINMAC_METAL_BC_CASTS=1` and under Wine (`wine`, asked
@@ -2403,10 +2487,10 @@ pub(crate) mod tests {
         assert_eq!(uav_size(Some("0")), (false, vec![]));
         assert_eq!(uav_size(Some("1")), (true, vec![]));
         assert_eq!(uav_size(Some("yes")), (false, vec![]));
-        let two = vec!["07f451a14b13fecb".to_owned(), "11eeb27c2d15980d".to_owned()];
-        assert_eq!(uav_size(Some("07F451A14B13FECB, 11eeb27c2d15980d")), (false, two));
+        let two = vec!["0123456789abcdef".to_owned(), "fedcba9876543210".to_owned()];
+        assert_eq!(uav_size(Some("0123456789ABCDEF, fedcba9876543210")), (false, two));
         // A list with a wrong entry is no list: nothing is turned on.
-        assert_eq!(uav_size(Some("07f451a14b13fecb,1")), (false, vec![]));
+        assert_eq!(uav_size(Some("0123456789abcdef,1")), (false, vec![]));
     }
 
     #[test]
@@ -2415,10 +2499,10 @@ pub(crate) mod tests {
         assert_eq!(whole_wave_lds(Some("")), None);
         assert_eq!(whole_wave_lds(Some(" ")), None);
         assert_eq!(whole_wave_lds(Some("0")), Some(vec![]));
-        let two = vec!["03e3e26783a5799b".to_owned(), "fd8393c7f4e0e3da".to_owned()];
-        assert_eq!(whole_wave_lds(Some("03E3E26783A5799B, fd8393c7f4e0e3da")), Some(two));
+        let two = vec!["0011223344556677".to_owned(), "8899aabbccddeeff".to_owned()];
+        assert_eq!(whole_wave_lds(Some("0011223344556677, 8899AABBCCDDEEFF")), Some(two));
         // A list with a wrong entry is no list: every program, as unset.
-        assert_eq!(whole_wave_lds(Some("03e3e26783a5799b,1")), None);
+        assert_eq!(whole_wave_lds(Some("0011223344556677,1")), None);
     }
 
     #[test]

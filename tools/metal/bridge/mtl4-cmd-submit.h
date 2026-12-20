@@ -494,6 +494,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 #define M4_END_CE4() do { \
     if (ce4) { \
         if ((ce4_bar_disp | ce4_bar_blit | ce4_bar_accel) && profile_cpu) atomic_fetch_add(&bar_skipped, 1); \
+        if (profile_cpu) m4_run_flush(3); \
         [ce4 updateFence:mtl4_fence afterEncoderStages:M4_CE_ALL3]; \
         [ce4 endEncoding]; \
         ce4 = nil; \
@@ -538,6 +539,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     if (!ok) break; \
     MTLStages _x = ce4_stages_dirty & (MTLStageBlit | MTLStageAccelerationStructure); \
     MTLStages _w = ce4_bar_disp | _x; \
+    if (profile_cpu) { \
+        if (ce4_bar_disp & MTLStageDispatch) m4_run_flush(0); \
+        else if (_x) m4_run_flush(2); \
+        m4_run++; \
+    } \
     if (_w) { \
         MTL4VisibilityOptions _v = (_x || ce4_vis_disp) ? MTL4VisibilityOptionDevice : MTL4VisibilityOptionNone; \
         [ce4 barrierAfterEncoderStages:_w \
@@ -727,6 +733,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                    beforeEncoderStages:MTLStageDispatch
                                      visibilityOptions:MTL4VisibilityOptionDevice];
                         if (profile_cpu && serial_compute != 1) atomic_fetch_add(&bar_auto, 1);
+                        if (profile_cpu) { m4_run--; m4_run_flush(1); m4_run = 1; }
                         compute_dirty = 0;
                     }
                 }
@@ -793,6 +800,18 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (bflags & 32ULL) a_ce |= MTLStageBlit;
                 if (bflags & 64ULL) a_ce |= MTLStageAccelerationStructure;
                 int vis_dev = (bflags & (1ULL << 8)) ? 1 : 0;
+                // WINMAC_METAL_DROP_TITLE_BARRIERS=1: a measuring switch, never a default. The title's
+                // dispatch-to-dispatch barriers are left out (blit and structure ones stay), to see how much GPU
+                // time its barriers cost at most. The picture is expected to break.
+                {
+                    static int drop_tb = -1;
+                    if (drop_tb < 0) {
+                        const char *e = getenv("WINMAC_METAL_DROP_TITLE_BARRIERS");
+                        drop_tb = e && strcmp(e, "0") != 0;
+                        if (drop_tb) fprintf(stderr, "winmac_metal: WINMAC_METAL_DROP_TITLE_BARRIERS: the title's dispatch-to-dispatch barriers are left out (measuring only)\n");
+                    }
+                    if (drop_tb && (a_ce & MTLStageDispatch)) b_ce &= ~MTLStageDispatch;
+                }
                 if (ce4) {
                     if (a_ce & MTLStageDispatch) ind_c_saw_barrier = 1;
                     MTLStages bar_stages = ce4_stages_dirty & b_ce;

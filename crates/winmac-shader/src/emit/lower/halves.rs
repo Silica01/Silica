@@ -121,9 +121,6 @@ impl Lower<'_> {
     /// [`Shader::wave_size`]-aligned ids from its first lane (see
     /// [`Lower::thread_id`]); made once, in the entry block.
     pub(super) fn relabelled_flat(&mut self) -> V {
-        if self.paired {
-            return self.paired_console_flat();
-        }
         if let Some(f) = self.relabelled {
             return f;
         }
@@ -160,9 +157,6 @@ impl Lower<'_> {
     /// This lane's index in its console wave: the host lane, or in halves
     /// the host lane in the half the host wave holds.
     pub(super) fn console_lane(&mut self) -> V {
-        if self.paired {
-            return self.paired_console_lane();
-        }
         if !self.halves {
             return self.lane_index();
         }
@@ -397,6 +391,9 @@ impl Lower<'_> {
         if self.halves && !self.x.halves_local.reads {
             Err(what)
         } else {
+            if self.halves {
+                crate::emit::note_half_read(what);
+            }
             Ok(())
         }
     }
@@ -569,7 +566,15 @@ fn wave_tid(x: &Parts) -> Option<Value> {
 /// them (a branch on alike values does not). The analysis runs to a fixed
 /// point from nothing, so a loop-carried value that needs itself to be
 /// alike never is.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
+    lane_uniform_with(x, None)
+}
+
+pub(super) fn lane_uniform_with(
+    x: &Parts,
+    lockstep: Option<&super::super::lockstep::Plan>,
+) -> HashSet<Value> {
     let (p, st) = (x.p, x.st);
     let wave_tid = wave_tid(x);
     let regions = branch_regions(st);
@@ -596,7 +601,9 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
                     let LaneExit::Branch { when, .. } = st.exits[*d] else {
                         continue;
                     };
-                    if alike_bool(&same, when) {
+                    if lockstep.is_some_and(|l| l.branches.contains_key(d))
+                        || alike_bool(&same, when)
+                    {
                         continue;
                     }
                     for (b, r) in region.iter().enumerate() {

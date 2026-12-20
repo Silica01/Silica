@@ -122,6 +122,8 @@ use super::*;
 /// default): the translation is what it was without them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Mac {
+    /// Native Metal with 32-lane host waves.
+    pub native_metal: bool,
     /// Pixel programs that ask for the depth test before the shader get
     /// the early depth-stencil flag (`emit::Options::early_depth`; the
     /// module notes).
@@ -166,8 +168,7 @@ pub(crate) struct Mac {
     /// compiler's code adds 1 to the descriptor's "size - 1" fields, so a
     /// size of 0 reads as 65,536 x 65,536: the title's 35 programs that
     /// compute with such a size divide by it or test coordinates against
-    /// it (first seen in its shadow min/max program,
-    /// `07f451a14b13fecb`).
+    /// it (first seen in a shadow min/max program).
     pub uav_level0: bool,
     /// `emit::Options::min_gather_samples`.
     pub min_gather: bool,
@@ -200,6 +201,15 @@ pub(crate) struct Mac {
     /// where the host rounds to nearest even and keeps f16 denormals, but
     /// for a fused multiply-add whose f32 sum lands on an f16 midpoint.
     pub f16_host: bool,
+    /// The backend guarantees native float-to-half RNE with gradual underflow.
+    /// Only known nearest-even sites are eligible. Takes precedence over f16_host.
+    pub native_f16_rne: bool,
+    /// Native binary16 arithmetic ([`super::native16`],
+    /// `emit::Options::native_f16`).
+    pub native_f16: bool,
+    /// Shorter exact f16 roundings ([`super::f16_lean`],
+    /// `emit::Options::f16_lean`).
+    pub f16_lean: bool,
     /// Quad permutations that are a swap, a broadcast or the identity as
     /// one quad operation or none ([`super::quad_swap`],
     /// `emit::Options::quad_swap`). Exact.
@@ -214,7 +224,9 @@ pub(crate) struct Mac {
     /// `emit::Options::bvh_branch`): 0 both tests on every lane, as before;
     /// 1 each test in a branch on the node's kind;
     /// 2 that, with a box node's bounds decoded on a branch per layout and
-    /// instance and procedural nodes tested by neither. Same results.
+    /// instance and procedural nodes tested by neither.
+    /// 3 adds compact handling of parallel rays in box tests.
+    /// 4 reads a box tail only through its own page.
     pub bvh_branch: u8,
     /// A descriptor's dwords that the program only reads as numbers come
     /// from the descriptor's own source rather than stopping the program
@@ -235,11 +247,6 @@ pub(crate) struct Mac {
     /// constant offset, is the host's frame time ([`Lower::frame_seconds`],
     /// `emit::Options::frame_seconds_at`).
     pub frame_seconds_at: Option<u32>,
-    /// A compute program's groups take turns by frame ([`Lower::half_rate`],
-    /// `emit::Options::half_rate`; 2: every group ends).
-    pub half_rate: u8,
-    /// Not exact float rules for this program (`emit::Options::loose_math`).
-    pub loose_math: bool,
     /// In halves, three inputs that differ between lanes are not taken as
     /// one value per console wave ([`super::halves::lane_uniform`],
     /// `emit::Options::halves_uniform_strict`).
@@ -254,14 +261,6 @@ pub(crate) struct Mac {
     /// that cannot change it, a legacy multiply without the zero tests
     /// ([`super::fast_math`], `emit::Options::fast_math`).
     pub fast_math: bool,
-    /// A compute loop whose back edges jump back untested gets its iteration limit tested in an exit
-    /// branch it has before them, instead of a way out of the program at each back edge
-    /// ([`Lower::place_limit_exits`], `emit::Options::limit_exits`; after VIctory Bogdy PR #157).
-    pub limit_exits: bool,
-    /// The console's 16-bit float adds, multiplies, fused multiply-adds, minima and maxima (and
-    /// their packed forms) as the host's own half operations where MODE rounds 16-bit results to
-    /// nearest even (`emit::Options::native_f16`; after VIctory Bogdy PR #154).
-    pub native_f16: bool,
     /// With [`Mac::whole_wave`]: a first-lane read under a narrowed EXEC
     /// is handed over at one barrier, each half's ballot and its own first
     /// lane's value together, instead of the ballot and then the lane
@@ -279,19 +278,18 @@ pub(crate) struct Mac {
     /// value clamped, a converted integer, a constant ([`super::fast_math`],
     /// "Values known flushed"; `emit::Options::fast_flush`).
     pub fast_flush: bool,
-    /// With [`Mac::fast_flush`]: the results of operations the host flushes
-    /// itself count as flushed ([`super::fast_math`], "Values the host
-    /// flushed"; `emit::Options::host_flush`).
-    pub host_flush: bool,
-    /// Shorter exact f16 roundings ([`super::f16_lean`],
-    /// `emit::Options::f16_lean`).
-    pub f16_lean: bool,
-    /// Lane booleans computed once where their atoms are all defined
-    /// (`Lower::boolean`; `emit::Options::bool_hoist`).
-    pub bool_hoist: bool,
-    /// Root-addressed descriptors made in the block that reads them, not in
-    /// the entry block (`Lower::handle`; `emit::Options::handle_local`).
-    pub handle_local: bool,
+    /// Lower float min/max/med3 directly to DXIL `FMin`/`FMax` without
+    /// bitcast denormal flushes or signed-zero ordering
+    /// (`emit::Options::fast_minmax`, `WINMAC_FAST_MINMAX=1`).
+    pub fast_minmax: bool,
+    /// Lower `v_mul_legacy_f32`, `v_mad_legacy_f32`, and `v_mac_legacy_f32`
+    /// directly to plain `fmul`/`FMad` without the D3D9 `0 * Inf/NaN = 0`
+    /// exponent-bit guard (`emit::Options::fast_legacy_mul`, `WINMAC_FAST_LEGACY_MUL=1`).
+    pub fast_legacy_mul: bool,
+    /// Emit LLVM 3.7 fast-math flags (`UnsafeAlgebra | NoSignedZeros | AllowReciprocal`)
+    /// on floating-point DXIL binary ops (`emit::Options::dxil_fast_math`, `WINMAC_DXIL_FAST_MATH=1`).
+    pub dxil_fast_math: bool,
+    pub reflection_limit: Option<u32>,
     /// With [`Parts::view_marks`](super::Parts): image reads of texture
     /// views taken from the heap set no read marks
     /// (`emit::Options::no_read_marks`; the module notes, "Read marks").
@@ -597,63 +595,5 @@ impl Lower<'_> {
             m = self.binary(36, m, x);
         }
         m
-    }
-}
-
-impl Lower<'_> {
-    /// Mac (`emit::Options::half_rate`, `WINMAC_HALF_RATE`): in the entry
-    /// block, a group whose `(x + y + z + frame)` is odd branches to the
-    /// program's end (`abort_block`) before any of the console's code; the
-    /// rest go on in a block of their own, which takes the first IR block's
-    /// place. The whole group leaves together, so no barrier waits for it.
-    /// Returns the block the program goes on in, or `None` when the
-    /// setting is off or the first IR block is a loop header (its count
-    /// phi is in the entry block).
-    pub(super) fn half_rate(&mut self, first_is_header: bool) -> Option<usize> {
-        if self.x.mac.half_rate == 0 || first_is_header || self.s.pixel || self.s.mesh.is_some() {
-            return None;
-        }
-        let entry = self.cur;
-        let mut sum = None;
-        for c in 0..3 {
-            let Val::I32(g) = self.compute_id("groupId.i32", 94, c) else {
-                return None;
-            };
-            sum = Some(match sum {
-                None => g,
-                Some(s) => self.s.m.bin(entry, Bin::Add, s, g),
-            });
-        }
-        let free = self
-            .x
-            .native
-            .layout
-            .iter()
-            .map(|rp| u32::from(rp.user_data) + rp.sgprs)
-            .max()
-            .unwrap_or(0);
-        let frame = self.user_at(UserData {
-            index: free + 4,
-            slot: 0,
-            root: RootType::Other(super::super::USER_FRAME_INDEX),
-            dword: 0,
-        });
-        let sum = self.s.m.bin(entry, Bin::Add, sum?, frame);
-        let one = self.s.m.i32(1);
-        let odd = self.s.m.bin(entry, Bin::And, sum, one);
-        let skip = if self.x.mac.half_rate == 2 {
-            // Every group: a test the compiler cannot fold (the frame
-            // number never reaches 2^32 - 1), so the code stays.
-            let never = self.s.m.i32(u32::MAX);
-            self.s.m.cmp(entry, pred::NE, frame, never)
-        } else {
-            self.s.m.cmp(entry, pred::EQ, odd, one)
-        };
-        let end = self.abort_block();
-        let go = self.s.m.new_block();
-        self.s.m.terminate(entry, Term::CondBr(skip, end, go));
-        self.cur = go;
-        self.level = go;
-        Some(go)
     }
 }

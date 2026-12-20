@@ -432,6 +432,21 @@ static _Atomic u64 gap_busy_ns, gap_idle_ns, gap_big_ns, gap_big_n, gap_cbs;
 static _Atomic u64 bar_sent, bar_skipped, disp_n;
 // Barriers the bridge sent of itself at a change of pipeline (WINMAC_METAL_SERIAL_COMPUTE=pipeline or direct).
 static _Atomic u64 bar_auto;
+// WINMAC_METAL_CPU_TIMES (Metal 4 path): compute runs, the dispatches between two dispatch-to-dispatch barriers (or the
+// encoder's end), by length 1, 2, 3-4, 5-8, 9-16, 17-32, 33+; their dispatches; and what ended them: the title's barrier,
+// the bridge's own at a change of pipeline, a blit or structure build before the next dispatch, the encoder's end.
+static _Atomic u64 m4_runs[7], m4_run_disp[7], m4_run_end[4];
+static _Thread_local unsigned m4_run;
+static inline void m4_run_flush(int why)
+{
+    unsigned r = m4_run;
+    if (!r) return;
+    int b = r == 1 ? 0 : r == 2 ? 1 : r <= 4 ? 2 : r <= 8 ? 3 : r <= 16 ? 4 : r <= 32 ? 5 : 6;
+    atomic_fetch_add(&m4_runs[b], 1);
+    atomic_fetch_add(&m4_run_disp[b], r);
+    atomic_fetch_add(&m4_run_end[why], 1);
+    m4_run = 0;
+}
 // Indirect compute dispatches run from the title's own arguments (WINMAC_METAL_DIRECT_INDIRECT_COMPUTE), those run from
 // clamped copies, the clamp dispatches made for them, and the encoders ended for a direct one (`=2`).
 static _Atomic u64 ind_direct, ind_clamped, ind_clamp_batches, ind_direct_splits;
@@ -10244,6 +10259,16 @@ static void ct_note(int i, u64 ns)
                   atomic_exchange(&rs_ns[3], 0) / 1000000, atomic_exchange(&rs_n[3], 0));
     n += snprintf(line + n, sizeof line - n, " | dispatches %llu barriers sent %llu skipped %llu at a pipeline change %llu",
                   atomic_exchange(&disp_n, 0), atomic_exchange(&bar_sent, 0), atomic_exchange(&bar_skipped, 0), atomic_exchange(&bar_auto, 0));
+    if (atomic_load(&m4_runs[0]) | atomic_load(&m4_runs[1]) | atomic_load(&m4_runs[2]) | atomic_load(&m4_runs[3])) {
+        static const char *rn[7] = { "1", "2", "3-4", "5-8", "9-16", "17-32", "33+" };
+        n += snprintf(line + n, sizeof line - n, " | compute runs (dispatches between barriers):");
+        for (int k = 0; k < 7; k++)
+            n += snprintf(line + n, sizeof line - n, " %s:%llu/%llu", rn[k],
+                          atomic_exchange(&m4_runs[k], 0), atomic_exchange(&m4_run_disp[k], 0));
+        n += snprintf(line + n, sizeof line - n, " ended by title barrier %llu, pipeline change %llu, blit/build %llu, encoder end %llu",
+                      atomic_exchange(&m4_run_end[0], 0), atomic_exchange(&m4_run_end[1], 0),
+                      atomic_exchange(&m4_run_end[2], 0), atomic_exchange(&m4_run_end[3], 0));
+    }
     n += snprintf(line + n, sizeof line - n, " | indirect dispatches: direct %llu clamped %llu in %llu clamp batches, %llu encoders ended for a direct one",
                   atomic_exchange(&ind_direct, 0), atomic_exchange(&ind_clamped, 0), atomic_exchange(&ind_clamp_batches, 0), atomic_exchange(&ind_direct_splits, 0));
     n += snprintf(line + n, sizeof line - n, " | encoders: compute %llu blit %llu (copy %llu fill %llu upload %llu copytex %llu download %llu clearuav %llu)",

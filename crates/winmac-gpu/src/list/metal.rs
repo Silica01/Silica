@@ -381,6 +381,8 @@ pub(crate) struct Recording {
     pipeline: usize,
     /// Graphics (0) and compute (1) root arguments.
     roots: [Vec<Root>; 2],
+    /// `WINMAC_METAL_BARRIER_AUDIT`: the barrier whose window is open and what the dispatches since reached.
+    audit: crate::barrier_audit::ListAudit,
     /// The view and sampler heaps.
     heaps: [usize; 2],
     /// Cached `(start, end, step, twin)` for bound `[view, sampler]` heaps.
@@ -549,6 +551,27 @@ pub(crate) fn segments(this: This) -> Vec<Arc<Segment>> {
     // SAFETY: the queue passes lists the title submits; reads only `published`.
     let list = unsafe { &*this.cast::<List>() };
     list.metal.segments()
+}
+
+impl Recording {
+    /// `WINMAC_METAL_BARRIER_AUDIT`: a compute dispatch of the program in `stages` with the bound roots.
+    fn audit_dispatch(&mut self, stages: &[(Arc<crate::pipeline::Shader>, winmac_shader::emit::root::Visibility)]) {
+        let prog = stages.first().and_then(|(s, _)| {
+            crate::barrier_audit::program(&s.hash).or_else(|| {
+                s.translated().map(|t| crate::barrier_audit::note_program(&s.hash, &t.used, t.host.memory, t.host.heap))
+            })
+        });
+        let roots = &self.roots[1];
+        let table = |slot: u8| match roots.get(usize::from(slot)) {
+            Some(Root::Table(a)) => Some(*a),
+            _ => None,
+        };
+        let view = |slot: u8| match roots.get(usize::from(slot)) {
+            Some(Root::View(a)) => Some(*a),
+            _ => None,
+        };
+        self.audit.dispatch(prog.as_deref(), table, view);
+    }
 }
 
 impl Recording {
@@ -1068,6 +1091,10 @@ impl Recording {
                                 _ => None,
                             };
                             let Some((header, array, kept)) = crate::metal::rt::traced(title, s_k) else { return false };
+                            // `WINMAC_RAY_QUERIES=1`: said once a program, at its first dispatch that traces.
+                            if positions.is_none() && crate::mac_switches::ray_queries() {
+                                crate::metal::rt::query_bound(&shader.hash, slot, dword, title.is_some());
+                            }
                             self.current.structures.extend(kept);
                             Some(if positions.is_some() { array } else { header })
                         }
@@ -1322,8 +1349,6 @@ impl Recording {
             }
             // mac: the host's frame time, as f32 bits (`crate::exposure_rate`).
             (_, RootType::Other(winmac_shader::emit::USER_FRAME_SECONDS)) => crate::exposure_rate::step_bits(),
-            // mac: the frame's number (`WINMAC_HALF_RATE`).
-            (_, RootType::Other(winmac_shader::emit::USER_FRAME_INDEX)) => crate::queue::presented() as u32,
             // A replacement shader's host-computed words, by the reference numbering
             // (`crate::shader_replace::REPLACE_TAG`): the first group of a dispatch in parts, 0.
             (_, RootType::Other(kind)) if crate::shader_replace::host_word(kind).is_some() => {
@@ -1946,6 +1971,9 @@ fn list_uploads(this: This) -> Vec<Arc<super::Upload>> {
 extern "system" fn close(this: This) -> crate::object::HRESULT {
     let uploads = list_uploads(this);
     let done = with_state(this, |r| {
+        if crate::barrier_audit::on() {
+            r.audit.close();
+        }
         r.close_with(uploads);
         r.done.clone()
     });
@@ -2495,6 +2523,9 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         else {
             return;
         };
+        if crate::barrier_audit::on() {
+            r.audit_dispatch(&p.stages);
+        }
         r.flush_pending_clears("dispatch_with");
         r.end_pass();
         r.thread_counts = threads;
@@ -2990,8 +3021,71 @@ unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2]
     Ok((textures, records, need_barrier, scope))
 }
 
+/// `WINMAC_METAL_BARRIER_AUDIT`: the resources `groups` name in records that order dispatches after dispatches,
+/// and whether the barrier waits for dispatches at all. `None` for a call that may be about anything.
+///
+/// # Safety
+/// As [`group_textures`].
+unsafe fn audit_named(groups: &[BarrierGroup]) -> Option<(Vec<crate::barrier_audit::Named>, bool)> {
+    use crate::barrier_audit::Named;
+    let mut named = Vec::new();
+    let mut drains = false;
+    for g in groups {
+        let (len, at, buffer) = match g.kind {
+            GROUP_TEXTURE => (TEXTURE_RECORD.0, TEXTURE_RECORD.1, false),
+            GROUP_BUFFER => (BUFFER_RECORD.0, BUFFER_RECORD.1, true),
+            _ => return None,
+        };
+        if g.count == 0 {
+            continue;
+        }
+        if g.records.is_null() || g.count > RECORDS_READ {
+            return None;
+        }
+        for i in 0..g.count as usize {
+            // SAFETY: as in `group_textures`.
+            let base = unsafe { g.records.add(i * len) };
+            let resource = unsafe { base.add(at).cast::<This>().read_unaligned() };
+            if resource.is_null() {
+                return None;
+            }
+            let word = |k: usize| unsafe { base.add(k * 4).cast::<u32>().read_unaligned() };
+            let (sb, sa, ab, aa) = (word(0), word(1), word(2), word(3));
+            if enhanced_record_is_noop(sb, sa, ab, aa) {
+                continue;
+            }
+            let bs = sync_to_scope(sb) & access_to_scope(ab);
+            let as_ = sync_to_scope(sa) & access_to_scope(aa);
+            if bs & SCOPE_DISPATCH != 0 && as_ != 0 {
+                drains = true;
+            }
+            if bs & SCOPE_DISPATCH != 0 && as_ & SCOPE_DISPATCH != 0 {
+                named.push(if buffer {
+                    match crate::resource::buffer_bytes(resource) {
+                        Some((p, n)) => Named::Buffer(resource as usize, p as u64, n),
+                        None => Named::Buffer(resource as usize, 0, u64::MAX),
+                    }
+                } else {
+                    Named::Texture(resource as usize)
+                });
+            }
+        }
+    }
+    Some((named, drains))
+}
+
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     GROUP_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    if crate::barrier_audit::on() {
+        let read = (count != 0 && count <= GROUPS_READ && !groups.is_null())
+            // SAFETY: the title passes `count` groups, each with its records.
+            .then(|| unsafe { audit_named(std::slice::from_raw_parts(groups.cast::<BarrierGroup>(), count as usize)) })
+            .flatten();
+        with_state(this, |r| match read {
+            Some((named, drains)) => r.audit.barrier((!named.is_empty()).then_some(named), drains, false),
+            None => r.audit.barrier(None, true, true),
+        });
+    }
     if !barrier_groups_read() || count == 0 || count > GROUPS_READ || groups.is_null() {
         barrier(this, 0, std::ptr::null());
         return;
@@ -3463,6 +3557,11 @@ impl Recording {
 extern "system" fn execute_indirect(this: This, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) {
     super::count_draw();
     with(this, |r| {
+        if crate::barrier_audit::on()
+            && let Some(p) = crate::pipeline::metal_pipeline(r.pipeline as This).filter(|p| p.compute)
+        {
+            r.audit_dispatch(&p.stages);
+        }
         let _ = r.indirect(signature, max, records, offset, count, count_offset);
     });
 }

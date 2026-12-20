@@ -324,12 +324,22 @@ pub(crate) fn names(hash: &str) -> bool {
     on() && ReplacementHash::parse(hash).is_some_and(|h| chosen().contains(&h))
 }
 
-/// Whether compute program `hash` walks the console's ray-tracing structures: the folder has a
-/// replacement for it that traces (a `.views` file: there is one for each of the title's
-/// programs with a node test). Whatever the switch names; false without the folder.
+/// Whether compute program `hash` walks the console's ray-tracing structures: its code has a node test
+/// ([`note_walks`], said as it is translated), or the folder has a replacement for it that traces (a
+/// `.views` file). Whatever the switch names, and with no folder.
 pub(crate) fn walks(hash: &str) -> bool {
+    if WALKS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(hash)) {
+        return true;
+    }
     let Some(hash) = ReplacementHash::parse(hash) else { return false };
     files().is_some_and(|f| f.get(&(hash, "compute")).is_some_and(|file| !file.views.is_empty() || file.heap))
+}
+
+static WALKS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+/// Compute program `hash` has a node test in its console code (`crate::pipeline::tests_nodes`): for [`walks`].
+pub(crate) fn note_walks(hash: &str) {
+    WALKS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(hash.to_owned());
 }
 
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
@@ -852,7 +862,8 @@ pub(crate) enum Positions {
 }
 
 /// [`Positions`] of root UAV `slot` of `host`; `None` for a program with no structure view
-/// (only a replacement has one) and for any other slot.
+/// (a replacement has one, and a translation with its walks as host ray queries, which declares
+/// these as a replacement does: `winmac_shader::emit::queries::SLOT_POOL`) and for any other slot.
 pub(crate) fn positions_view(host: &HostShader, slot: u8) -> Option<Positions> {
     let traces = host.user_data.iter().any(|u| matches!(u.root, RootType::Other(kind) if kind.wrapping_sub(USER_RTAS) < u32::from(RTAS_VIEWS)));
     if !traces || !host.root_uavs.contains(&slot) {
@@ -965,7 +976,17 @@ pub fn apply(hash: &str, stage: &str, host: &HostShader) -> Option<(HostShader, 
 /// the file cannot take the translation's place.
 fn replaced(host: &HostShader, file: &File, layout_words: Option<u32>) -> Result<HostShader, String> {
     let structures = crate::mac_switches::metal_rt();
-    replaced_with(host, file, layout_words, structures, structures && crate::metal::rt::positions_on())
+    #[cfg(windows)]
+    let positions = structures && crate::metal::rt::positions_on();
+    #[cfg(target_os = "macos")]
+    let positions = structures
+        && std::env::var("WINMAC_METAL_RT_POSITIONS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .is_some_and(|mb| (1..=4095).contains(&mb));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let positions = false;
+    replaced_with(host, file, layout_words, structures, positions)
 }
 
 /// [`replaced`], with whether Metal structures are built (`WINMAC_METAL_RT=1`). A replacement
@@ -1096,7 +1117,7 @@ pub(crate) fn lists() -> Option<(u64, u64)> {
 /// For the Metal tests (`crate::metal::tests`): the translation `host` of a compute program with
 /// the container `bytes` in its code's place, checked and given its interface as [`apply`] does
 /// with a file of the folder.
-#[cfg(all(test, windows))]
+#[cfg(all(test, winmac_dxc_metal))]
 pub(crate) fn replaced_for_test(host: &HostShader, bytes: &[u8], layout_words: Option<u32>) -> Result<HostShader, String> {
     let bindings = checked(bytes, ShaderKind::Compute, "compute")?;
     let file = File {
@@ -1112,7 +1133,7 @@ pub(crate) fn replaced_for_test(host: &HostShader, bytes: &[u8], layout_words: O
 
 /// [`replaced_for_test`] for a container that traces: with the structure views `views` declares (a
 /// `.views` file's text), as where Metal structures are built.
-#[cfg(all(test, windows))]
+#[cfg(all(test, winmac_dxc_metal))]
 pub(crate) fn replaced_with_views_for_test(host: &HostShader, bytes: &[u8], layout_words: Option<u32>, views: &str) -> Result<HostShader, String> {
     let bindings = checked(bytes, ShaderKind::Compute, "compute")?;
     let (views, heap) = views_in(views)?;
@@ -1183,7 +1204,7 @@ pub(crate) fn standalone_for_test(path: &Path) -> Result<(HostShader, &'static s
 #[test]
 fn a_folder_of_sources_or_of_nothing_is_warned_about_and_a_usable_one_is_not() {
     let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
-    let sources = names(&["002e93a6cc2aa355.compute.hlsl", "002e93a6cc2aa355.compute.views"]);
+    let sources = names(&["a000000000000001.compute.hlsl", "a000000000000001.compute.views"]);
     assert!(nothing_usable(0, &sources).is_some_and(|w| w.contains("1 HLSL sources") && w.contains("target\\shader-replace")));
     assert!(nothing_usable(0, &names(&[])).is_some_and(|w| w.contains("no usable replacement in the folder")));
     assert_eq!(nothing_usable(85, &sources), None);
@@ -1196,7 +1217,7 @@ fn a_folder_of_sources_or_of_nothing_is_warned_about_and_a_usable_one_is_not() {
 fn a_folder_of_hlsl_sources_reads_as_nothing_usable_and_its_names_give_the_hint() {
     let dir = std::env::temp_dir().join(format!("winmac-shader-replace-sources-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    for name in ["002e93a6cc2aa355.compute.hlsl", "02737aba304c298a.compute.HLSL", "002e93a6cc2aa355.compute.views"] {
+    for name in ["a000000000000001.compute.hlsl", "a000000000000002.compute.HLSL", "a000000000000001.compute.views"] {
         std::fs::write(dir.join(name), b"// source, not a container").unwrap();
     }
     let files = read(&dir).expect("a readable folder");
@@ -1246,13 +1267,13 @@ mod tests {
     #[test]
     fn replacement_hash_uses_inline_u64_and_preserves_filename_format() {
         assert_eq!(std::mem::size_of::<ReplacementHash>(), std::mem::size_of::<u64>());
-        let hash = ReplacementHash::parse("191ecaed66eea3b1").unwrap();
-        assert_eq!(hash.0, 0x191ecaed66eea3b1);
+        let hash = ReplacementHash::parse("a000000000000003").unwrap();
+        assert_eq!(hash.0, 0xa000000000000003);
 
         assert!(ReplacementHash::parse("191ECAED66EEA3B1").is_none());
         assert!(ReplacementHash::parse("191ecaed66eea3").is_none());
         assert!(ReplacementHash::parse("191ecaed66eea3bZ").is_none());
-        let (parsed, stage, _) = key("191ecaed66eea3b1.compute.dxil", ".dxil").unwrap();
+        let (parsed, stage, _) = key("a000000000000003.compute.dxil", ".dxil").unwrap();
         assert_eq!(ReplacementHash::parse(&parsed), Some(hash));
         assert_eq!(stage, "compute");
         assert!(key("191ECAED66EEA3B1.compute.dxil", ".dxil").is_none());
@@ -1262,10 +1283,10 @@ mod tests {
     #[test]
     fn the_switch_names_programs_by_their_hashes_and_says_which_names_are_not() {
         let hash = |h| ReplacementHash::parse(h).unwrap();
-        assert_eq!(chosen_in("a1bf269d5b19f025"), (vec![hash("a1bf269d5b19f025")], vec![]));
+        assert_eq!(chosen_in("a000000000000004"), (vec![hash("a000000000000004")], vec![]));
         assert_eq!(
-            chosen_in(" a1bf269d5b19f025, 1aa247ed3653b616 ,a1bf269d5b19f025,"),
-            (vec![hash("a1bf269d5b19f025"), hash("1aa247ed3653b616")], vec![])
+            chosen_in(" a000000000000004, a000000000000005 ,a000000000000004,"),
+            (vec![hash("a000000000000004"), hash("a000000000000005")], vec![])
         );
         assert_eq!(chosen_in("all,A1BF269D5B19F025"), (vec![], vec!["all".to_owned(), "A1BF269D5B19F025".to_owned()]));
         for off in ["", " ", "0", "off", "None"] {
@@ -1340,7 +1361,7 @@ mod tests {
     // Mac: the interface a replacement binds through, made from this port's translation.
     #[test]
     fn a_replaced_compute_program_gets_the_replacements_lists_and_its_first_group_after_the_layouts_words() {
-        // CS_SortRayTiles as this port translates it: two tables, at dwords 4 and 5.
+        // The title's ray tile sort as this port translates it: two tables, at dwords 4 and 5.
         let host = translation(HwStage::Cs, vec![table(4, 0), table(5, 1)]);
         let f = file(vec![binding(2, USER_DATA_SPACE, 0), binding(4, ROOT_CBV_SPACE, 252), binding(4, ROOT_CBV_SPACE, 253)]);
         let with = replaced(&host, &f, Some(6)).expect("it binds what the host declares");
@@ -1439,7 +1460,7 @@ mod env_tests {
         for v in ["0", "off", "none", "OFF", "Off", " None ", "0 "] {
             assert!(off_value(v), "{v:?} turns the replacements off");
         }
-        for v in ["1", r"D:\shaders", "offline", "a1bf269d5b19f025"] {
+        for v in ["1", r"D:\shaders", "offline", "a000000000000004"] {
             assert!(!off_value(v), "{v:?} is not an off value");
         }
     }

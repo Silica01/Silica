@@ -20,9 +20,8 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
-    Float,
-    /// IEEE half (native 16-bit, `Mac::native_f16`).
     Half,
+    Float,
     /// Pointee and address space.
     Ptr(Ty, u32),
     Struct(Option<String>, Vec<Ty>),
@@ -117,8 +116,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
-    FpTrunc = 9,
-    FpExt = 10,
+    FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -242,6 +241,9 @@ pub(crate) struct Module {
     /// then taken instead. [`Module::extract`] chooses. Mac
     /// (`lower::pages`).
     pub tails: Map<V, [Option<(V, V)>; 4]>,
+    /// Optional LLVM 3.7 `FastMathMap` flags emitted on floating-point `Op::Bin`
+    /// records (`0` = strict IEEE-754; `0x19` = `UnsafeAlgebra | NoSignedZeros | AllowReciprocal`).
+    pub fast_math_flags: u64,
 }
 
 impl Module {
@@ -261,12 +263,11 @@ impl Module {
     pub fn int(&mut self, bits: u32) -> Ty {
         self.ty(TypeDef::Int(bits))
     }
-    pub fn float(&mut self) -> Ty {
-        self.ty(TypeDef::Float)
-    }
-    /// IEEE half (`Mac::native_f16`).
     pub fn half(&mut self) -> Ty {
         self.ty(TypeDef::Half)
+    }
+    pub fn float(&mut self) -> Ty {
+        self.ty(TypeDef::Float)
     }
     pub fn ptr(&mut self, to: Ty) -> Ty {
         self.ty(TypeDef::Ptr(to, 0))
@@ -329,75 +330,6 @@ impl Module {
             })
             .collect();
         self.constant(ty, Const::Aggregate(ids))
-    }
-
-    /// Whether `v` (a float, or an integer bitcast of one) is no 32-bit
-    /// denormal once an Apple GPU made it: a float add, subtract, multiply
-    /// or divide, a `FMad`, a `dx.op.unary.f32` square root, reciprocal
-    /// square root, exponent, logarithm, fraction, rounding or saturate (the
-    /// host reads and writes denormals as zeros of their sign there,
-    /// measured on an M5 through Apple's converter), a constant that is no
-    /// denormal, or a select of two such values; seen through bitcasts. An
-    /// operation with an operand of ±0 or ±1 does not count: the converter
-    /// may fold it away (`x * 1.0` and the negate `-0 - x` then pass a
-    /// denormal through). Mac (`emit::Options::host_flush`).
-    pub fn host_flushed(&self, v: V) -> bool {
-        self.host_flushed_at(v, 0)
-    }
-
-    fn host_flushed_at(&self, v: V, depth: u32) -> bool {
-        const EXP: u32 = 0x7F80_0000;
-        if depth > 8 {
-            return false;
-        }
-        let bits = |v: V| -> Option<u32> {
-            let mut v = v;
-            for _ in 0..4 {
-                match v {
-                    V::Const(i) => {
-                        return match self.consts[i as usize].1 {
-                            Const::Float(b) => Some(b),
-                            Const::Int(x) => Some(x as u32),
-                            _ => None,
-                        };
-                    }
-                    V::Inst(i) => match self.insts[i as usize].op {
-                        Op::Cast(Cast::Bitcast, x) => v = x,
-                        _ => return None,
-                    },
-                    _ => return None,
-                }
-            }
-            None
-        };
-        // ±0 and ±1: an operand the converter may fold an operation away for.
-        let foldable = |v: V| bits(v).is_some_and(|b| matches!(b & 0x7FFF_FFFF, 0 | 0x3F80_0000));
-        if let Some(b) = bits(v) {
-            return b & EXP != 0 || b & 0x7FFF_FFFF == 0;
-        }
-        let V::Inst(i) = v else {
-            return false;
-        };
-        let inst = &self.insts[i as usize];
-        let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
-        match &inst.op {
-            Op::Cast(Cast::Bitcast, x) => self.host_flushed_at(*x, depth + 1),
-            Op::Select(_, t, f) => self.host_flushed_at(*t, depth + 1) && self.host_flushed_at(*f, depth + 1),
-            Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv, a, b) => float && !foldable(*a) && !foldable(*b),
-            Op::Call(f, args) if float => {
-                let name = self.funcs[*f as usize].name.as_str();
-                let Some(code) = args.first().and_then(|&a| self.int_value(a)) else {
-                    return false;
-                };
-                let host = match name {
-                    "dx.op.unary.f32" => matches!(code, 7 | 21..=29),
-                    "dx.op.tertiary.f32" => code == 46,
-                    _ => false,
-                };
-                host && !args[1..].iter().any(|&a| foldable(a))
-            }
-            _ => false,
-        }
     }
 
     /// The value of an integer constant; `None` for anything else.
@@ -634,13 +566,17 @@ impl Module {
     /// the module: "Flags must match usage").
     pub fn uses(&self) -> Uses {
         let plan = self.plan();
-        let wide = |t: Ty| self.types[t.0 as usize] == TypeDef::Int(64);
+        let note = |u: &mut Uses, t: Ty| match self.types[t.0 as usize] {
+            TypeDef::Int(64) => u.int64 = true,
+            TypeDef::Half | TypeDef::Int(16) => u.native16 = true,
+            _ => {}
+        };
         let mut u = Uses::default();
         for b in plan.layout.iter().map(|&b| &self.blocks[b]) {
             for &i in b.phis.iter().chain(&b.body).filter(|&&i| plan.live[i as usize]) {
                 let inst = &self.insts[i as usize];
-                u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                note(&mut u, inst.ty);
+                for_each_operand(&inst.op, |v| note(&mut u, self.type_of(v)));
                 let Op::Call(f, args) = &inst.op else { continue };
                 let name = self.funcs[*f as usize].name.as_str();
                 if name.starts_with("dx.op.createHandleFromHeap") {
@@ -1521,7 +1457,12 @@ impl Module {
         plan
     }
 
+    #[cfg(test)]
     pub fn write(&self) -> Vec<u8> {
+        self.write_with_uses(self.uses())
+    }
+
+    pub fn write_with_uses(&self, uses: Uses) -> Vec<u8> {
         let plan = self.plan();
         let (live, layout) = (&plan.live, &plan.layout);
         let void_ty = self.type_ids.get(&TypeDef::Void).copied().map(Ty);
@@ -1590,12 +1531,13 @@ impl Module {
         w.exit();
 
         w.record(2, &chars("dxil-ms-dx"));
-        w.record(
-            3,
-            &chars(
-                "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-            ),
-        );
+        // DXC -enable-16bit-types changes the ABI of all three small types.
+        let layout_string = if uses.native16 {
+            "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+        } else {
+            "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+        };
+        w.record(3, &chars(layout_string));
         let first_const = u64::from(g_n) + u64::from(n);
         for g in self.globals.iter().zip(&kept_globals).filter(|(_, k)| **k != u32::MAX).map(|(g, _)| g) {
             // [type, address space << 2 | explicit type | constant, init id
@@ -1811,7 +1753,14 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        let is_fp = matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Half);
+                        if is_fp && self.fast_math_flags != 0 {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, self.fast_math_flags]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -1897,6 +1846,8 @@ pub struct Uses {
     pub wave: bool,
     /// 64-bit integers.
     pub int64: bool,
+    /// Live native half or i16, after pruning.
+    pub native16: bool,
 }
 
 /// Kept globals/functions and 0-based live instruction offsets computed in one pass.

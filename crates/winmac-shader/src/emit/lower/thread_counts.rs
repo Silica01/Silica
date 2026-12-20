@@ -4,8 +4,8 @@
 //!
 //! The console runs the groups that hold the threads asked for; in the last
 //! group of a dimension the threads at or past the count are not in EXEC.
-//! The title's ray-tracing structure builder dispatches its box unpackers
-//! (`28918b7150a7aad5`, `caa78b8ca62bc3d6`) this way and counts their nodes
+//! A ray-tracing structure builder can dispatch its box unpackers this way
+//! and count their nodes
 //! with `s_bcnt1_i32_b64 exec` at entry. Run as group counts they ran 64
 //! times the threads asked for and wrote empty nodes past the structure
 //! (measured).
@@ -30,17 +30,9 @@ impl Lower<'_> {
     /// puts every lane on (the host passes none: a dispatch of groups).
     pub(super) fn launched(&mut self) {
         let p = self.x.p;
-        let threads = if self.paired {
-            match self.x.native.io {
-                StageIo::Cs(cs) => Some(cs.threads),
-                _ => self.s.threads,
-            }
-        } else {
-            self.s.threads
-        };
         let (Some(&(_, exec)), Some(threads)) = (
             p.inputs.iter().find(|i| i.0 == Reg::S(EXEC)),
-            threads,
+            self.s.threads,
         ) else {
             return;
         };

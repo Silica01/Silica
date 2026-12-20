@@ -106,6 +106,8 @@ To keep your own menu values for GI and the upscaler while rays stay on, set the
 WINMAC_GI_QUALITY= WINMAC_UPSCALER_MODE= tools/macos/repro-native.sh "<exe>"
 ```
 
+Hardware rays use `WINMAC_METAL_RT_OVERLAP=1` by default. Metal can run consecutive geometry preparation jobs together when they use the same pipeline and write disjoint ranges in the same private buffer. Set `WINMAC_METAL_RT_OVERLAP=0` to restore a barrier between jobs when comparing performance or troubleshooting rendering issues.
+
 ---
 
 ## 4. Trackpad, mouse and keyboard

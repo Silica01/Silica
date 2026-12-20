@@ -49,10 +49,6 @@ pub(crate) struct Report {
     pub cut: bool,
     /// The bitcode's length and hash, to find the report of a container.
     pub bitcode: (usize, u64),
-    /// A hash of the effects of the module after the passes on every input
-    /// of [`SEEDS`]: two translations of one program that do the same have
-    /// the same.
-    pub effects: u64,
 }
 
 thread_local! {
@@ -111,10 +107,8 @@ pub(crate) fn after(m: &Module, before: Before, bitcode: &[u8], strict: bool) {
         bitcode: (bitcode.len(), fnv(bitcode)),
         ..Report::default()
     };
-    let mut effects = String::new();
     for (n, (&seed, (want, cut))) in SEEDS.iter().zip(&before.runs).enumerate() {
         let (got, cut_after) = run(m, seed);
-        effects.push_str(&format!("{got:?}{cut_after}"));
         report.cut |= *cut || cut_after;
         if &got != want || *cut != cut_after {
             let at = want
@@ -132,7 +126,6 @@ pub(crate) fn after(m: &Module, before: Before, bitcode: &[u8], strict: bool) {
             break;
         }
     }
-    report.effects = fnv(effects.as_bytes());
     if strict {
         assert!(
             report.differs.is_none(),
@@ -518,12 +511,28 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                         Cast::SExt => signed(bits(from_ty).unwrap_or(64), x) as u64,
                         Cast::FpToUi => f() as u64,
                         Cast::FpToSi => f() as i64 as u64,
+                        Cast::FpTrunc => u64::from(crate::emit::f16_host_tests::rne16(f())),
+                        Cast::FpExt => {
+                            let h = x as u16;
+                            let s = u32::from(h & 0x8000) << 16;
+                            let e = u32::from((h >> 10) & 0x1F);
+                            let m = u32::from(h & 0x3FF);
+                            let bits = if e == 0 {
+                                if m == 0 { s } else {
+                                    let shift = m.leading_zeros() - 21;
+                                    s | ((127 - 14 - shift) << 23) | ((m << shift) & 0x3FF) << 13
+                                }
+                            } else if e == 31 {
+                                s | 0x7F80_0000 | (m << 13)
+                            } else {
+                                s | ((e + 112) << 23) | (m << 13)
+                            };
+                            u64::from(bits)
+                        }
                         Cast::UiToFp => u64::from((x as f32).to_bits()),
                         Cast::SiToFp => {
                             u64::from((signed(bits(from_ty).unwrap_or(64), x) as f32).to_bits())
                         }
-                        // Halves (`Mac::native_f16`): the bits hashed, not converted.
-                        Cast::FpTrunc | Cast::FpExt => hash(seed, &[9, x]),
                     };
                     fit(ty, r)
                 }

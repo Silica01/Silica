@@ -5,8 +5,8 @@
 //! the setting on every hardware adapter and compares with the console's
 //! values.
 //!
-//! The programs have the shape of the title's tile classifier
-//! (2cc4c197ee29e291): lane 0 clears a dword, lanes that find something set
+//! The programs have the shape of a tile classifier: lane 0 clears a dword,
+//! lanes that find something set
 //! it, sometimes in a loop the others leave when they see it set, and then
 //! every lane reads it.
 
@@ -18,8 +18,7 @@ const S_ENDPGM: u32 = 0xBF81_0000;
 const S_WAITCNT_LGKM: u32 = 0xBF8C_C07F;
 const EXEC: u8 = 126;
 const ORDER: Mac = Mac {
-    limit_exits: false,
-    native_f16: false,
+    native_metal: false,
     early_depth: false,
     lock_helpers: false,
     lock_keys: false,
@@ -32,6 +31,9 @@ const ORDER: Mac = Mac {
     across: false,
     wide_loads: false,
     f16_host: false,
+    native_f16_rne: false,
+    native_f16: false,
+    f16_lean: false,
     quad_swap: false,
     bvh_miss: false,
     bvh_branch: 0,
@@ -42,18 +44,16 @@ const ORDER: Mac = Mac {
     code_table_loads: false,
     cross_page_reads: false,
     frame_seconds_at: None,
-    half_rate: 0,
-        loose_math: false,
     uniform_strict: false,
     halves_order: false,
     fast_math: false,
     fast_first: false,
     exec_half_ballot: false,
     fast_flush: false,
-    host_flush: false,
-    f16_lean: false,
-    bool_hoist: false,
-        handle_local: false,
+    fast_minmax: false,
+    fast_legacy_mul: false,
+    dxil_fast_math: false,
+    reflection_limit: None,
     no_read_marks: false,
     no_write_marks: false,
     host_read_marks: false,

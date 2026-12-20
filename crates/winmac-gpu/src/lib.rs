@@ -46,6 +46,9 @@ mod alias_plan;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod batch;
+// mac: `WINMAC_METAL_BARRIER_AUDIT`, which of the title's dispatch barriers the next dispatches need.
+#[cfg(windows)]
+mod barrier_audit;
 #[cfg(windows)]
 mod bindless;
 // mac (`WINMAC_METAL_RT`): the title's calls into its ray-tracing structure builder, observed.
@@ -89,6 +92,9 @@ mod render_size;
 mod rt;
 // mac: `WINMAC_EXPOSURE_REALTIME`; plain std, so its tests run everywhere.
 mod exposure_rate;
+// The defaults of the switches that name the title's shader programs: the
+// title profile's.
+pub mod title_defaults;
 #[cfg(windows)]
 pub mod external;
 pub mod fence;
@@ -140,6 +146,9 @@ pub fn watch_hitches(dump: fn()) {
 }
 pub mod object;
 pub mod pipeline;
+/// Screen effects left out at the switches' request (the screen-effect rows).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod postfx;
 #[cfg(windows)]
 mod placement;
 #[cfg(windows)]

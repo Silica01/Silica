@@ -12,8 +12,8 @@
 //! [`Lower::handle`]). A load has no side effect, so that refusal is kept
 //! as a missing value and the program goes on; it is reported only where
 //! an instruction with an effect needs the value, and not at all where the
-//! value only steers control flow. On the native port the world's 64^3
-//! display LUT (`1b1365c6711630be`) came out as one value (0.2278 in all
+//! value only steers control flow. On the native port a 64^3 display LUT
+//! came out as one value (0.2278 in all
 //! 262,144 texels), and the tone map drew a flat grey world. Their corpus:
 //! 115 of 21,600 programs newly translated, 206 outputs changed, all
 //! through this load.

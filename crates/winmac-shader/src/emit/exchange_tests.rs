@@ -6,8 +6,8 @@
 //! the setting on every hardware adapter and compares with the console's
 //! values.
 //!
-//! The programs have the shape of the prefix sums in the title's ray-tracing
-//! structure builder (f6eb6498409ca974 and four more): each half sums its own
+//! The programs have the shape of the prefix sums in a ray-tracing structure
+//! builder: each half sums its own
 //! lanes, then the lower half's total is read from lane 31 and added in the
 //! upper half.
 

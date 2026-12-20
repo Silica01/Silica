@@ -109,10 +109,6 @@ pub(crate) struct Plan {
     /// Whether `barriers` already order all intra-wave LDS accesses of a
     /// one-wave group (so `Lower::new` marks LDS as synced).
     pub syncs_lds: bool,
-    /// Whether each 32-thread host SIMD group executes one full 64-lane
-    /// console wave (each host thread running console lanes `n` and `n + 32`,
-    /// `lower::paired`).
-    pub paired: bool,
 }
 
 /// `input`'s program translated with single-console-wave regions lowered in
@@ -152,19 +148,9 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
     }
 
     if threads <= 64 {
-        if let Some(shader) = one_wave_exact(input, options, cs, threads) {
-            return Some(shader);
-        }
-        if options.paired_waves && threads == 64 {
-            return paired_exact(input, options, threads);
-        }
-        return None;
+        return one_wave_exact(input, options, cs, threads);
     }
 
-    // Try the fast multi-wave whole-wave walk first; only fall back to paired
-    // wave64 lowering (which doubles per-lane VGPR pressure) when the walk
-    // cannot lower the shader exactly (after the srt54558 MacBox GDK fork).
-    let walked = (|| -> Option<HostShader> {
     // Find which blocks still need cross-half hand-overs.
     let (made, wanted) =
         lower::exchanges_wanted(|| emit_form_with(input, strict_opts(true), None, None));
@@ -177,7 +163,7 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
     for &b in &wanted {
         around[b] = true;
     }
-    let (q, skips) = ir::walk::walked(input.p, &around)?;
+    let (q, skips) = ir::walk::walked_with(input.p, &around, &input.st.restored)?;
     let n = q.blocks.len();
 
     // Identify outermost opened skips: each must have a join and must not
@@ -212,7 +198,6 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         branches: Map::default(),
         barriers: Set::default(),
         syncs_lds: false,
-        paired: false,
     };
     let mut branch_specs: Vec<(usize, usize, usize)> = Vec::new();
     let mut lockstep_branch_flags = vec![false; n];
@@ -316,14 +301,6 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         res: &res,
     };
     emit_form_with(&form, strict_opts(false), None, Some(&plan)).ok()
-    })();
-    if walked.is_some() {
-        return walked;
-    }
-    if options.paired_waves {
-        return paired_exact(input, options, threads);
-    }
-    None
 }
 
 /// Whole-program lockstep lowering for a compute shader whose entire thread
@@ -370,7 +347,7 @@ fn one_wave_exact(
     }
 
     let st = structure::structure_lockstep(p, &lockstep_branch_flags).ok()?;
-    let res = input.res;
+    let res = resource::track(p, &input.native.layout, input.native.stage, Some(&st)).ok()?;
 
     // Map SSA values to their defining instruction (for branch classification
     // and uniform-scalar verification).
@@ -425,16 +402,6 @@ fn one_wave_exact(
             }
         }
     }
-    // Never propagate waterfall/mask_scc taint through lane masks (`EXEC`, `VCC`,
-    // `st.masks`/`st.highs`) or VGPRs — otherwise a waterfall loop's `v_cmp` +
-    // `s_and_saveexec` taints `EXEC` and falsely kicks 1-wave bindless shaders
-    // out of 1x-VGPR `one_wave_exact` into 2x-VGPR `paired_exact`.
-    let is_scalar_data = |r: Reg, v: Value| {
-        matches!(r, Reg::Scc)
-            || matches!(r, Reg::S(c) if c != crate::ir::EXEC && c != crate::ir::EXEC + 1)
-                && !st.masks.contains_key(&v)
-                && !st.highs.contains_key(&v)
-    };
     let mut phi_unsafe: Set<Value> = per_lane_scalar.iter().chain(&mask_scc).copied().collect();
     loop {
         let mut changed = false;
@@ -443,17 +410,15 @@ fn one_wave_exact(
                 continue;
             }
             for phi in &block.phis {
-                if is_scalar_data(phi.reg, phi.value) {
-                    if phi.args.iter().any(|a| per_lane_scalar.contains(a))
-                        && per_lane_scalar.insert(phi.value)
-                    {
-                        changed = true;
-                    }
-                    if phi.args.iter().any(|a| phi_unsafe.contains(a))
-                        && phi_unsafe.insert(phi.value)
-                    {
-                        changed = true;
-                    }
+                if phi.args.iter().any(|a| per_lane_scalar.contains(a))
+                    && per_lane_scalar.insert(phi.value)
+                {
+                    changed = true;
+                }
+                if phi.args.iter().any(|a| phi_unsafe.contains(a))
+                    && phi_unsafe.insert(phi.value)
+                {
+                    changed = true;
                 }
                 if phi.args.iter().any(|a| mem_scalar.contains(a))
                     && mem_scalar.insert(phi.value)
@@ -462,27 +427,17 @@ fn one_wave_exact(
                 }
             }
             for inst in &block.insts {
-                if matches!(inst.fields, Fields::Sop { .. } | Fields::Smem { .. }) {
-                    if inst
-                        .reads
-                        .iter()
-                        .any(|&(r, v)| is_scalar_data(r, v) && per_lane_scalar.contains(&v))
-                    {
-                        for &(wr, w) in &inst.writes {
-                            if is_scalar_data(wr, w) && per_lane_scalar.insert(w) {
-                                changed = true;
-                            }
+                if inst.reads.iter().any(|&(_, v)| per_lane_scalar.contains(&v)) {
+                    for &(_, w) in &inst.writes {
+                        if per_lane_scalar.insert(w) {
+                            changed = true;
                         }
                     }
-                    if inst
-                        .reads
-                        .iter()
-                        .any(|&(r, v)| is_scalar_data(r, v) && phi_unsafe.contains(&v))
-                    {
-                        for &(wr, w) in &inst.writes {
-                            if is_scalar_data(wr, w) && phi_unsafe.insert(w) {
-                                changed = true;
-                            }
+                }
+                if inst.reads.iter().any(|&(_, v)| phi_unsafe.contains(&v)) {
+                    for &(_, w) in &inst.writes {
+                        if phi_unsafe.insert(w) {
+                            changed = true;
                         }
                     }
                 }
@@ -526,7 +481,6 @@ fn one_wave_exact(
         branches: Map::default(),
         barriers: Set::default(),
         syncs_lds: cs.lds_bytes() > 0,
-        paired: false,
     };
 
     // Classify every reachable branch block.
@@ -682,283 +636,7 @@ fn one_wave_exact(
         p,
         st: &st,
         io: input.io,
-        res,
-    };
-    emit_form_with(&form, strict, None, Some(&plan)).ok()
-}
-
-/// Whole-program paired wave64 lowering for a multi-wave64 compute shader
-/// (`threads > 64`, `threads % 64 == 0`).
-///
-/// Each 64-lane console wave runs in one 32-thread host SIMD group, with each
-/// host thread executing console lanes `n` and `n + 32`. Every lane-dependent
-/// branch reduces across the wave's 64 lanes using pure 32-lane host ballots
-/// (zero threadgroup barriers, zero shared memory), so waves in the group can
-/// diverge freely while keeping cross-half ballots, lane reads, reductions and
-/// intra-wave LDS 100% exact.
-fn paired_max_vgprs() -> u16 {
-    static MAX: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
-    *MAX.get_or_init(|| {
-        std::env::var("WINMAC_PAIRED_MAX_VGPRS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64)
-    })
-}
-
-fn paired_exact(
-    input: &EmitInput<'_>,
-    options: Options,
-    threads: u32,
-) -> Option<HostShader> {
-    // Two console lanes a host thread double its live registers: a program of more than 64 VGPRs a lane
-    // (`WINMAC_PAIRED_MAX_VGPRS`, 0 uncapped) keeps its other form (after the srt54558 MacBox GDK fork, where
-    // the cap applies with half-local reads; here always, as the walk is the fallback). 13 Dec: be6ce5d8
-    // (72) and 922e1d0e (100) paired ran 1.8-2x slower than walked, outputs equal.
-    let max_vgprs = paired_max_vgprs();
-    if max_vgprs > 0 && input.native.vgprs > max_vgprs {
-        return None;
-    }
-    let p = input.p;
-    let n = p.blocks.len();
-    if n == 0 {
-        return None;
-    }
-
-    let mut reachable = vec![false; n];
-    let mut stack = vec![0usize];
-    while let Some(b) = stack.pop() {
-        if std::mem::replace(&mut reachable[b], true) {
-            continue;
-        }
-        if matches!(p.blocks[b].exit, Exit::Indirect) {
-            return None;
-        }
-        stack.extend(p.blocks[b].exit.successors());
-    }
-
-    let mut lockstep_branch_flags = vec![false; n];
-    for b in 0..n {
-        if reachable[b] && matches!(p.blocks[b].exit, Exit::Branch { .. }) {
-            lockstep_branch_flags[b] = true;
-        }
-    }
-
-    let st = structure::structure_lockstep(p, &lockstep_branch_flags).ok()?;
-    let res = input.res;
-
-    let mut defs: Map<Value, (usize, usize)> = Map::default();
-    for (b, block) in p.blocks.iter().enumerate() {
-        if !reachable[b] {
-            continue;
-        }
-        for (i, inst) in block.insts.iter().enumerate() {
-            for &(_, v) in &inst.writes {
-                defs.insert(v, (b, i));
-            }
-        }
-    }
-
-    let mut per_lane_scalar: Set<Value> = res.waterfall.reads.iter().copied().collect();
-    let mut mem_scalar: Set<Value> = Set::default();
-    for (b, block) in p.blocks.iter().enumerate() {
-        if !reachable[b] {
-            continue;
-        }
-        for inst in &block.insts {
-            if matches!(
-                inst.fields,
-                Fields::Smem { .. }
-                    | Fields::Buffer { .. }
-                    | Fields::Flat { .. }
-                    | Fields::Image { .. }
-                    | Fields::Ds { .. }
-            ) {
-                for &(_, w) in &inst.writes {
-                    mem_scalar.insert(w);
-                }
-            }
-        }
-    }
-    // In paired mode, mask-op SCCs are exact and wave-uniform across all 64 lanes,
-    // so only per-lane (waterfall) scalars are unsafe for scalar SCC branches.
-    let mut phi_unsafe: Set<Value> = per_lane_scalar.clone();
-    loop {
-        let mut changed = false;
-        for (b, block) in p.blocks.iter().enumerate() {
-            if !reachable[b] {
-                continue;
-            }
-            for phi in &block.phis {
-                if phi.args.iter().any(|a| per_lane_scalar.contains(a))
-                    && per_lane_scalar.insert(phi.value)
-                {
-                    changed = true;
-                }
-                if phi.args.iter().any(|a| phi_unsafe.contains(a))
-                    && phi_unsafe.insert(phi.value)
-                {
-                    changed = true;
-                }
-                if phi.args.iter().any(|a| mem_scalar.contains(a))
-                    && mem_scalar.insert(phi.value)
-                {
-                    changed = true;
-                }
-            }
-            for inst in &block.insts {
-                if inst.reads.iter().any(|&(_, v)| per_lane_scalar.contains(&v)) {
-                    for &(_, w) in &inst.writes {
-                        if per_lane_scalar.insert(w) {
-                            changed = true;
-                        }
-                    }
-                }
-                if inst.reads.iter().any(|&(_, v)| phi_unsafe.contains(&v)) {
-                    for &(_, w) in &inst.writes {
-                        if phi_unsafe.insert(w) {
-                            changed = true;
-                        }
-                    }
-                }
-                if inst.reads.iter().any(|&(_, v)| mem_scalar.contains(&v)) {
-                    for &(_, w) in &inst.writes {
-                        if mem_scalar.insert(w) {
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    let mut plan = Plan {
-        blocks: reachable.clone(),
-        looped: vec![false; n],
-        branches: Map::default(),
-        barriers: Set::default(),
-        syncs_lds: true,
-        paired: true,
-    };
-
-    for (b, &reaches) in reachable.iter().enumerate() {
-        if !reaches {
-            continue;
-        }
-        let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
-            continue;
-        };
-        let last = p.blocks[b].insts.last()?;
-        let LaneExit::Branch { when, .. } = st.exits[b] else {
-            return None;
-        };
-        let cond = match last.name() {
-            "s_cbranch_execz" => {
-                let exec_val = last.read(Reg::S(crate::ir::EXEC))?;
-                let &exec = st.masks.get(&exec_val)?;
-                if exec == Bool::FALSE {
-                    GroupCond::Const(true)
-                } else if exec == Bool::TRUE {
-                    GroupCond::Const(false)
-                } else {
-                    GroupCond::NoneTrue(exec)
-                }
-            }
-            "s_cbranch_execnz" => {
-                let exec_val = last.read(Reg::S(crate::ir::EXEC))?;
-                let &exec = st.masks.get(&exec_val)?;
-                if exec == Bool::TRUE {
-                    GroupCond::Const(true)
-                } else if exec == Bool::FALSE {
-                    GroupCond::Const(false)
-                } else {
-                    GroupCond::AnyTrueUnmasked(exec)
-                }
-            }
-            name @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
-                let vcc_val = last.read(Reg::S(VCC))?;
-                let &vcc = st.masks.get(&vcc_val).or_else(|| st.other.get(&vcc_val))?;
-                let nz = name == "s_cbranch_vccnz";
-                if vcc == Bool::FALSE {
-                    GroupCond::Const(!nz)
-                } else if vcc == Bool::TRUE {
-                    GroupCond::Const(nz)
-                } else if nz {
-                    GroupCond::AnyTrueUnmasked(vcc)
-                } else {
-                    GroupCond::NoneTrue(vcc)
-                }
-            }
-            name @ ("s_cbranch_scc0" | "s_cbranch_scc1") => {
-                if when == Bool::TRUE || when == Bool::FALSE {
-                    continue;
-                }
-                let scc = last.read(Reg::Scc)?;
-                let support = st.bools.support(when);
-                if support.as_slice() == [Atom::Uniform(scc)] {
-                    let unsafe_scc = if defs.contains_key(&scc) {
-                        per_lane_scalar.contains(&scc)
-                    } else {
-                        phi_unsafe.contains(&scc)
-                    };
-                    if unsafe_scc {
-                        return None;
-                    }
-                    if mem_scalar.contains(&scc) {
-                        GroupCond::LaneZero(when)
-                    } else {
-                        continue;
-                    }
-                } else {
-                    let &(db, di) = defs.get(&scc)?;
-                    let def_name = p.blocks[db].insts[di].name();
-                    if threads < 64
-                        && matches!(
-                            def_name,
-                            "s_cmp_eq_u64"
-                                | "s_not_b64"
-                                | "s_nor_b64"
-                                | "s_nand_b64"
-                                | "s_xnor_b64"
-                                | "s_orn2_b64"
-                        )
-                    {
-                        return None;
-                    }
-                    let is_eq64 = def_name == "s_cmp_eq_u64";
-                    let is_scc1 = name == "s_cbranch_scc1";
-                    if is_eq64 == is_scc1 {
-                        GroupCond::AllTrue(when)
-                    } else {
-                        GroupCond::AnyTrueUnmasked(when)
-                    }
-                }
-            }
-            _ => return None,
-        };
-        plan.branches.insert(
-            b,
-            GroupBranch {
-                exec: Bool::TRUE,
-                cond,
-                stay: taken,
-                exit: not_taken,
-            },
-        );
-    }
-
-    let strict = Options {
-        halves_local: false,
-        halves_shared_lds: false,
-        ..options
-    };
-    let form = EmitInput {
-        c: input.c,
-        native: input.native,
-        p,
-        st: &st,
-        io: input.io,
-        res,
+        res: &res,
     };
     emit_form_with(&form, strict, None, Some(&plan)).ok()
 }

@@ -13,14 +13,14 @@ d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 # (WINMAC_AMBIENT, WINMAC_ALPHA_LIGHT, WINMAC_RAY_SKIP) left out, global illumination at medium, the upscaler at
 # balanced. Native Metal backend only (WINMAC_GPU=metal). Read first, so that its settings win over the stand-ins'.
 # RAYS=0 turns it off: the stand-ins, GI and the upscaler as settings.ini has them.
-# The rays need tracing replacement shaders (shaders/replace/README.md), which WinMac does not ship: with none in
-# shaders/replace and no WINMAC_SHADER_REPLACE_DIR, RAYS defaults to 0 and the title runs on its translated shaders.
+# RAYS=1 traces by the title's own ray programs, translated as Metal ray queries (WINMAC_RAY_QUERIES): no shader
+# files are needed. With tracing replacements in shaders/replace or WINMAC_SHADER_REPLACE_DIR, RAYS defaults to 1;
+# otherwise to 0, the stand-ins.
 rays_default=0
 if ls "$(dirname "$0")/../../shaders/replace/"*.compute.views > /dev/null 2>&1 || [ -n "${WINMAC_SHADER_REPLACE_DIR:-}" ]; then
   rays_default=1
 fi
 if [ "${WINMAC_GPU:-}" = metal ] && [ "${RAYS:-$rays_default}" != 0 ]; then
-  [ "$rays_default" = 1 ] || echo "play-main-mac.sh: RAYS=1 without replacement shaders: tracing programs will be dropped" >&2
   . "$(dirname "$0")/rays.sh"
 fi
 d WINMAC_PATCH_MASKED all;        d WINMAC_FAULT_TRACKING 1
@@ -95,6 +95,18 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # 43.9 -> 41.2 ms looking at a crowd, no GPU error. The first launch with it translates every shader again.
   # 0 turns it off.
   d WINMAC_F16_LEAN 1
+  # From sahib453/WinMac's translator (v0.1.13, taken whole into crates/winmac-shader): 16-bit float sums, products
+  # and multiply-adds on the GPU's binary16 arithmetic (upstream, M5 Pro: compute-graph programs 3.41 -> 1.69 ms), and
+  # the translation switches of its m4max-seriesx set, on by default there on every Apple family since 20 Dec 2026
+  # (with its Metal 4 switches, which this bridge does not have: 34.4 -> 38.5 fps on a 24 GB M5 Pro, hardware rays).
+  # Fast float maths, the D3D9 legacy multiply without its 0 * anything guard, direct min/max, native 16-bit host
+  # ops, wave64 group skips, full DXIL clean-up. Each takes 0 to turn it off; the first launch translates again.
+  d WINMAC_NATIVE_F16 1;           d WINMAC_F16_HOST 1
+  d WINMAC_METAL_F16_RNE 0;        d WINMAC_FAST_MATH 1
+  d WINMAC_FAST_FLUSH 1;           d WINMAC_FAST_MINMAX 1
+  d WINMAC_FAST_LEGACY_MUL 1;      d WINMAC_DXIL_FAST_MATH 1
+  d WINMAC_HALVES_FAST_FIRST 1;    d WINMAC_HALVES_GROUP_SKIP 1
+  d WINMAC_SHADER_CLEAN 1
   mem=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
   if [ "$mem" -gt 0 ] && [ "$mem" -le 34359738368 ]; then
     d WINMAC_METAL_BUDGET_GB "$(awk -v m="$mem" 'BEGIN{printf "%.1f", m/1073741824*0.45}')"
