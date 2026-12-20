@@ -397,7 +397,8 @@ impl Shader {
                     }
                     let _ = winmac_shader::emit::code_table_loads();
                     let _ = winmac_shader::emit::halves_order_sites();
-                    let done = translate(&container, self.options);
+                    let options = self.options.or_else(|| reflection_options(self.stage, &self.hash));
+                    let done = translate(&container, options);
                     note_code_table_loads(&self.hash, &done);
                     note_halves_order(&self.hash, &done);
                     // After the translation, not before: if it panics, the
@@ -540,6 +541,41 @@ fn thread_cpu() -> (u64, u64) {
 fn thread_cpu_since(then: (u64, u64)) -> (u64, u64) {
     let now = thread_cpu();
     ((now.0 - then.0) / 10_000, (now.1 - then.1) / 10_000)
+}
+
+/// The most expensive CS_RaytracingResolve variants across four M5 profiles (sahib453/WinMac a6b4795).
+/// Restricted by container hash: a material name can cover many binaries, and cleaning every permutation
+/// would invalidate ~1,000 cache entries.
+#[cfg(any(windows, test))]
+fn reflection_resolve(stage: &str, hash: &str) -> bool {
+    const MATERIALS: [&str; 16] = [
+        "ccb2ef0f61223a15", "44dfb4c9f4f58355", "46539424133f9b74", "230256e20bfd61ab",
+        "9a6eb0b35e956927", "3d547602bdedb4eb", "b74ef432b1989b12", "6c86597c4a6c9c5a",
+        "0bb64e3e583c4899", "efdb8133aabc37fe", "a3f168d1790bbff9", "8b566eecfb71cacc",
+        "479975ca9ff7e370", "a2352b9e2e9687eb", "a5dcdb5ab74beaeb", "2c3c2602cf51d780",
+    ];
+    stage == "compute" && MATERIALS.contains(&hash)
+}
+
+/// `WINMAC_METAL_REFLECTION_OPT=1`: those reflection resolves translated with every clean-up pass and the exact
+/// float shortcuts (`fast_math`, `fast_flush`: the same results). The shader cache keys on both and on the mask.
+#[cfg(windows)]
+fn reflection_options(stage: &str, hash: &str) -> Option<winmac_shader::emit::Options> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !reflection_resolve(stage, hash)
+        || !*ON.get_or_init(|| std::env::var("WINMAC_METAL_REFLECTION_OPT").is_ok_and(|v| v.trim() == "1"))
+        || !crate::metal::on()
+    {
+        return None;
+    }
+    let mut options = crate::shader_cache::runtime_options();
+    if options.shader_clean == 0 {
+        options.shader_clean = winmac_shader::emit::clean::ALL;
+    }
+    options.fast_math = true;
+    options.fast_flush = true;
+    tracing::info!(hash, passes = options.shader_clean, "WINMAC_METAL_REFLECTION_OPT");
+    Some(options)
 }
 
 /// The translation, and whether it came from the cache.
@@ -1633,6 +1669,18 @@ pub fn wanted_early(key: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reflection_cleanup_is_limited_to_profiled_compute_materials() {
+        use super::reflection_resolve;
+        for hash in ["ccb2ef0f61223a15", "2c3c2602cf51d780"] {
+            assert!(reflection_resolve("compute", hash));
+            assert!(!reflection_resolve("pixel", hash));
+        }
+        assert!(!reflection_resolve("compute", "8bbcbda6008eaa37"));
+        assert!(!reflection_resolve("compute", "ccb2ef0f61223a16"));
+        assert!(!reflection_resolve("compute", "ccb2ef0f"));
+    }
+
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
         assert!(super::parse_skip_hashes(" , ").is_empty());
