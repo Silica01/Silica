@@ -53,6 +53,15 @@ cat > "$src" <<'OBJC'
 #else
 #define WINMAC_HAVE_MFX_FG 0
 #endif
+// WINMAC_METAL4_CMD (sahib453/WinMac a81b4f5 and after, tools/metal/bridge/mtl4-*.h): the Metal 4 command path,
+// where the SDK has it; not in the native host.
+#ifndef WINMAC_HAVE_MTL4
+#if __has_include(<Metal/MTL4Compiler.h>) && !defined(WINMAC_HOST_BUILD)
+#define WINMAC_HAVE_MTL4 1
+#else
+#define WINMAC_HAVE_MTL4 0
+#endif
+#endif
 #import <objc/message.h>
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -70,6 +79,7 @@ cat > "$src" <<'OBJC'
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+static void mtl4_cmd_init(void); // WINMAC_METAL4_CMD (mtl4-cmd-state.h)
 #include <errno.h>
 #include <os/os_sync_wait_on_address.h>
 #include <servers/bootstrap.h>
@@ -909,6 +919,7 @@ static NTSTATUS init(void *p)
                 if (keep_ms() > 1) { pthread_t th; if (!pthread_create(&th, NULL, keep_worker, NULL)) pthread_detach(th); }
             }
             init_cache();
+            mtl4_cmd_init();
         }
         if (!device || !queue || !event || !fence || !residency) {
             SAY(a->err, "no Metal device, queue, event or residency set");
@@ -3032,6 +3043,10 @@ static void frame_levels(id<MTLCommandBuffer> commands, id<MTLTexture> plane)
 
 // `pipes_left` and `pipes_done`: the PE side's pipeline queue, for the counter's shader rows.
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, pipes_left, pipes_done; };
+static int mtl4_cmd_active(void);
+static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb);
+static void mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
+
 static NTSTATUS present(void *p)
 {
     if (tl_on()) { os_unfair_lock_lock(&tl_lock); double nowt = tl_now();
@@ -3093,6 +3108,7 @@ static NTSTATUS present(void *p)
                 if (residency_dirty) { [residency commit]; if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
                 os_unfair_lock_unlock(&residency_lock);
                 id<MTLCommandBuffer> pc = [queue commandBuffer];
+                mtl4_sync_to_m3(pc);
                 if (pqueue) [pc encodeWaitForEvent:pdone value:pdone_seq];
                 id<MTLBlitCommandEncoder> pb = [pc blitCommandEncoder];
                 [pb waitForFence:fence];
@@ -3102,6 +3118,7 @@ static NTSTATUS present(void *p)
                 [pb updateFence:fence];
                 [pb endEncoding];
                 if (pqueue) [pc encodeSignalEvent:pevent value:++pseq];
+                mtl4_sync_from_m3(pc);
                 [pc commit];
             }
         }
@@ -3193,6 +3210,7 @@ static NTSTATUS present(void *p)
 
                                 id<MTLCommandBuffer> cb_interp = pq ? [pqueue commandBuffer] : [queue commandBuffer];
                                 if (pq) [cb_interp encodeWaitForEvent:pevent value:pseq];
+                                else mtl4_sync_to_m3(cb_interp);
                                 // WINMAC_METAL_PRESENT_QUEUE: on the present queue, its own fence orders its passes.
                                 id<MTLFence> qfence = pq ? pfence : fence;
                                 id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
@@ -3290,6 +3308,7 @@ static NTSTATUS present(void *p)
                                     }
                                 }];
                                 [cb_interp presentDrawable:drawable_interp];
+                                if (!pq) mtl4_sync_from_m3(cb_interp);
                                 [cb_interp commit];
                                 fg_note_shown();
 
@@ -3329,6 +3348,7 @@ static NTSTATUS present(void *p)
         }
         id<MTLCommandBuffer> commands = pq ? [pqueue commandBuffer] : [queue commandBuffer];
         if (pq) [commands encodeWaitForEvent:pevent value:pseq];
+        else mtl4_sync_to_m3(commands);
         id<MTLFence> pqf = pq ? pfence : fence;
         // The first frame of a history: the presented picture is kept as the frame before the next.
         if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
@@ -3402,6 +3422,7 @@ static NTSTATUS present(void *p)
         if (pq) [commands encodeSignalEvent:pdone value:++pdone_seq];
         if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
         else [commands presentDrawable:drawable];
+        if (!pq) mtl4_sync_from_m3(commands);
         [commands commit];
         if (cap_at() >= 0) cap_at_present();
         else if (lv_frame) cap_present(lv_next - 1);
@@ -5533,6 +5554,7 @@ static id<MTLBuffer> sync_depth_scratch_buf(u64 bytes, NSMutableArray * __strong
     if (want < (1ull << 20)) want = 1ull << 20;
     id<MTLBuffer> next = [device newBufferWithLength:want options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
     if (!next) return nil;
+    make_resident(next); // the Metal 4 command path makes nothing resident by binding it
     if (buf) {
         if (!*keep) *keep = [NSMutableArray new];
         [*keep addObject:buf];
@@ -5553,6 +5575,7 @@ static id<MTLBuffer> rect_expand_scratch_buf(u64 bytes, NSMutableArray * __stron
     if (want < (1ull << 20)) want = 1ull << 20;
     id<MTLBuffer> next = [device newBufferWithLength:want options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
     if (!next) return nil;
+    make_resident(next); // the Metal 4 command path makes nothing resident by binding it
     if (buf) {
         if (!*keep) *keep = [NSMutableArray new];
         [*keep addObject:buf];
@@ -6312,8 +6335,9 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     dispatch_once(&once, ^{
         ambient_cells = [device newBufferWithLength:(2 * 2304 + 2) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-        if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
-        if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
+        // Resident: the Metal 4 command path (WINMAC_METAL4_CMD) makes nothing resident by binding it.
+        if (ambient_cells) { memset(ambient_cells.contents, 0, ambient_cells.length); make_resident(ambient_cells); }
+        if (ambient_points) { memset(ambient_points.contents, 0, ambient_points.length); make_resident(ambient_points); }
         NSError *e = nil;
         // Safe math: the kernels' NaN checks (sane, clamp) must survive, or one NaN
         // from the title's images stays in the running mean and lights nothing.
@@ -6600,6 +6624,7 @@ static id<MTLComputePipelineState> rt_view_pipeline(void)
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (!made) fprintf(stderr, "winmac_metal: the structure view's pipeline failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         rt_view_counts = [device newBufferWithLength:16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        if (rt_view_counts) make_resident(rt_view_counts);
     });
     return made;
 }
@@ -6618,6 +6643,7 @@ static id<MTLTexture> rt_view_texture(NSUInteger w, NSUInteger h, NSMutableArray
     d.storageMode = MTLStorageModePrivate;
     d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
     rt_view_tex = [device newTextureWithDescriptor:d];
+    if (rt_view_tex) make_resident(rt_view_tex);
     return rt_view_tex;
 }
 
@@ -6911,6 +6937,7 @@ static id<MTLComputePipelineState> rt_positions_pipeline(void)
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
 struct submit_args { u64 stream, words, ok, serial, bad, kind; };
+struct wait_args { u64 serial, timeout_ms, done; };
 // WINMAC_METAL_QUEUE_TIMES=1: GPU time of the submissions summed per title
 // queue type mask (`kind`: 1 graphics, 2 compute, 4 copy), printed every 5 s.
 static int qt_on(void)
@@ -7244,9 +7271,16 @@ static void raise_completion(u64 serial)
     if (status_shared) os_sync_wake_by_address_all((void *)completion_word, 8, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
 }
 
+// WINMAC_METAL4_CMD=1: the Metal 4 command path from sahib453/WinMac (tools/metal/bridge, its files as they are there
+// but for the marked lines; mtl4-compat.h stands in for what it takes from that bridge). Off unless set.
+#include "mtl4-compat.h"
+#include "mtl4-cmd-state.h"
+#include "mtl4-cmd-submit.h"
+
 static NTSTATUS submit(void *p)
 {
     struct submit_args *a = p;
+    if (mtl4_cmd_active()) return submit_mtl4(a);
     u64 ss_t[7] = {0}, ss_kn[SS_KINDS], ss_kc[SS_KINDS], ss_pt = 0;
     int ss_pk = -1;
     if (ss_ms()) { ss_t[0] = now_ns(); memset(ss_kn, 0, sizeof ss_kn); memset(ss_kc, 0, sizeof ss_kc); }
@@ -9477,10 +9511,10 @@ static NTSTATUS submit(void *p)
 
 // 8: waits until the GPU has finished serial `serial` or `timeout_ms` passed;
 // `done` is the last serial finished.
-struct wait_args { u64 serial, timeout_ms, done; };
 static NTSTATUS wait_serial(void *p)
 {
     struct wait_args *a = p;
+    if (mtl4_cmd_active()) return wait_mtl4(a);
     if (status_shared) {
         // On the completion word, which the host's completion handlers raise and wake.
         u64 end = now_ns() + a->timeout_ms * 1000000ull, v, t;
@@ -10848,7 +10882,7 @@ OBJC
 so_tmp="$so.tmp.$$"
 /usr/bin/clang -arch "$clang_arch" -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so_tmp" \
-    -x objective-c "$src" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
+    -iquote "$(dirname "$0")/../metal/bridge" -x objective-c "$src" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
 codesign -s - -f "$so_tmp" 2>/dev/null
 mv -f "$so_tmp" "$so"
 rm -rf "$so_tmp.dSYM"
@@ -10879,7 +10913,7 @@ mkdir -p "$out/arm64-host"
 host="$out/arm64-host/winmac_metal_host"
 host_tmp="$host.tmp.$$"
 /usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden -Wall \
-    -Wno-unused-function -DWINMAC_HOST_BUILD -c -o "$src_dir/bridge-arm64.o" -x objective-c "$src"
+    -Wno-unused-function -DWINMAC_HOST_BUILD -c -o "$src_dir/bridge-arm64.o" -iquote "$(dirname "$0")/../metal/bridge" -x objective-c "$src"
 /usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -Wall -o "$host_tmp" "$src_dir/bridge-arm64.o" \
     -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit \
     -framework CoreGraphics <<'OBJC'

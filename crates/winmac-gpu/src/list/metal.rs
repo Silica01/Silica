@@ -2654,6 +2654,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
         this,
         global_barrier.then_some(WHY[usize::from(global_why.min(8))]),
         need_barrier,
+        None,
         &touched,
         syncs,
         false,
@@ -2680,6 +2681,7 @@ fn barrier_apply(
     this: This,
     global: Option<&'static str>,
     need_barrier: bool,
+    scope: Option<u64>,
     touched: &[This],
     syncs: Vec<(Arc<MetalTexture>, bool)>,
     ends_pass: bool,
@@ -2719,7 +2721,9 @@ fn barrier_apply(
             }
         }
         if need_barrier {
-            if textures_only {
+            if let Some(flags) = scope {
+                r.current.stream.barrier_scoped(flags);
+            } else if textures_only {
                 r.current.stream.barrier_textures();
             } else {
                 r.current.stream.barrier();
@@ -2753,9 +2757,24 @@ fn barrier_groups_read() -> bool {
 fn barrier_groups_filter() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::switch::on("WINMAC_METAL_BARRIER_FILTER");
+        let on = crate::switch::on("WINMAC_METAL_BARRIER_FILTER") || barrier_groups_scoped();
         if on {
             tracing::info!("WINMAC_METAL_BARRIER_FILTER=1: skipping read-to-read and no-sync D3D12 barrier groups");
+        }
+        on
+    })
+}
+
+/// `WINMAC_METAL_SCOPED_BARRIERS=1` (sahib453/WinMac 7214f39): the stages and visibility of the title's enhanced
+/// barriers go to the bridge (two-word `K_BARRIER`), so that on the Metal 4 command path compute does not stall on
+/// render- or copy-only transitions and write-after-read barriers flush no device caches; copies are bracketed by
+/// copy-scoped barriers. The Metal 3 path takes each as a full barrier. Off unless set; implies the filter.
+fn barrier_groups_scoped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_METAL_SCOPED_BARRIERS");
+        if on {
+            tracing::info!("WINMAC_METAL_SCOPED_BARRIERS=1: stage- and visibility-scoped Metal 4 barriers enabled");
         }
         on
     })
@@ -2767,15 +2786,119 @@ fn barrier_groups_filter() -> bool {
 /// RESOLVE_SOURCE (0x2000), RAYTRACING_ACCELERATION_STRUCTURE_READ (0x4000),
 /// SHADING_RATE_SOURCE (0x10000).
 const BARRIER_ACCESS_READ_ONLY: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x1_0000;
+const BARRIER_ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+const BARRIER_ACCESS_RENDER_ONLY: u32 = 0x1 | 0x4 | 0x8 | 0x20 | 0x40 | 0x100 | 0x1000 | 0x2000 | 0x1_0000;
+const BARRIER_ACCESS_RENDER_OR_COMPUTE: u32 = 0x2 | 0x10 | 0x80 | 0x200 | 0x4000;
+const BARRIER_ACCESS_BLIT_ONLY: u32 = 0x400 | 0x800;
+const BARRIER_ACCESS_ACCEL_ONLY: u32 = 0x8000;
+const BARRIER_ACCESS_KNOWN: u32 =
+    BARRIER_ACCESS_RENDER_ONLY | BARRIER_ACCESS_RENDER_OR_COMPUTE | BARRIER_ACCESS_BLIT_ONLY | BARRIER_ACCESS_ACCEL_ONLY;
 const BARRIER_SYNC_NONE: u32 = 0;
+const BARRIER_SYNC_ALL: u32 = 0x1;
+const BARRIER_SYNC_RENDER: u32 = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400;
+const BARRIER_SYNC_COMPUTE: u32 = 0x80 | 0x100;
+const BARRIER_SYNC_COPY: u32 = 0x200;
+const BARRIER_SYNC_RENDER_OR_COMPUTE: u32 = 0x800 | 0x1000 | 0x2000;
+const BARRIER_SYNC_CLEAR_UAV: u32 = 0x8000;
+const BARRIER_SYNC_ACCEL: u32 = 0x4000 | 0x80_0000 | 0x100_0000;
 const BARRIER_SYNC_SPLIT: u32 = 0x8000_0000;
+const BARRIER_SYNC_KNOWN: u32 = BARRIER_SYNC_RENDER
+    | BARRIER_SYNC_COMPUTE
+    | BARRIER_SYNC_COPY
+    | BARRIER_SYNC_RENDER_OR_COMPUTE
+    | BARRIER_SYNC_CLEAR_UAV
+    | BARRIER_SYNC_ACCEL;
+
+const SCOPE_DISPATCH: u64 = 1;
+const SCOPE_BLIT: u64 = 2;
+const SCOPE_ACCEL: u64 = 4;
+const SCOPE_RENDER: u64 = 8;
+const SCOPE_ALL: u64 = SCOPE_DISPATCH | SCOPE_BLIT | SCOPE_ACCEL | SCOPE_RENDER;
+const SCOPE_VIS_DEVICE: u64 = 1 << 8;
+
+fn sync_to_scope(sync: u32) -> u64 {
+    if sync == BARRIER_SYNC_NONE {
+        return 0;
+    }
+    if (sync & (BARRIER_SYNC_ALL | BARRIER_SYNC_SPLIT)) != 0 || (sync & !BARRIER_SYNC_KNOWN) != 0 {
+        return SCOPE_ALL;
+    }
+    let mut s = 0u64;
+    if (sync & BARRIER_SYNC_RENDER) != 0 {
+        s |= SCOPE_RENDER;
+    }
+    if (sync & BARRIER_SYNC_COMPUTE) != 0 {
+        s |= SCOPE_DISPATCH;
+    }
+    if (sync & BARRIER_SYNC_COPY) != 0 {
+        s |= SCOPE_BLIT;
+    }
+    if (sync & BARRIER_SYNC_RENDER_OR_COMPUTE) != 0 {
+        s |= SCOPE_RENDER | SCOPE_DISPATCH;
+    }
+    if (sync & BARRIER_SYNC_CLEAR_UAV) != 0 {
+        s |= SCOPE_DISPATCH | SCOPE_BLIT;
+    }
+    if (sync & BARRIER_SYNC_ACCEL) != 0 {
+        s |= SCOPE_ACCEL | SCOPE_BLIT;
+    }
+    s
+}
+
+fn access_to_scope(access: u32) -> u64 {
+    if access == BARRIER_ACCESS_NO_ACCESS {
+        return 0;
+    }
+    if access == 0 || (access & !BARRIER_ACCESS_KNOWN) != 0 {
+        return SCOPE_ALL;
+    }
+    let mut s = 0u64;
+    if (access & BARRIER_ACCESS_RENDER_ONLY) != 0 {
+        s |= SCOPE_RENDER;
+    }
+    if (access & BARRIER_ACCESS_RENDER_OR_COMPUTE) != 0 {
+        s |= SCOPE_RENDER | SCOPE_DISPATCH;
+    }
+    if (access & BARRIER_ACCESS_BLIT_ONLY) != 0 {
+        s |= SCOPE_BLIT;
+    }
+    if (access & BARRIER_ACCESS_ACCEL_ONLY) != 0 {
+        s |= SCOPE_ACCEL;
+    }
+    s
+}
+
+fn access_is_pure_read(a: u32) -> bool {
+    a != 0 && (a & !BARRIER_ACCESS_READ_ONLY) == 0
+}
 
 fn enhanced_record_is_noop(sync_before: u32, sync_after: u32, access_before: u32, access_after: u32) -> bool {
-    if sync_before == BARRIER_SYNC_NONE || sync_after == BARRIER_SYNC_NONE || sync_after == BARRIER_SYNC_SPLIT {
+    if sync_before == BARRIER_SYNC_NONE
+        || sync_after == BARRIER_SYNC_NONE
+        || sync_after == BARRIER_SYNC_SPLIT
+        || access_before == BARRIER_ACCESS_NO_ACCESS
+    {
         return true;
     }
-    let pure_read = |a: u32| a != 0 && (a & !BARRIER_ACCESS_READ_ONLY) == 0;
-    pure_read(access_before) && pure_read(access_after)
+    access_is_pure_read(access_before) && access_is_pure_read(access_after)
+}
+
+/// Before a copy: everything before, the copy after (scoped under `WINMAC_METAL_SCOPED_BARRIERS`).
+fn emit_blit_before(s: &mut Stream) {
+    if barrier_groups_scoped() {
+        s.barrier_scoped(SCOPE_ALL | (SCOPE_BLIT << 4) | SCOPE_VIS_DEVICE);
+    } else {
+        s.barrier();
+    }
+}
+
+/// After a copy: the copy before, everything but copies after.
+fn emit_blit_after(s: &mut Stream) {
+    if barrier_groups_scoped() {
+        s.barrier_scoped(SCOPE_BLIT | ((SCOPE_DISPATCH | SCOPE_RENDER | SCOPE_ACCEL) << 4) | SCOPE_VIS_DEVICE);
+    } else {
+        s.barrier();
+    }
 }
 
 /// `D3D12_BARRIER_GROUP` as the title builds it.
@@ -2813,10 +2936,11 @@ pub(crate) fn barrier_group_counts() -> [u64; 5] {
 ///
 /// # Safety
 /// Each group's `records` is null or `count` records of its kind.
-unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2], bool), &'static str> {
+unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2], bool, u64), &'static str> {
     let mut textures: Vec<This> = Vec::new();
     let mut records = [0u64; 2];
     let mut need_barrier = false;
+    let (mut before_scope, mut after_scope, mut vis_device) = (0u64, 0u64, false);
     for g in groups {
         let (len, at, which) = match g.kind {
             GROUP_TEXTURE => (TEXTURE_RECORD.0, TEXTURE_RECORD.1, 0),
@@ -2839,8 +2963,18 @@ unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2]
                 return Err("barrier group: no resource");
             }
             let word = |k: usize| unsafe { base.add(k * 4).cast::<u32>().read_unaligned() };
-            if !enhanced_record_is_noop(word(0), word(1), word(2), word(3)) {
-                need_barrier = true;
+            let (sync_before, sync_after, access_before, access_after) = (word(0), word(1), word(2), word(3));
+            if !enhanced_record_is_noop(sync_before, sync_after, access_before, access_after) {
+                let bs = sync_to_scope(sync_before) & access_to_scope(access_before);
+                let as_ = sync_to_scope(sync_after) & access_to_scope(access_after);
+                if bs != 0 && as_ != 0 {
+                    need_barrier = true;
+                    before_scope |= bs;
+                    after_scope |= as_;
+                    if !access_is_pure_read(access_before) {
+                        vis_device = true;
+                    }
+                }
             }
             // A buffer is no target and has no clear waiting: only the order matters, which the barrier in
             // the stream keeps.
@@ -2849,7 +2983,8 @@ unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2]
             }
         }
     }
-    Ok((textures, records, need_barrier))
+    let scope = (before_scope & 0xf) | ((after_scope & 0xf) << 4) | if vis_device { SCOPE_VIS_DEVICE } else { 0 };
+    Ok((textures, records, need_barrier, scope))
 }
 
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
@@ -2866,8 +3001,8 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         ))
     };
     match read {
-        Err(why) => barrier_apply(this, Some(why), true, &[], Vec::new(), false, false, false),
-        Ok((textures, records, need_barrier)) => {
+        Err(why) => barrier_apply(this, Some(why), true, None, &[], Vec::new(), false, false, false),
+        Ok((textures, records, need_barrier, scope)) => {
             GROUP_COUNTS[1].fetch_add(1, Ordering::Relaxed);
             GROUP_COUNTS[2].fetch_add(records[0], Ordering::Relaxed);
             GROUP_COUNTS[3].fetch_add(records[1], Ordering::Relaxed);
@@ -2880,7 +3015,8 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             // is open while one waits (a clear ends it): whatever reads the target runs the clear first, a
             // pass that opens, a dispatch, a copy, the segment's end. A barrier reads nothing, so a clear of
             // a texture it names goes on waiting.
-            barrier_apply(this, None, true, &textures, Vec::new(), true, true, false);
+            let scoped = barrier_groups_scoped().then_some(scope);
+            barrier_apply(this, None, true, scoped, &textures, Vec::new(), true, true, false);
         }
     }
 }
@@ -3493,11 +3629,11 @@ impl Recording {
                     self.end_pass();
                     self.fresh(&from);
                     let s = &mut self.current.stream;
-                    s.barrier();
+                    emit_blit_before(s);
                     s.download(from.handle, level, slice, origin, src_size, buf.handle, 0, row, image);
                     s.barrier();
                     s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, dst_size);
-                    s.barrier();
+                    emit_blit_after(s);
                     to.gpu_wrote();
                     self.current.keep.extend([from, to]);
                     self.current.temp_buffers.push(TempBuffer(buf.handle));
@@ -3525,11 +3661,11 @@ impl Recording {
                     self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
                     self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
                     let s = &mut self.current.stream;
-                    s.barrier();
+                    emit_blit_before(s);
                     s.download(from.handle, level, slice, origin, size, buf.handle, 0, row, image);
                     s.barrier();
                     s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, size);
-                    s.barrier();
+                    emit_blit_after(s);
                     to.gpu_wrote();
                     self.current.keep.extend([from, to]);
                     self.current.temp_buffers.push(TempBuffer(buf.handle));
@@ -3563,11 +3699,11 @@ impl Recording {
                 self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
                 let s = &mut self.current.stream;
                 if bracket {
-                    s.barrier();
+                    emit_blit_before(s);
                 }
                 s.copy_texture((source, level, slice), origin, size, (to.handle, to_level, to_slice), at);
                 if bracket {
-                    s.barrier();
+                    emit_blit_after(s);
                 }
                 to.gpu_wrote();
                 self.current.keep.extend([from, to]);
@@ -3591,10 +3727,10 @@ impl Recording {
                 if let Some(place) = place.filter(|p| p.left as u64 >= bytes) {
                     self.end_pass();
                     let s = &mut self.current.stream;
-                    s.barrier();
+                    emit_blit_before(s);
                     s.upload(place.handle, place.offset, pitch, image, to.handle, level, slice, at, size);
                     s.fix_place(0, 1, base as u64 + offset, bytes);
-                    s.barrier();
+                    emit_blit_after(s);
                 } else {
                     let alloc = (bytes as usize).next_multiple_of(65536);
                     let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer(alloc)) else {
@@ -3602,9 +3738,9 @@ impl Recording {
                     };
                     self.end_pass();
                     let s = &mut self.current.stream;
-                    s.barrier();
+                    emit_blit_before(s);
                     s.upload(buf.handle, 0, pitch, image, to.handle, level, slice, at, size);
-                    s.barrier();
+                    emit_blit_after(s);
                     self.current.buffer_uploads.push(BufferUpload {
                         src_va: base as u64 + offset,
                         dst_ptr: buf.cpu as *mut u8,
@@ -3634,11 +3770,11 @@ impl Recording {
                     self.end_pass();
                     self.fresh(&from);
                     let s = &mut self.current.stream;
-                    s.barrier();
+                    emit_blit_before(s);
                     s.download(from.handle, level, slice, origin, size, place.handle, place.offset, pitch, image);
                     s.fix_place(9, 10, base as u64 + offset, bytes);
                     self.current.gpu_writes.push(((base as u64 + offset) as usize, bytes as usize));
-                    s.barrier();
+                    emit_blit_after(s);
                 } else {
                     let alloc = (bytes as usize).next_multiple_of(65536);
                     let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer(alloc)) else {
@@ -3647,9 +3783,9 @@ impl Recording {
                     self.end_pass();
                     self.fresh(&from);
                     let s = &mut self.current.stream;
-                    s.barrier();
+                    emit_blit_before(s);
                     s.download(from.handle, level, slice, origin, size, buf.handle, 0, pitch, image);
-                    s.barrier();
+                    emit_blit_after(s);
                     self.current.buffer_downloads.push(BufferDownload {
                         dst_va: base as u64 + offset,
                         src_ptr: buf.cpu as *const u8,
@@ -3679,7 +3815,7 @@ impl Recording {
         self.flush_clears_for(src);
         self.flush_clears_for(dst);
         self.end_pass();
-        self.current.stream.barrier();
+        emit_blit_before(&mut self.current.stream);
         let mut all = true;
         for slice in 0..layers {
             for level in 0..mips {
@@ -3687,7 +3823,7 @@ impl Recording {
                 all &= self.copy_region_inner(&location(dst, d), [0; 3], &location(src, s), None, false);
             }
         }
-        self.current.stream.barrier();
+        emit_blit_after(&mut self.current.stream);
         all
     }
 }
@@ -4272,10 +4408,26 @@ mod tests {
             BarrierGroup { kind: GROUP_TEXTURE, count: 0, records: std::ptr::null() },
         ];
         // SAFETY: the records above.
-        let (named, records, need_barrier) = unsafe { group_textures(&groups) }.unwrap();
+        let (named, records, need_barrier, scope) = unsafe { group_textures(&groups) }.unwrap();
         assert_eq!(named, [0x1000 as This, 0x2000 as This]);
         assert_eq!(records, [3, 1]);
         assert!(need_barrier);
+        assert_eq!(scope, (SCOPE_RENDER | SCOPE_DISPATCH) | (SCOPE_DISPATCH << 4) | SCOPE_VIS_DEVICE);
+
+        // Write-after-read (SHADER_RESOURCE -> UNORDERED_ACCESS) in compute needs no device cache flush.
+        let mut war = [0u8; 40];
+        war[0..4].copy_from_slice(&0x80u32.to_le_bytes());
+        war[4..8].copy_from_slice(&0x80u32.to_le_bytes());
+        war[8..12].copy_from_slice(&0x80u32.to_le_bytes()); // SHADER_RESOURCE
+        war[12..16].copy_from_slice(&0x10u32.to_le_bytes()); // UNORDERED_ACCESS
+        war[16..24].copy_from_slice(&0x6000usize.to_le_bytes());
+        let war_groups = [BarrierGroup { kind: GROUP_BUFFER, count: 1, records: war.as_ptr() }];
+        // SAFETY: the record above.
+        let (_, _, war_need, war_scope) = unsafe { group_textures(&war_groups) }.unwrap();
+        assert!(war_need);
+        assert_eq!(war_scope, SCOPE_DISPATCH | (SCOPE_DISPATCH << 4));
+        // NO_ACCESS before is a no-op (no prior writes to wait for).
+        assert!(enhanced_record_is_noop(0x80, 0x80, BARRIER_ACCESS_NO_ACCESS, 0x10));
 
         // Pure read-to-read and SYNC_NONE records need no GPU barrier.
         let mut rar = [0u8; 64];
@@ -4292,7 +4444,7 @@ mod tests {
             BarrierGroup { kind: GROUP_BUFFER, count: 1, records: no_sync.as_ptr() },
         ];
         // SAFETY: the records above.
-        let (_, _, noop_need) = unsafe { group_textures(&noop_groups) }.unwrap();
+        let (_, _, noop_need, _) = unsafe { group_textures(&noop_groups) }.unwrap();
         assert!(!noop_need);
         // COMMON access (0) is treated conservatively as needing a barrier when syncs are non-zero.
         assert!(!enhanced_record_is_noop(0x80, 0x80, 0, 0x80));

@@ -242,7 +242,8 @@ impl Stream {
     pub(crate) const BARRIER_WORD: u64 = Kind::Barrier as u64 | (1u64 << 16);
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
-        self.last_barrier = matches!(kind, Kind::Barrier);
+        // A scoped barrier (two words) is no plain one for the next to fold into.
+        self.last_barrier = matches!(kind, Kind::Barrier) && operands.is_empty();
         if !matches!(kind, Kind::Barrier | Kind::EndPass) {
             self.work += 1;
         }
@@ -432,6 +433,15 @@ impl Stream {
         } else if let Some(last) = self.words.last_mut() {
             // A barrier about textures alone just before becomes one about everything.
             *last &= !Self::BARRIER_TEXTURES;
+        }
+    }
+
+    /// Stage- and visibility-scoped barrier (two-word `K_BARRIER`, sahib453/WinMac 7214f39, for the Metal 4
+    /// command path): bits 0..3 the stages before (1 dispatch, 2 blit, 4 acceleration structure, 8 render),
+    /// bits 4..7 the stages after, bit 8 device cache visibility. The Metal 3 path takes it as a full barrier.
+    pub(crate) fn barrier_scoped(&mut self, flags: u64) {
+        if !self.last_barrier {
+            self.push(Kind::Barrier, &[flags]);
         }
     }
 
