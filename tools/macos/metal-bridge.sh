@@ -118,6 +118,8 @@ static void mtl4_cmd_init(void); // WINMAC_METAL4_CMD (mtl4-cmd-state.h)
 
 typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
+// #452: a present-side command buffer done more than WINMAC_MTL4_SLOW_MS after its commit is named (mtl4-cmd-state.h).
+static void mtl4_slow_note(const char *where, u64 commit_ns, double ks, double ke, double gs, double ge);
 
 // Raised whenever an entry, an argument struct or a stream command changes.
 #define ABI 31
@@ -3201,6 +3203,14 @@ static NTSTATUS present(void *p)
                 if (pqueue) [pc encodeSignalEvent:pevent value:++pseq];
                 mtl4_sync_from_m3(pc);
                 tl_own(pc, 'C');
+                {
+                    // #452: where a late frame waited, this copy (Metal 3 queue, after the present queue's pdone) or the present.
+                    u64 pc_commit_ns = now_ns();
+                    [pc addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                        mtl4_slow_note("present copy on the Metal 3 queue", pc_commit_ns,
+                                       done.kernelStartTime, done.kernelEndTime, done.GPUStartTime, done.GPUEndTime);
+                    }];
+                }
                 [pc commit];
             }
         }
@@ -3525,6 +3535,14 @@ static NTSTATUS present(void *p)
         else [commands presentDrawable:drawable];
         if (!pq) mtl4_sync_from_m3(commands);
         tl_own(commands, 'P');
+        {
+            u64 present_commit_ns = now_ns();
+            const char *present_where = pq ? "present on the present queue" : "present on the Metal 3 queue";
+            [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                mtl4_slow_note(present_where, present_commit_ns,
+                               done.kernelStartTime, done.kernelEndTime, done.GPUStartTime, done.GPUEndTime);
+            }];
+        }
         [commands commit];
         if (cap_at() >= 0) cap_at_present();
         else if (lv_frame) cap_present(lv_next - 1);
