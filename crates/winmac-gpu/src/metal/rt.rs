@@ -396,9 +396,12 @@ pub(crate) struct Built {
     /// builds in place, with the header, the contributions and the instance array of as many
     /// instances as the number beside it; each build copies its own into it on the list.
     side: Option<(Arc<Buffer>, usize)>,
-    /// A bottom level: its geometries' triangles, index types and vertex formats: a refit takes
-    /// the same.
-    shape: Vec<[u64; 3]>,
+    /// Ordered bottom-level geometry layouts. Never retain pointers to the call's buffers.
+    shape: Vec<[u64; 6]>,
+    /// Metal's size query result. A size match never implies unchanged geometry or instances.
+    sizes: [u64; 3],
+    /// Consecutive eligible updates, including scheduled full builds.
+    updates: u32,
     /// A bottom level built to allow compaction: where its compacted size is written.
     compacted: Option<Arc<SizeSlot>>,
 }
@@ -582,6 +585,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, compact: bool) {
             ranges: from.ranges.clone(),
             side: from.side.clone(),
             shape: from.shape.clone(),
+            sizes: from.sizes,
+            updates: from.updates,
             compacted: from.compacted.clone(),
         })
     };
@@ -627,7 +632,7 @@ fn usage(flags: u32, top: bool) -> u64 {
 }
 
 thread_local! {
-    /// Stage 3's switches as a test sets them for its own thread (bit 0 refit, 1 copy, 2 compact).
+    /// Stage 3's switches as a test sets them for its own thread (bit 0 refit, 1 copy, 2 compact, 3 force refresh).
     static TEST_SWITCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -753,6 +758,8 @@ pub(crate) fn copy_into(m: &Metal, stream: &mut Stream, dest: u64, source: u64, 
         ranges: Vec::new(),
         side: None,
         shape: from.shape.clone(),
+        sizes: from.sizes,
+        updates: from.updates,
         compacted: None,
     });
     map().insert(dest, built.clone());
@@ -792,10 +799,46 @@ fn stand_in(m: &Metal) -> Option<&'static StandIn> {
     .as_ref()
 }
 
+/// Maximum absolute coordinate accepted for RT transforms and vertex positions.
+const RT_MAX_COORD: f32 = 100_000.0;
+
+/// Geometry or instance transforms rejected for non-finite or out-of-range values.
+static BAD_TRANSFORMS: AtomicU64 = AtomicU64::new(0);
+
+/// `WINMAC_METAL_RT_CLAMP_PLAIN` (default on; `"0"` disables): clamp plain 16-bit and 32-bit
+/// index buffers on the GPU ahead of bottom-level builds so out-of-bounds indices cannot read
+/// past the geometry's vertex buffer.
+fn plain_clamp_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("WINMAC_METAL_RT_CLAMP_PLAIN").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// `WINMAC_METAL_RT_SANITIZE_FLOAT3` (default on; `"0"` disables): sanitize plain Float3
+/// (`vertex_format == 6`) vertex buffers on the GPU ahead of bottom-level builds, replacing
+/// non-finite or out-of-range coordinates with qNaN so Metal drops degenerate triangles.
+fn sanitize_float3_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("WINMAC_METAL_RT_SANITIZE_FLOAT3").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Returns true iff every float in a 3x4 transform is finite and within `RT_MAX_COORD`.
+fn transform_finite_and_bounded(words: &[u32; 12]) -> bool {
+    words.iter().all(|&b| {
+        let f = f32::from_bits(b);
+        f.is_finite() && f.abs() <= RT_MAX_COORD
+    })
+}
+
 /// `decoded_indices`: the bytes the indices' pass writes for `triangles`
 /// triangles, on 256 bytes: 12 a pair.
 fn decoded_indices(triangles: u32) -> u64 {
     (u64::from(triangles.div_ceil(2)) * 12).next_multiple_of(256)
+}
+
+/// The bytes the 32-bit plain index clamp pass writes for `triangles` triangles, on 256 bytes:
+/// 12 bytes per triangle.
+fn decoded_indices32(triangles: u32) -> u64 {
+    (u64::from(triangles) * 12).next_multiple_of(256)
 }
 
 /// The bytes of a call's decoded inputs that `g` takes ([`Decoded`]).
@@ -804,8 +847,17 @@ fn decoded_bytes(g: &Geometry) -> u64 {
     if triangles == 0 {
         return 0;
     }
-    let indices = if g.described.index_format == 53 { decoded_indices(triangles) } else { 0 };
-    let positions = if g.described.vertex_format == 16 { decoded_positions(g.described.vertices) } else { 0 };
+    let indices = match g.described.index_format {
+        53 => decoded_indices(triangles),
+        57 if plain_clamp_on() => decoded_indices(triangles),
+        42 if plain_clamp_on() => decoded_indices32(triangles),
+        _ => 0,
+    };
+    let positions = match g.described.vertex_format {
+        16 => decoded_positions(g.described.vertices),
+        6 if sanitize_float3_on() => decoded_positions(g.described.vertices),
+        _ => 0,
+    };
     indices + positions
 }
 
@@ -843,8 +895,9 @@ struct Decoded {
 /// (their triangles are made 0 0 0 by the pass), packed buffers with a triangle whose block
 /// is past the block records or whose indices lie past the sized bytes, packed buffers asked
 /// for more triangles than they hold, quantised headers with a number that is not finite,
-/// index buffers that could not be read.
-static CHECKED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// index buffers that could not be read, float3 vertex buffers with non-finite or out-of-range
+/// coordinates.
+static CHECKED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// Reads `g`'s inputs on the CPU as the build and the passes will read them on the GPU, and
 /// counts and says (the first twenty of a kind) what lies out of bounds.
@@ -926,6 +979,32 @@ fn check(dest: u64, index: usize, g: &Geometry) {
     {
         say(5, format!("a quantised header with a number that is not finite: {:?} mode {}", [0, 1, 2, 4, 5, 6].map(|i| f32::from_bits(header[i])), header[3]));
     }
+    if d.vertex_format == 6 && d.stride >= 12 && g.vertex_len > 0 && g.vertex_len <= (1 << 20) {
+        let mut vbytes = vec![0u8; g.vertex_len as usize];
+        if crate::host::read_into(d.vb as *const u8, &mut vbytes) {
+            let stride = d.stride as usize;
+            let mut bad = 0u32;
+            let mut first = [0.0f32; 3];
+            for v in 0..d.vertices as usize {
+                let at = v * stride;
+                let Some(slice) = vbytes.get(at..at + 12) else { break };
+                let p = [
+                    f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]),
+                    f32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]),
+                    f32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]),
+                ];
+                if p.iter().any(|&f| !f.is_finite() || f.abs() > RT_MAX_COORD) {
+                    if bad == 0 {
+                        first = p;
+                    }
+                    bad += 1;
+                }
+            }
+            if bad > 0 {
+                say(7, format!("{bad} non-finite or out-of-range float3 vertices (first {first:?})"));
+            }
+        }
+    }
 }
 
 /// One geometry as the library builds it, and the title addresses in it to resolve again at
@@ -968,6 +1047,25 @@ fn place(
         out.at += decoded_positions(d.vertices);
         out.passes.push(Pass { pass: RtPass::Positions, source: (source.handle, source.offset), va: header, len, out: at, count: d.vertices, argument: d.stride as u32, most: 0 });
         (out.buffer.handle, at, 12, FLOAT3, 12 * u64::from(d.vertices))
+    } else if d.vertex_format == 6 && sanitize_float3_on() && decoded.is_some() {
+        let vertices = held(d.vb, g.vertex_len)?;
+        if vertices.offset % 4 != 0 || d.stride % 4 != 0 {
+            return Err(Refusal::Alignment);
+        }
+        let out = decoded.as_deref_mut().unwrap();
+        let at = out.at;
+        out.at += decoded_positions(d.vertices);
+        out.passes.push(Pass {
+            pass: RtPass::Float3Positions,
+            source: (vertices.handle, vertices.offset),
+            va: d.vb,
+            len: g.vertex_len,
+            out: at,
+            count: d.vertices,
+            argument: d.stride as u32,
+            most: 0,
+        });
+        (out.buffer.handle, at, 12, FLOAT3, 12 * u64::from(d.vertices))
     } else {
         let format = attribute(d.vertex_format).ok_or(Refusal::VertexFormat)?;
         let vertices = held(d.vb, g.vertex_len)?;
@@ -997,8 +1095,31 @@ fn place(
             if indices.offset % size != 0 {
                 return Err(Refusal::Alignment);
             }
-            fixes.push((4, d.ib, g.index_len));
-            (indices.handle, indices.offset, size / 2, g.index_len)
+            if plain_clamp_on()
+                && let Some(out) = decoded.as_deref_mut()
+            {
+                let at = out.at;
+                let (pass, need, index_bytes) = if f == 57 {
+                    (RtPass::PlainIndices16, decoded_indices(triangles), 6 * u64::from(triangles))
+                } else {
+                    (RtPass::PlainIndices32, decoded_indices32(triangles), 12 * u64::from(triangles))
+                };
+                out.at += need;
+                out.passes.push(Pass {
+                    pass,
+                    source: (indices.handle, indices.offset),
+                    va: d.ib,
+                    len: g.index_len,
+                    out: at,
+                    count: triangles,
+                    argument: 0,
+                    most: d.vertices,
+                });
+                (out.buffer.handle, at, size / 2, index_bytes)
+            } else {
+                fixes.push((4, d.ib, g.index_len));
+                (indices.handle, indices.offset, size / 2, g.index_len)
+            }
         }
     };
     let (matrix, matrix_at) = transform.unwrap_or((0, 0));
@@ -1108,7 +1229,11 @@ pub(crate) fn prebuild_sizes(top: bool, flags: u32, count: u32, described: &[cra
             } else {
                 d.indices / 3
             };
-            let (stride, format) = if d.vertex_format == 16 { (12, FLOAT3) } else { (d.stride, attribute(d.vertex_format).unwrap_or(FLOAT3)) };
+            let (stride, format) = if d.vertex_format == 16 || (d.vertex_format == 6 && sanitize_float3_on()) {
+                (12, FLOAT3)
+            } else {
+                (d.stride, attribute(d.vertex_format).unwrap_or(FLOAT3))
+            };
             let kind = match d.index_format {
                 0 => 0,
                 42 => 2,
@@ -1131,12 +1256,65 @@ pub(crate) fn prebuild_sizes(top: bool, flags: u32, count: u32, described: &[cra
     (m.structure_sizes(&mut desc) && desc[0].size > 0).then(|| [desc[0].size, desc[0].scratch, desc[0].refit_scratch])
 }
 
+static SIZE_HITS: AtomicU64 = AtomicU64::new(0);
+static REFRESHES: AtomicU64 = AtomicU64::new(0);
+
+/// Fields that determine the triangle descriptor in the bridge's rt_bottom.
+/// Offsets and buffer identities select data, not the size of the hierarchy.
+fn layout(w: &RtGeometry) -> [u64; 6] {
+    [w[7], w[6], w[3], w[2], w[8], u64::from(w[9] != 0)]
+}
+
+fn size_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("WINMAC_METAL_RT_REUSE_SIZES").is_ok_and(|v| v.trim() == "0"))
+}
+
+fn refresh_interval() -> u32 {
+    if test_switch(1) {
+        return u32::from(test_switch(8));
+    }
+    static EVERY: OnceLock<u32> = OnceLock::new();
+    *EVERY.get_or_init(|| std::env::var("WINMAC_METAL_RT_REBUILD_EVERY").ok()
+        .and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// Spread the first rebuild over the interval, then rebuild every N eligible
+/// updates. An address only chooses the phase. Every update still reads fresh data.
+fn refresh_due(dest: u64, previous: u32, interval: u32) -> bool {
+    if interval == 0 {
+        return false;
+    }
+    let phase = ((dest >> 8).wrapping_mul(0x9e3779b97f4a7c15) >> 32) as u32 % interval;
+    (u64::from(previous) + u64::from(phase) + 1) % u64::from(interval) == 0
+}
+
 /// A job placed: its geometries' words and their fix-ups, its triangles.
 struct Placed {
     job: Job,
     words: Vec<RtGeometry>,
     fixes: Vec<(usize, u64, u64)>,
     triangles: u64,
+}
+
+/// Query only layouts without a previous result, keeping the build order intact.
+fn query_missing(descs: &mut [RtDesc], query: impl FnOnce(&mut [RtDesc]) -> bool) -> bool {
+    let hits = descs.iter().filter(|d| d.size != 0).count();
+    if hits == 0 {
+        return descs.is_empty() || query(descs);
+    }
+    SIZE_HITS.fetch_add(hits as u64, Ordering::Relaxed);
+    if hits == descs.len() {
+        return true;
+    }
+    let mut pending: Vec<_> = descs.iter().copied().filter(|d| d.size == 0).collect();
+    if !query(&mut pending) {
+        return false;
+    }
+    for (d, result) in descs.iter_mut().filter(|d| d.size == 0).zip(pending) {
+        *d = result;
+    }
+    true
 }
 
 /// Records `jobs` into `stream` in their order, and maps what they build. Returns what the
@@ -1203,7 +1381,15 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         for (i, g) in p.job.geometries.iter().enumerate() {
             let transform = match (&matrices, &g.transform) {
                 (Some(b), Some((_, bytes))) if g.triangles() > 0 => {
-                    b.write(48 * matrix, bytes);
+                    if transform_finite_and_bounded(bytes) {
+                        b.write(48 * matrix, bytes);
+                    } else {
+                        let k = BAD_TRANSFORMS.fetch_add(1, Ordering::Relaxed);
+                        if k < 20 {
+                            tracing::warn!(dest = format_args!("{:#x}", p.job.dest), geometry = i, "metal rt: sanitized non-finite or out-of-range geometry transform");
+                        }
+                        b.write(48 * matrix, &[0u32; 12]);
+                    }
                     matrix += 1;
                     Some((b.handle, 48 * (matrix as u64 - 1)))
                 }
@@ -1242,15 +1428,31 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
     let mut descs: Vec<RtDesc> = placed
         .iter()
         .filter(|p| p.job.top || p.triangles > 0)
-        .map(|p| RtDesc {
-            top: u64::from(p.job.top),
-            count: if p.job.top { p.job.instances.len().max(1) as u64 } else { p.words.len() as u64 },
-            geometries: p.words.as_ptr() as u64,
-            usage: usage(p.job.flags, p.job.top),
-            ..Default::default()
+        .map(|p| {
+            let usage = usage(p.job.flags, p.job.top);
+            let mut desc = RtDesc {
+                top: u64::from(p.job.top),
+                count: if p.job.top { p.job.instances.len().max(1) as u64 } else { p.words.len() as u64 },
+                geometries: p.words.as_ptr() as u64,
+                usage,
+                ..Default::default()
+            };
+            // rt_top's only variable sizing inputs are maxInstanceCount and usage.
+            // The object and scratch sizes can be reused even as instances move.
+            if (p.job.top || (usage & 1 != 0 && p.job.flags & 0x20 != 0)) && size_reuse()
+                && let Some(s) = structure(p.job.dest)
+                && s.top == p.job.top && s.usage == usage && s.sizes[0] > 0
+                && match s.top {
+                    true => s.members.max(1) == desc.count,
+                    false => s.shape.iter().copied().eq(p.words.iter().map(layout)),
+                }
+            {
+                [desc.size, desc.scratch, desc.refit_scratch] = s.sizes;
+            }
+            desc
         })
         .collect();
-    if !descs.is_empty() && !m.structure_sizes(&mut descs) {
+    if !query_missing(&mut descs, |pending| m.structure_sizes(pending)) {
         refuse_all(&placed.into_iter().map(|p| p.job).collect::<Vec<_>>());
         return kept;
     }
@@ -1265,11 +1467,12 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             stream.rt_decode(p.pass, p.source, (d.buffer.handle, p.out), p.count, p.argument, p.most, unmapped);
             stream.fix_place(1, 2, p.va, p.len);
             match p.pass {
-                RtPass::Indices => count(C_DECODED, 1),
+                RtPass::Indices | RtPass::PlainIndices16 | RtPass::PlainIndices32 => count(C_DECODED, 1),
                 RtPass::Positions => {
                     count(C_POSITIONS, 1);
                     count(C_POSITION_VERTICES, u64::from(p.count));
                 }
+                RtPass::Float3Positions => {}
             }
         }
         kept.push(Kept::Buffer(d.buffer));
@@ -1284,8 +1487,21 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         })
         .collect();
     let mut sized = descs.into_iter();
+    // Defer compacted-size queries and top-level side-buffer copies past the build loop so
+    // consecutive bottom-level and top-level builds overlap on the GPU without Accel<->Blit stalls
+    // (from sahib453/WinMac ef7c4f4). A build into a structure whose size query is still pending
+    // asks the pending ones first, so each query reads the build it was made for.
+    let mut pending_sizes: Vec<(Handle, (Handle, u64))> = Vec::new();
+    let mut size_dests: Vec<u64> = Vec::new();
+    let mut pending_side_copies: Vec<((Handle, u64), (Handle, u64), u64)> = Vec::new();
     for (p, copy) in placed.into_iter().zip(copies) {
         let Placed { job, words, fixes, triangles } = p;
+        if size_dests.contains(&job.dest) {
+            for (handle, slot) in pending_sizes.drain(..) {
+                stream.rt_size(handle, slot);
+            }
+            size_dests.clear();
+        }
         if !job.top && triangles == 0 {
             count(C_EMPTY, 1);
             let built = Arc::new(Built {
@@ -1301,6 +1517,8 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 ranges: Vec::new(),
                 side: None,
                 shape: Vec::new(),
+                sizes: [0; 3],
+                updates: 0,
                 compacted: None,
             });
             map().insert(job.dest, built);
@@ -1316,11 +1534,18 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             .filter(|s| !ordered || s.side.as_ref().is_some_and(|(_, capacity)| *capacity >= job.instances.len()));
         let mut side = standing.as_ref().and_then(|s| s.side.clone()).filter(|_| ordered);
         // Stage 3: an update where the structure stands, built to be refitted, of the same geometries.
-        let shape: Vec<[u64; 3]> = if job.top { Vec::new() } else { words.iter().map(|w| [w[7], w[6], w[3]]).collect() };
-        let refit = job.flags & 0x20 != 0 && standing.as_ref().is_some_and(|s| s.usage & 1 != 0 && s.shape == shape);
+        let shape: Vec<_> = words.iter().map(layout).collect();
+        let eligible = job.flags & 0x20 != 0 && standing.as_ref().is_some_and(|s| s.usage & 1 != 0 && s.shape == shape);
+        let previous = standing.as_ref().map_or(0, |s| s.updates);
+        let refresh = eligible && refresh_due(job.dest, previous, refresh_interval());
+        let refit = eligible && !refresh;
+        let updates = if eligible { previous.wrapping_add(1) } else { 0 };
         if job.flags & 0x20 != 0 {
             if refit {
                 STAGE3[0].fetch_add(1, Ordering::Relaxed);
+            } else if refresh {
+                REFRESHES.fetch_add(1, Ordering::Relaxed);
+                count(C_UPDATES, 1);
             } else {
                 STAGE3[1].fetch_add(1, Ordering::Relaxed);
                 count(C_UPDATES, 1);
@@ -1363,13 +1588,18 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 side = Some((made, capacity));
             }
             if let Some((side, capacity)) = side.as_ref().filter(|_| n > 0) {
-                stream.copy((data.handle, CONTRIBUTIONS_AT as u64), (side.handle, CONTRIBUTIONS_AT as u64), 4 * n);
-                stream.copy((data.handle, array_at(n as usize) as u64), (side.handle, side_array_at(*capacity) as u64), 4 * n);
+                pending_side_copies.push(((data.handle, CONTRIBUTIONS_AT as u64), (side.handle, CONTRIBUTIONS_AT as u64), 4 * n));
+                pending_side_copies.push(((data.handle, array_at(n as usize) as u64), (side.handle, side_array_at(*capacity) as u64), 4 * n));
             }
             stream.build_top(object.handle, desc.usage, desc.scratch, (data.handle, records_at(n as usize) as u64), (data.handle, COUNT_AT as u64), n.max(1));
             count(C_TOPS, 1);
-            let built = Arc::new(Built { object, top: true, empty: false, shared: false, usage: desc.usage, data: Some(data), holds, members: n, positions: None, ranges, side, shape: Vec::new(), compacted: None });
-            if let Some(view) = view.filter(|_| crate::mac_switches::metal_rt_view()) {
+            let built = Arc::new(Built {
+                object, top: true, empty: false, shared: false, usage: desc.usage,
+                data: Some(data), holds, members: n, positions: None, ranges, side,
+                shape: Vec::new(), sizes: [desc.size, desc.scratch, desc.refit_scratch],
+                updates: 0, compacted: None,
+            });
+            if let Some(view) = view {
                 stream.rt_view(built.object.handle, None, VIEW_SIZE, view);
             }
             built
@@ -1386,19 +1616,26 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             // (`WINMAC_METAL_RT=only`: every full build, as the title may ask the size of any.)
             let compacted = if !refit && ((job.flags & 2 != 0 && compact_on()) || crate::mac_switches::metal_rt_only()) { SizeSlot::take() } else { None };
             if let (Some(slot), Some(sizes)) = (&compacted, sizes()) {
-                stream.rt_size(object.handle, (sizes.buffer.handle(), slot.0));
+                pending_sizes.push((object.handle, (sizes.buffer.handle(), slot.0)));
+                size_dests.push(job.dest);
             }
             // (a refit keeps the size its build wrote)
             let compacted = compacted.or_else(|| standing_slot.clone().filter(|_| refit));
             count(C_BOTTOMS, 1);
             count(C_TRIANGLES, triangles);
-            Arc::new(Built { object, top: false, empty: false, shared: false, usage: desc.usage, data: None, holds: Vec::new(), members: triangles, positions: copy, ranges: Vec::new(), side: None, shape, compacted })
+            Arc::new(Built { object, top: false, empty: false, shared: false, usage: desc.usage, data: None, holds: Vec::new(), members: triangles, positions: copy, ranges: Vec::new(), side: None, shape, sizes: [desc.size, desc.scratch, desc.refit_scratch], updates, compacted })
         };
         if rehydrate {
             count(C_REHYDRATES, 1);
         }
         kept.push(Kept::Building(built.clone()));
         map().insert(job.dest, built);
+    }
+    for (handle, slot) in pending_sizes {
+        stream.rt_size(handle, slot);
+    }
+    for (src, dst, bytes) in pending_side_copies {
+        stream.copy(src, dst, bytes);
     }
     kept
 }
@@ -1445,20 +1682,21 @@ const _: () = assert!(size_of::<Record>() == 72);
 fn instances(m: &Metal, job: &Job, top: &Object, stand: &StandIn) -> Option<(Arc<Buffer>, Vec<Arc<Object>>, Option<[f32; 6]>, Vec<Arc<Range>>)> {
     let n = job.instances.len();
     let records = records_at(n);
-    let data = Buffer::new(m, array_at(n) + 4 * n.max(1))?;
-    let mut array = Vec::with_capacity(n);
+    let array = array_at(n);
+    let data = Buffer::new(m, array + 4 * n.max(1))?;
     let mut ranges: Vec<Arc<Range>> = Vec::new();
     data.write(0, &[top.id, data.gpu + CONTRIBUTIONS_AT as u64]);
     data.write(COUNT_AT, &[n as u32]);
-    let mut contributions = Vec::with_capacity(n);
-    let mut written = Vec::with_capacity(n);
+    // Fill the new shared buffer directly, before publishing it to any command.
+    // Each record, contribution and position offset has its own aligned region.
     let mut holds: Vec<Arc<Object>> = vec![stand.object.clone()];
-    let mut held: HashSet<Handle> = HashSet::new();
-    let mut positions = Vec::new();
+    let mut held: HashSet<Handle> = HashSet::with_capacity(n);
+    let mut stats = InstanceStats::default();
+    let mut positions = crate::mac_switches::metal_rt_view().then(|| Vec::with_capacity(n));
     let (mut unbuilt, mut null) = (0u64, 0u64);
     {
         let map = map_read();
-        for d in &job.instances {
+        for (i, d) in job.instances.iter().enumerate() {
             let bottom = u64::from(d[14]) | u64::from(d[15]) << 32;
             let mut copy = NONE;
             let named = match bottom {
@@ -1468,13 +1706,15 @@ fn instances(m: &Metal, job: &Job, top: &Object, stand: &StandIn) -> Option<(Arc
                 }
                 at => match map.get(&at) {
                     Some(b) if !b.top && !b.empty => {
-                        WITHOUT[0].fetch_add(1, Ordering::Relaxed);
-                        if b.positions.is_none() {
-                            WITHOUT[if b.shared { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
-                        }
+                        stats.named += 1;
                         if let Some(r) = &b.positions {
                             copy = r.at as u32;
-                            if !held.contains(&b.object.handle) {
+                        } else {
+                            stats.missing[usize::from(!b.shared)] += 1;
+                        }
+                        if held.insert(b.object.handle) {
+                            holds.push(b.object.clone());
+                            if let Some(r) = &b.positions {
                                 ranges.push(r.clone());
                             }
                         }
@@ -1487,34 +1727,42 @@ fn instances(m: &Metal, job: &Job, top: &Object, stand: &StandIn) -> Option<(Arc
                     }
                 },
             };
-            let (id, mask) = match named {
-                Some(object) => {
-                    if held.insert(object.handle) {
-                        holds.push(object.clone());
-                    }
-                    positions.push([f32::from_bits(d[3]), f32::from_bits(d[7]), f32::from_bits(d[11])]);
-                    (object.id, d[12] >> 24)
+            let mut raw_tf = [0u32; 12];
+            raw_tf.copy_from_slice(&d[..12]);
+            // An instance whose transform is not finite or out of range is the stand-in, so that the
+            // builder makes no top-level box of it (from sahib453/WinMac ba0508c).
+            let tf_ok = transform_finite_and_bounded(&raw_tf);
+            if named.is_some() && !tf_ok {
+                let k = BAD_TRANSFORMS.fetch_add(1, Ordering::Relaxed);
+                if k < 20 {
+                    tracing::warn!(dest = format_args!("{:#x}", job.dest), instance = i, "metal rt: sanitized non-finite or out-of-range instance transform");
                 }
-                None => (stand.object.id, 0),
+            }
+            let (id, mask, transform) = match named {
+                Some(object) if tf_ok => {
+                    let p = [f32::from_bits(d[3]), f32::from_bits(d[7]), f32::from_bits(d[11])];
+                    stats.include(p);
+                    if let Some(v) = &mut positions {
+                        v.push(p);
+                    }
+                    (object.id, d[12] >> 24, raw_tf)
+                }
+                _ => (stand.object.id, 0, [0u32; 12]),
             };
-            let mut transform = [0u32; 12];
-            transform.copy_from_slice(&d[..12]);
-            written.push(Record { transform, options: (d[13] >> 24) & 0xF, mask, table: 0, user: d[12] & 0x00FF_FFFF, bottom: id });
-            contributions.push(d[13] & 0x00FF_FFFF);
-            array.push(copy);
+            let record = Record { transform, options: (d[13] >> 24) & 0xF, mask, table: 0, user: d[12] & 0x00FF_FFFF, bottom: id };
+            data.write(records + i * size_of::<Record>(), &[record]);
+            data.write(CONTRIBUTIONS_AT + 4 * i, &[d[13] & 0x00FF_FFFF]);
+            data.write(array + 4 * i, &[copy]);
         }
     }
-    data.write(CONTRIBUTIONS_AT, &contributions);
-    data.write(records, &written);
-    data.write(array_at(n), &array);
-    seen_top(job.dest, n as u64, positions.len() as u64, &positions);
+    stats.publish(job.dest, n as u64);
     // The view shows the scene's top level: the title builds several a frame (in the night
     // scene five: two of the scene, of 2,887 and 851 instances, one whose 70 instances are
     // all of packed geometry, and last two of one instance each), so the newest is not it.
     // The one with the most instances that name a built bottom level, as of the last line.
-    let most = VIEW_MOST.load(Ordering::Relaxed);
-    let shown = positions.len() as u64 * 10 >= most * 9;
-    let view = if shown { view_of(&mut positions) } else { None };
+    let view = positions.as_mut()
+        .filter(|_| stats.named * 10 >= VIEW_MOST.load(Ordering::Relaxed) * 9)
+        .and_then(view_of);
     count(C_INSTANCES, n as u64);
     count(C_UNBUILT, unbuilt);
     count(C_NULL, null);
@@ -1530,17 +1778,41 @@ type Seen = (u64, u64, u64, [f32; 3], [f32; 3]);
 static VIEW_MOST: AtomicU64 = AtomicU64::new(0);
 static TOPS: Mutex<BTreeMap<u64, Seen>> = Mutex::new(BTreeMap::new());
 
-fn seen_top(at: u64, instances: u64, named: u64, positions: &[[f32; 3]]) {
-    let (mut low, mut high) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-    for p in positions.iter().filter(|p| p.iter().all(|c| c.is_finite())) {
-        for k in 0..3 {
-            low[k] = low[k].min(p[k]);
-            high[k] = high[k].max(p[k]);
+// Aggregate the counters locally instead of taking an atomic operation
+// for each instance while holding the structure table's read lock.
+struct InstanceStats {
+    named: u64,
+    missing: [u64; 2],
+    low: [f32; 3],
+    high: [f32; 3],
+}
+
+impl Default for InstanceStats {
+    fn default() -> Self {
+        Self { named: 0, missing: [0; 2], low: [f32::INFINITY; 3], high: [f32::NEG_INFINITY; 3] }
+    }
+}
+
+impl InstanceStats {
+    fn include(&mut self, p: [f32; 3]) {
+        if p.iter().all(|c| c.is_finite()) {
+            for (k, c) in p.into_iter().enumerate() {
+                self.low[k] = self.low[k].min(c);
+                self.high[k] = self.high[k].max(c);
+            }
         }
     }
-    let mut tops = TOPS.lock().unwrap_or_else(|e| e.into_inner());
-    let builds = tops.get(&at).map_or(0, |t| t.0) + 1;
-    tops.insert(at, (builds, instances, named, low, high));
+
+    fn publish(&self, at: u64, instances: u64) {
+        for (counter, n) in WITHOUT.iter().zip([self.named, self.missing[0], self.missing[1]]) {
+            if n != 0 {
+                counter.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+        let mut tops = TOPS.lock().unwrap_or_else(|e| e.into_inner());
+        let builds = tops.get(&at).map_or(0, |t| t.0) + 1;
+        tops.insert(at, (builds, instances, self.named, self.low, self.high));
+    }
 }
 
 /// The view's texture, in texels.
@@ -1653,6 +1925,18 @@ static WALKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// A dispatch of program `hash`, which walks and has no replacement taken, is dropped: counted,
 /// and the program said once.
+/// `WINMAC_RAY_QUERIES=1` (a diagnostic): the first dispatch of each program that traces a host structure,
+/// a replacement's or a translation's own (`winmac_shader::emit::queries`): which of the title's views its
+/// slot was bound for, and whether the view named a structure.
+pub(crate) fn query_bound(hash: &str, slot: u8, dword: u32, named: bool) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        tracing::info!(hash, slot, dword, named, "ray queries: a program's first dispatch that traces: its structure view is bound");
+    }
+}
+
 pub(crate) fn walk_dropped(hash: &str) {
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     WALKS[0].fetch_add(1, Ordering::Relaxed);
@@ -1775,12 +2059,16 @@ pub(crate) fn tick() {
     );
     *last = Some((now, c.to_vec()));
     if crate::mac_switches::metal_rt_check() {
-        let k: [u64; 7] = std::array::from_fn(|i| CHECKED[i].load(Ordering::Relaxed));
+        let k: [u64; 8] = std::array::from_fn(|i| CHECKED[i].load(Ordering::Relaxed));
         tracing::info!(
             "metal rt check: {} geometries read; a plain index past the vertices {}; packed: an index past the vertices {}, a read past the buffer {}, \
-             more triangles asked than held {}; a quantised header not finite {}; indices unreadable {}",
-            k[0], k[1], k[2], k[3], k[4], k[5], k[6]
+             more triangles asked than held {}; a quantised header not finite {}; indices unreadable {}; float3 vertices invalid {}",
+            k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]
         );
+    }
+    let bad_tf = BAD_TRANSFORMS.load(Ordering::Relaxed);
+    if bad_tf > 0 {
+        tracing::info!("metal rt: sanitized bad transforms: {}", bad_tf);
     }
     if crate::mac_switches::metal_rt_free() {
         let f: [u64; 6] = std::array::from_fn(|i| FREED[i].load(Ordering::Relaxed));
@@ -1816,6 +2104,10 @@ pub(crate) fn tick() {
     );
     let s3: [u64; 7] = std::array::from_fn(|i| STAGE3[i].load(Ordering::Relaxed));
     if s3.iter().any(|&n| n != 0) || refit_on() || copy_on() {
+        tracing::info!(
+            "metal rt: size queries reused {}, periodic rebuilds {} (interval {})",
+            SIZE_HITS.load(Ordering::Relaxed), REFRESHES.load(Ordering::Relaxed), refresh_interval()
+        );
         tracing::info!(
             "metal rt: stage 3: refits {}, updates built in full where no refit could be {}; copies as structures of their own {}, of them compacted {} \
              ({:.1} MiB saved), compacting copies cloned for want of the size {}; top levels' copies shared {}",
@@ -1873,6 +2165,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn instance_bounds_ignore_nonfinite_transforms() {
+        let mut stats = InstanceStats::default();
+        stats.include([2., -4., 6.]);
+        stats.include([-10., f32::NAN, 99.]);
+        stats.include([f32::INFINITY, -100., 9.]);
+        stats.include([1., 8., -5.]);
+        assert_eq!(stats.low, [1., -4., -5.]);
+        assert_eq!(stats.high, [2., 8., 6.]);
+    }
+
+    #[test]
+    fn rt_update_layout_ignores_locations_but_checks_all_descriptor_fields() {
+        let words = [7, 16, 12, 30, 8, 4, 1, 2, 1, 0, 0, 36, 12];
+        for i in 0..words.len() {
+            let mut changed = words;
+            changed[i] += 1;
+            assert_eq!(layout(&words) != layout(&changed), matches!(i, 2 | 3 | 6 | 7 | 8 | 9), "word {i}");
+        }
+    }
+
+    #[test]
+    fn rt_update_sizes_preserve_order_and_failure() {
+        let hit = RtDesc { size: 10, scratch: 11, refit_scratch: 12, ..Default::default() };
+        let miss = RtDesc::default();
+        assert!(query_missing(&mut [], |_| panic!("empty batch")));
+        assert!(query_missing(&mut [hit], |_| panic!("already sized")));
+        assert!(!query_missing(&mut [miss], |_| false));
+        let mut batch = [miss, hit, miss];
+        assert!(!query_missing(&mut batch, |_| false));
+        assert!(query_missing(&mut batch, |pending| {
+            assert_eq!(pending.len(), 2);
+            pending[0].size = 20;
+            pending[1].size = 30;
+            true
+        }));
+        assert_eq!(batch.map(|d| d.size), [20, 10, 30]);
+        assert_eq!((batch[1].scratch, batch[1].refit_scratch), (11, 12));
+    }
+
+    #[test]
+    fn rt_update_rebuild_schedule_is_staggered_and_optional() {
+        let mut phases = HashSet::new();
+        for dest in (1..=64).map(|i| i * 256) {
+            assert!(!refresh_due(dest, 0, 0));
+            assert!(refresh_due(dest, 0, 1));
+            let due: Vec<_> = (0..96).filter(|&n| refresh_due(dest, n, 32)).collect();
+            assert_eq!(due.len(), 3);
+            assert_eq!(due, [due[0], due[0] + 32, due[0] + 64]);
+            phases.insert(due[0]);
+        }
+        assert!(phases.len() > 1);
+    }
+
+    #[test]
     fn a_top_levels_records_start_on_64_bytes_after_its_contributions() {
         assert_eq!(records_at(0), 128);
         assert_eq!(records_at(1), 192);
@@ -1914,5 +2260,66 @@ mod tests {
         assert_eq!(usage(8, true), 2);
         assert_eq!(usage(1 | 2 | 4 | 16, true), 0);
         assert_eq!(usage(1 | 8, false), 2, "a refit is asked for only under its switch");
+    }
+
+    #[test]
+    fn transform_sanitization_rejects_nonfinite_and_extreme() {
+        let mut identity = [0u32; 12];
+        identity[0] = 1.0f32.to_bits();
+        identity[5] = 1.0f32.to_bits();
+        identity[10] = 1.0f32.to_bits();
+        identity[3] = (-3500.0f32).to_bits();
+        identity[7] = 4200.0f32.to_bits();
+        identity[11] = 199.0f32.to_bits();
+        assert!(transform_finite_and_bounded(&identity));
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 200_000.0, -200_000.0] {
+            let mut tf = identity;
+            tf[7] = bad.to_bits();
+            assert!(!transform_finite_and_bounded(&tf), "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn decoded_bytes_accounts_for_plain_indices_when_clamped() {
+        let make = |index_format: u32, vertex_format: u32, indices: u32| Geometry {
+            described: crate::rt::Described {
+                flags: 1,
+                index_format,
+                vertex_format,
+                transform: 0,
+                indices,
+                vertices: 64,
+                ib: 0x1000,
+                vb: 0x2000,
+                stride: 12,
+                swap: false,
+            },
+            vertex_len: 64 * 12,
+            index_len: u64::from(indices) * 4,
+            transform: None,
+        };
+        assert_eq!(decoded_indices32(1), 256);
+        assert_eq!(decoded_indices32(22), 512);
+        // Non-Float3 vertex format (Half4 = 10) isolates index-only sizing.
+        assert_eq!(decoded_bytes(&make(0, 10, 0)), 0);
+        assert_eq!(decoded_bytes(&make(53, 10, 90)), decoded_indices(30));
+        if plain_clamp_on() {
+            assert_eq!(decoded_bytes(&make(57, 10, 90)), decoded_indices(30));
+            assert_eq!(decoded_bytes(&make(42, 10, 90)), decoded_indices32(30));
+        } else {
+            assert_eq!(decoded_bytes(&make(57, 10, 90)), 0);
+            assert_eq!(decoded_bytes(&make(42, 10, 90)), 0);
+        }
+        // Float3 (format 6) adds decoded_positions(64) when sanitization is enabled.
+        let pos_bytes = if sanitize_float3_on() { decoded_positions(64) } else { 0 };
+        assert_eq!(decoded_bytes(&make(53, 6, 90)), decoded_indices(30) + pos_bytes);
+        if plain_clamp_on() {
+            assert_eq!(decoded_bytes(&make(57, 6, 90)), decoded_indices(30) + pos_bytes);
+            assert_eq!(decoded_bytes(&make(42, 6, 90)), decoded_indices32(30) + pos_bytes);
+        } else {
+            assert_eq!(decoded_bytes(&make(57, 6, 90)), pos_bytes);
+            assert_eq!(decoded_bytes(&make(42, 6, 90)), pos_bytes);
+        }
     }
 }

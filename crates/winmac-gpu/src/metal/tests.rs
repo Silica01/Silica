@@ -2858,6 +2858,22 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     let whole = run(&mut s);
     assert!(near(whole, 65536 / 4), "the unit square: {whole} hits");
     let first = rt::structure(bottom).expect("the bottom level").object.handle;
+    // A matching instance count can reuse the sizes, but must still upload
+    // a changed transform. Then grow the instance list and restore the first
+    // square at a different index, with a masked-out instance between them.
+    let mut shifted = over(top, bottom);
+    shifted.instances[0][3] = 3.0f32.to_bits();
+    let outside = shifted.instances[0];
+    kept.extend(rt::record_jobs(m, &mut s, vec![shifted], false));
+    trace(&mut s, top);
+    assert_eq!(run(&mut s), 0, "the translated square is outside the view");
+    let mut grown = over(top, bottom);
+    grown.instances.insert(0, [0; 16]);
+    grown.instances.insert(0, outside);
+    grown.count = 3;
+    kept.extend(rt::record_jobs(m, &mut s, vec![grown], false));
+    trace(&mut s, top);
+    assert_eq!(run(&mut s), whole, "the third instance is the original square");
     // The vertices move (the square is now half as wide): an update is a refit of the same object.
     place(0.5);
     let (more, _pins) = memory::collecting(|| {
@@ -2871,6 +2887,22 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     assert!(near(moved, 65536 / 16), "the square at half its side after the refit: {moved} hits");
     let after = rt::stage3();
     assert_eq!((after[0] - before[0], rt::structure(bottom).expect("it").object.handle), (1, first), "one refit, where the structure stood");
+    // Another update with the same buffers and layout but different vertex data.
+    // Force a scheduled full build, then verify that its compacted copy also sees the change.
+    rt::switches_for_test(7 | 8);
+    place(0.75);
+    let (more, _pins) = memory::collecting(|| {
+        let mut kept = rt::record_jobs(m, &mut s, vec![grid(3 | 0x20)], false);
+        kept.extend(rt::record_jobs(m, &mut s, vec![over(top, bottom)], false));
+        kept
+    });
+    kept.extend(more);
+    trace(&mut s, top);
+    let refreshed = run(&mut s);
+    assert!(near(refreshed, 65536 * 9 / 64), "the resized square after rebuilding: {refreshed} hits");
+    assert_eq!(rt::stage3()[0], after[0], "the scheduled build did not refit");
+    assert_eq!(rt::structure(bottom).expect("it").object.handle, first);
+    rt::switches_for_test(7);
     // The title's compacting copy: a structure of its own, smaller, that traces the same.
     let source_size = rt::structure(bottom).expect("it").object.size;
     let made = rt::copy_into(m, &mut s, copy, bottom, true);
@@ -2881,10 +2913,10 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     kept.extend(rt::record_jobs(m, &mut s, vec![over(top_of_copy, copy)], false));
     trace(&mut s, top_of_copy);
     let through_copy = run(&mut s);
-    assert_eq!(through_copy, moved, "the compacted copy traces as its source");
+    assert_eq!(through_copy, refreshed, "the compacted copy traces as its source");
     let after = rt::stage3();
     assert_eq!((after[2] - before[2], after[3] - before[3]), (1, 1), "one copy, compacted");
-    println!("{name}: {whole} hits, {moved} after the refit, {through_copy} through the compacted copy of {} bytes for {source_size}", copied.object.size);
+    println!("{name}: {whole} hits, {moved} after the refit, {refreshed} after rebuilding, {through_copy} through the compacted copy of {} bytes for {source_size}", copied.object.size);
     drop(copied);
     // Ended while a submission that traces them is in flight: nothing faults, and the trace is whole.
     trace(&mut s, top_of_copy);
@@ -2895,7 +2927,7 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     // What the submission names is the list's to keep until it has run, as a segment keeps it in the game.
     drop(kept);
     // SAFETY: as above.
-    assert_eq!(unsafe { (counts.cpu as *const u32).read_volatile() }, moved);
+    assert_eq!(unsafe { (counts.cpu as *const u32).read_volatile() }, refreshed);
     rt::switches_for_test(0);
     memory::unwrap(memory.at as usize, 0);
     m.release(counts.handle);
