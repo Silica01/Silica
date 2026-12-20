@@ -387,6 +387,9 @@ pub(crate) struct Recording {
     heaps: [usize; 2],
     /// Cached `(start, end, step, twin)` for bound `[view, sampler]` heaps.
     heap_spans: [Option<(u64, u64, u64, &'static crate::descriptor::metal::MetalHeap)>; 2],
+    /// Scratch: the title memory a dispatch may read, and may write ([`Recording::dispatch_reach`]).
+    reach_reads: Vec<(u64, u64)>,
+    reach_writes: Vec<(u64, u64)>,
     /// Reusable scratch buffers for `arguments_into` (avoiding per-draw/dispatch Vec allocs).
     arg_buf: Vec<u8>,
     stage_args: Vec<(RenderStage, Vec<u8>, ArgFixes)>,
@@ -2517,6 +2520,10 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
                 }
             }
         }
+        // A dispatch of no groups runs nothing: it ends no pass and takes no encoder.
+        if groups.contains(&0) {
+            return;
+        }
         let Some(p) = crate::metal::metal()
             .and(form.or_else(|| crate::pipeline::metal_pipeline(r.pipeline as This)))
             .filter(|p| p.compute)
@@ -2572,8 +2579,24 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             return;
         }
         r.apply_pending_twin_uses();
+        // A barrier held at the end of the stream goes behind a dispatch that conflicts with nothing recorded
+        // since the last point of order: it need not wait for the ones before it (`barrier_reach`). What this
+        // dispatch may touch is kept for the barriers after it.
+        let reach = barrier_reach();
+        let known = reach && r.dispatch_reach(p);
+        let held = if reach && r.current.stream.holds_barrier() { r.barrier_before_dispatch(known) } else { None };
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
+        if reach {
+            if known {
+                r.current.stream.run_touch(&r.reach_reads, &r.reach_writes);
+            } else {
+                r.current.stream.run_poison();
+            }
+        }
+        if let Some(flags) = held {
+            r.current.stream.barrier_held(flags);
+        }
         if p.barrier_after {
             r.current.stream.barrier();
         }
@@ -2689,6 +2712,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
         global_barrier.then_some(WHY[usize::from(global_why.min(8))]),
         need_barrier,
         None,
+        false,
         &touched,
         syncs,
         false,
@@ -2708,7 +2732,8 @@ fn texture_barriers() -> bool {
 
 /// What a barrier does to the recording: `global` (and why, for the log) when it may be about anything, else
 /// about the resources `touched`. `ends_pass`: the open pass ends whatever its targets are. `clears_wait`: a
-/// clear waiting for the next pass on one of `touched` goes on waiting. `textures_only`: the barrier is
+/// clear waiting for the next pass on one of `touched` goes on waiting. `hold`: a scoped barrier is held at the
+/// stream's end (`barrier_reach`). `textures_only`: the barrier is
 /// about textures alone (`texture_barriers`).
 #[allow(clippy::too_many_arguments)]
 fn barrier_apply(
@@ -2716,6 +2741,7 @@ fn barrier_apply(
     global: Option<&'static str>,
     need_barrier: bool,
     scope: Option<u64>,
+    hold: bool,
     touched: &[This],
     syncs: Vec<(Arc<MetalTexture>, bool)>,
     ends_pass: bool,
@@ -2755,7 +2781,11 @@ fn barrier_apply(
             }
         }
         if need_barrier {
-            if let Some(flags) = scope {
+            if let (Some(flags), true) = (scope, hold) {
+                // Held: a dispatch that conflicts with nothing recorded before it goes ahead of it
+                // (`barrier_reach`).
+                r.current.stream.barrier_held(flags);
+            } else if let Some(flags) = scope {
                 r.current.stream.barrier_scoped(flags);
             } else if textures_only {
                 r.current.stream.barrier_textures();
@@ -3074,6 +3104,136 @@ unsafe fn audit_named(groups: &[BarrierGroup]) -> Option<(Vec<crate::barrier_aud
     Some((named, drains))
 }
 
+/// mac, `WINMAC_METAL_BARRIER_REACH=1` (off unless set; needs `WINMAC_METAL_SCOPED_BARRIERS`): a barrier the
+/// title asks for with barrier groups is about the textures and buffers it names. Metal's barriers are about
+/// stages, so each made the next dispatch wait for every one before it, about 690 times a frame, most of
+/// them for dispatches that have nothing to do with that memory. With the switch such a barrier is held at
+/// the end of the stream, and a dispatch whose program reaches memory only through its root views and the
+/// descriptors of its tables, none of them in the memory the barrier names, is recorded ahead of it. Any other
+/// command, and a dispatch of a program that reads title memory at addresses it computes or indexes the heap
+/// itself, leaves the barrier before it, as without the switch.
+fn barrier_reach() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WINMAC_METAL_BARRIER_REACH").is_ok_and(|v| v.trim() == "1") && barrier_groups_scoped();
+        if on {
+            tracing::info!("WINMAC_METAL_BARRIER_REACH=1: a barrier group's barrier waits for a dispatch that reaches the memory it names");
+        }
+        on
+    })
+}
+
+/// A root view's bytes from its address, where the program's reads are not bounded: the most a view is taken
+/// to span when it is checked against a barrier's memory.
+const ROOT_VIEW_SPAN: u64 = 64 << 20;
+
+/// Dispatches recorded with a barrier held: those that went ahead of it; held barriers dropped before a
+/// dispatch that reaches their memory when nothing since the last point of order touched it; those kept
+/// before a dispatch that depends on them; those kept before a dispatch whose reach cannot be told.
+static REACH_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// A diagnostic: why a held barrier was kept (`Stream::run_conflict_why`).
+static KEPT_WHY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// `vVIE`, the tag of a descriptor slot that holds a view record (`crate::descriptor`).
+const VIEW_TAG_WORD: u32 = u32::from_le_bytes(*b"vVIE");
+
+thread_local! {
+    /// The memory of views by their record words (index and generation), as [`crate::descriptor::view_ranges`]
+    /// told it: a record names the same view while it is current.
+    static VIEW_RANGES: std::cell::RefCell<std::collections::HashMap<u64, ([(u64, u64); 2], bool)>> = std::cell::RefCell::new(Default::default());
+}
+
+impl Recording {
+    /// The title memory the dispatch about to be recorded with compute pipeline `p` may read, into
+    /// `self.reach_reads`, and may write, into `self.reach_writes`: its root views (taken as written) and the
+    /// views its tables' descriptors name (an unordered access view as written). `false`: it cannot be told
+    /// (a program that reads title memory at addresses it computes or indexes the heap itself, a replacement,
+    /// a table outside the bound heaps, a view with no bound).
+    fn dispatch_reach(&mut self, p: &crate::pipeline::metal::MetalPipeline) -> bool {
+        self.reach_reads.clear();
+        self.reach_writes.clear();
+        let Some(translated) = p.stages.first().and_then(|s| s.0.translated()) else { return false };
+        let host = &translated.host;
+        if host.memory || host.heap || host.root_srvs.contains(&crate::shader_replace::SLOT_TABLES) {
+            return false;
+        }
+        for root in &self.roots[1] {
+            if let Root::View(address) = *root
+                && address != 0
+            {
+                self.reach_writes.push((address, address.saturating_add(ROOT_VIEW_SPAN)));
+            }
+        }
+        for u in translated.used.iter().filter(|u| u.root == RootType::Table) {
+            let Some(&Root::Table(handle)) = self.roots[1].get(usize::from(u.slot)) else { continue };
+            let at = handle + u64::from(u.table_offset_dwords) * 4;
+            if !self.heap_spans.into_iter().flatten().any(|span| at >= span.0 && at + 12 <= span.1) {
+                return false;
+            }
+            // SAFETY: a descriptor slot of a bound heap, in title memory.
+            let words = unsafe { (at as *const [u32; 3]).read_unaligned() };
+            let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+            let cached = VIEW_RANGES.with(|c| c.borrow().get(&key).copied());
+            let (ranges, unordered) = match cached {
+                Some(r) if words[0] == VIEW_TAG_WORD => r,
+                _ => {
+                    let Some(r) = crate::descriptor::view_ranges(words) else { return false };
+                    if words[0] == VIEW_TAG_WORD {
+                        VIEW_RANGES.with(|c| {
+                            let mut c = c.borrow_mut();
+                            if c.len() >= 1 << 16 {
+                                c.clear();
+                            }
+                            c.insert(key, r);
+                        });
+                    }
+                    r
+                }
+            };
+            let into = if unordered || u.kind == winmac_shader::native::ResourceType::Uav { &mut self.reach_writes } else { &mut self.reach_reads };
+            for r in ranges {
+                if r != (0, 0) && !into.contains(&r) {
+                    into.push(r);
+                }
+            }
+        }
+        true
+    }
+
+    /// What becomes of the barrier held at the end of the stream before the dispatch whose reach
+    /// [`Recording::dispatch_reach`] just told (`known`). `Some(scope)`: taken out, to be held again after
+    /// the dispatch: nothing recorded since the last point of order wrote what the dispatch touches or touched
+    /// what it writes, so it has nothing to wait for. `None`: it stays before the dispatch, whose reach is not
+    /// known or which conflicts with something before it. The title's barriers name the memory they are
+    /// about, but the title also counts on them between dispatches that share other memory (its exposure
+    /// reads the histogram after a barrier that names only where the exposure goes), so what the barrier
+    /// names decides nothing here.
+    fn barrier_before_dispatch(&mut self, known: bool) -> Option<u64> {
+        let count = |n: usize| {
+            let seen = REACH_COUNTS[n].fetch_add(1, Ordering::Relaxed);
+            if n == 1 && seen % 100_000 == 99_999 {
+                tracing::info!(
+                    ahead = REACH_COUNTS[0].load(Ordering::Relaxed),
+                    kept = seen + 1,
+                    untold = REACH_COUNTS[2].load(Ordering::Relaxed),
+                    kept_why = ?std::array::from_fn::<u64, 6, _>(|i| KEPT_WHY[i].load(Ordering::Relaxed)),
+                    "barriers by reach: dispatches recorded ahead of a held barrier, barriers kept before a dispatch that conflicts with one before it, kept before one whose reach cannot be told"
+                );
+            }
+        };
+        if !known {
+            count(2);
+            return None;
+        }
+        if self.current.stream.run_conflicts(&self.reach_reads, &self.reach_writes) {
+            KEPT_WHY[self.current.stream.run_conflict_why(&self.reach_reads, &self.reach_writes, ROOT_VIEW_SPAN)].fetch_add(1, Ordering::Relaxed);
+            count(1);
+            return None;
+        }
+        count(0);
+        self.current.stream.take_held_barrier()
+    }
+}
+
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     GROUP_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     if crate::barrier_audit::on() {
@@ -3098,7 +3258,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         ))
     };
     match read {
-        Err(why) => barrier_apply(this, Some(why), true, None, &[], Vec::new(), false, false, false),
+        Err(why) => barrier_apply(this, Some(why), true, None, false, &[], Vec::new(), false, false, false),
         Ok((textures, records, need_barrier, scope)) => {
             GROUP_COUNTS[1].fetch_add(1, Ordering::Relaxed);
             GROUP_COUNTS[2].fetch_add(records[0], Ordering::Relaxed);
@@ -3113,7 +3273,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             // pass that opens, a dispatch, a copy, the segment's end. A barrier reads nothing, so a clear of
             // a texture it names goes on waiting.
             let scoped = barrier_groups_scoped().then_some(scope);
-            barrier_apply(this, None, true, scoped, &textures, Vec::new(), true, true, false);
+            barrier_apply(this, None, true, scoped, need_barrier && barrier_reach(), &textures, Vec::new(), true, true, false);
         }
     }
 }

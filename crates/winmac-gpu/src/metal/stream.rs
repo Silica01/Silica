@@ -241,6 +241,17 @@ pub(crate) struct Stream {
     last_kept: usize,
     /// Whether the most recently pushed command was a barrier (deduplicates consecutive barriers).
     last_barrier: bool,
+    /// The word index of the last command when it is a held barrier ([`Stream::barrier_held`]).
+    held: Option<usize>,
+    /// Title memory (`[start, end)`) the dispatches recorded since the last point of order may read, and may
+    /// write ([`Stream::run_touch`]). A point of order: a barrier between dispatches that stays in the
+    /// stream, a render pass's start or end.
+    run_reads: Vec<(u64, u64)>,
+    run_writes: Vec<(u64, u64)>,
+    /// Whether everything recorded since then is in them. Not so at a stream's start (streams are
+    /// joined at submission with no order between them), after any other command, after a dispatch whose reach
+    /// is not known, with more ranges than are kept.
+    run_known: bool,
 }
 
 impl Stream {
@@ -253,10 +264,30 @@ impl Stream {
         if !matches!(kind, Kind::Barrier | Kind::EndPass) {
             self.work += 1;
         }
+        // A held barrier with something recorded after it stays where it is.
+        if let Some(at) = self.held.take()
+            && self.words[at + 1] & 1 != 0
+            && self.words[at + 1] & 16 != 0
+        {
+            self.run_clear();
+        }
         match kind {
-            Kind::Pass => self.pass_at = Some(self.words.len() + 1),
-            Kind::EndPass => self.pass_at = None,
-            _ => {}
+            Kind::Dispatch => {}
+            Kind::Pass => {
+                self.pass_at = Some(self.words.len() + 1);
+                self.run_clear();
+            }
+            Kind::EndPass => {
+                self.pass_at = None;
+                self.run_clear();
+            }
+            Kind::Barrier => {
+                // One between dispatches (unscoped, or scoped from dispatches to dispatches).
+                if operands.first().is_none_or(|f| f & 1 != 0 && f & 16 != 0) {
+                    self.run_clear();
+                }
+            }
+            _ => self.run_known = false,
         }
         self.last_op = self.words.len() + 1;
         let len = operands.len() as u64 + 1;
@@ -433,8 +464,10 @@ impl Stream {
         );
     }
 
+    #[track_caller]
     pub(crate) fn barrier(&mut self) {
         if !self.last_barrier {
+            barrier_census(std::panic::Location::caller(), None);
             self.push(Kind::Barrier, &[]);
         } else if let Some(last) = self.words.last_mut() {
             // A barrier about textures alone just before becomes one about everything.
@@ -445,8 +478,10 @@ impl Stream {
     /// Stage- and visibility-scoped barrier (two-word `K_BARRIER`, sahib453/WinMac 7214f39, for the Metal 4
     /// command path): bits 0..3 the stages before (1 dispatch, 2 blit, 4 acceleration structure, 8 render),
     /// bits 4..7 the stages after, bit 8 device cache visibility. The Metal 3 path takes it as a full barrier.
+    #[track_caller]
     pub(crate) fn barrier_scoped(&mut self, flags: u64) {
         if !self.last_barrier {
+            barrier_census(std::panic::Location::caller(), Some(flags));
             self.push(Kind::Barrier, &[flags]);
         }
     }
@@ -465,6 +500,109 @@ impl Stream {
                 *last |= Self::BARRIER_TEXTURES;
             }
         }
+    }
+
+    /// A scoped barrier ([`Stream::barrier_scoped`]) that is held while it is the last command: one the
+    /// recorder may take out again ([`Stream::take_held_barrier`]) for a command that does not need it to go
+    /// first, and put back after that command. Any other command recorded after it leaves it where it is.
+    pub(crate) fn barrier_held(&mut self, flags: u64) {
+        if let Some(at) = self.held {
+            // The one held also covers these stages and this visibility.
+            self.words[at + 1] |= flags;
+            return;
+        }
+        // Recorded as [`Stream::push`] does, without ending the run: it may be taken out again.
+        let at = self.words.len();
+        self.last_barrier = false;
+        self.last_op = at + 1;
+        self.words.push(Kind::Barrier as u64 | 2 << 16);
+        self.words.push(flags);
+        self.commands += 1;
+        self.held = Some(at);
+    }
+
+    fn run_clear(&mut self) {
+        self.run_reads.clear();
+        self.run_writes.clear();
+        self.run_known = true;
+    }
+
+    /// The dispatch just recorded may read `reads` and write `writes` of title memory.
+    pub(crate) fn run_touch(&mut self, reads: &[(u64, u64)], writes: &[(u64, u64)]) {
+        for (kept, new) in [(&mut self.run_reads, reads), (&mut self.run_writes, writes)] {
+            for r in new {
+                if !kept.contains(r) {
+                    kept.push(*r);
+                }
+            }
+        }
+        if self.run_reads.len() + self.run_writes.len() > 1024 {
+            self.run_known = false;
+        }
+    }
+
+    /// The dispatch just recorded may touch memory that cannot be told.
+    pub(crate) fn run_poison(&mut self) {
+        self.run_known = false;
+    }
+
+    /// Whether a dispatch that may read `reads` and write `writes` has to come after something recorded since
+    /// the last point of order: it writes what one of them may read or write, or reads what one may write, or
+    /// what they touched is not all known.
+    pub(crate) fn run_conflicts(&self, reads: &[(u64, u64)], writes: &[(u64, u64)]) -> bool {
+        let hit = |these: &[(u64, u64)], those: &[(u64, u64)]| these.iter().any(|&(s, e)| those.iter().any(|&(a, b)| s < b && a < e));
+        !self.run_known || hit(writes, &self.run_reads) || hit(writes, &self.run_writes) || hit(reads, &self.run_writes)
+    }
+
+    /// A diagnostic of [`Stream::run_conflicts`]: 0 not all known, 1 with a range of `span` bytes (a root
+    /// view), 2 a write of what was written, 3 a read of what was written, 4 a write of what was read; 5 none.
+    pub(crate) fn run_conflict_why(&self, reads: &[(u64, u64)], writes: &[(u64, u64)], span: u64) -> usize {
+        if !self.run_known {
+            return 0;
+        }
+        let hit = |these: &[(u64, u64)], those: &[(u64, u64)]| -> Option<bool> {
+            let mut found = None;
+            for &(s, e) in these {
+                for &(a, b) in those {
+                    if s < b && a < e {
+                        let root = e - s == span || b - a == span;
+                        if !root {
+                            return Some(false);
+                        }
+                        found = Some(true);
+                    }
+                }
+            }
+            found
+        };
+        let (ww, rw, wr) = (hit(writes, &self.run_writes), hit(reads, &self.run_writes), hit(writes, &self.run_reads));
+        if ww == Some(false) {
+            2
+        } else if rw == Some(false) {
+            3
+        } else if wr == Some(false) {
+            4
+        } else if ww.is_some() || rw.is_some() || wr.is_some() {
+            1
+        } else {
+            5
+        }
+    }
+
+    /// Whether the last command is a held barrier.
+    pub(crate) fn holds_barrier(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Takes the held barrier out of the stream: its scope, to give [`Stream::barrier_held`] after the command
+    /// that goes ahead of it. `None`: the last command is no held barrier.
+    pub(crate) fn take_held_barrier(&mut self) -> Option<u64> {
+        let at = self.held.take()?;
+        debug_assert_eq!(at + 2, self.words.len());
+        let flags = self.words[at + 1];
+        self.words.truncate(at);
+        self.commands -= 1;
+        Some(flags)
     }
 
     pub(crate) fn copy(&mut self, from: (Handle, u64), to: (Handle, u64), bytes: u64) {
@@ -1116,5 +1254,37 @@ mod tests {
         assert_eq!(w[49], 32 | 10 << 16);
         assert_eq!(&w[50..59], &[1, 7, 48, 60, 256, 100, 8, 0, 77]);
         assert_eq!(s.fixups[1].fix, Fix::Place { handle: 51, offset: 52 }, "the pass's source");
+    }
+}
+
+/// `WINMAC_BARRIER_CENSUS=1` (a diagnostic): which places of the layer put barriers into the stream, counted by
+/// source line (and scope word, for a scoped one) and logged every 20,000 barriers.
+fn barrier_census(at: &'static std::panic::Location<'static>, scope: Option<u64>) {
+    use std::sync::{Mutex, OnceLock};
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("WINMAC_BARRIER_CENSUS")) {
+        return;
+    }
+    static SEEN: Mutex<(u64, Vec<((&'static str, u32, u64), u64)>)> = Mutex::new((0, Vec::new()));
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (at.file(), at.line(), scope.unwrap_or(u64::MAX));
+    match seen.1.iter_mut().find(|e| e.0 == key) {
+        Some(e) => e.1 += 1,
+        None => seen.1.push((key, 1)),
+    }
+    seen.0 += 1;
+    if seen.0 % 20_000 == 0 {
+        seen.1.sort_by(|a, b| b.1.cmp(&a.1));
+        let text: Vec<String> = seen
+            .1
+            .iter()
+            .take(16)
+            .map(|((file, line, scope), n)| {
+                let file = file.rsplit('/').next().unwrap_or(file);
+                if *scope == u64::MAX { format!("{file}:{line} {n}") } else { format!("{file}:{line} scope {scope:#x} {n}") }
+            })
+            .collect();
+        tracing::info!(frame = crate::frame::current(), "barrier census: {}", text.join("; "));
+        seen.1.clear();
     }
 }

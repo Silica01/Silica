@@ -11,6 +11,9 @@
 //! buffer; one that takes descriptors from the heap at computed indices, a descriptor array, or a view of memory
 //! without a resource object may reach anything. Such reaches are counted apart ("unknown"), so the share of
 //! barriers proven unneeded is a lower bound.
+//!
+//! Every 5 s it also lists the twelve programs with the most barriers after one of their dispatches: how many, how
+//! many of those have a dispatch of the same program next, and the same verdicts per program.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,6 +41,8 @@ pub(crate) struct Program {
     any_buffer: bool,
     /// Heap at computed indices: anything.
     any: bool,
+    /// The program's hash, for the per-program counts.
+    hash: Arc<str>,
 }
 
 static PROGRAMS: OnceLock<RwLock<HashMap<String, Arc<Program>>>> = OnceLock::new();
@@ -49,7 +54,7 @@ fn programs() -> &'static RwLock<HashMap<String, Arc<Program>>> {
 /// What a compute program can reach, made once from its translation.
 pub(crate) fn note_program(hash: &str, used: &[winmac_shader::UsedResource], memory: bool, heap: bool) -> Arc<Program> {
     use winmac_shader::{ResourceType, RootType};
-    let mut p = Program { any_buffer: memory, any: heap, ..Default::default() };
+    let mut p = Program { any_buffer: memory, any: heap, hash: hash.into(), ..Default::default() };
     for u in used {
         if matches!(u.kind, ResourceType::Sampler) {
             continue;
@@ -164,6 +169,9 @@ struct Pending {
     dispatches: u32,
     hit: bool,
     unknown: bool,
+    /// The program of the list's last dispatch before the barrier, and of the first one after it.
+    before: Option<Arc<str>>,
+    after: Option<Arc<str>>,
 }
 
 /// A list's audit state (part of its recording).
@@ -171,6 +179,24 @@ struct Pending {
 pub(crate) struct ListAudit {
     pending: Option<Pending>,
     reach: Vec<Reach>,
+    /// The program of the list's last dispatch (none: not noted, or no dispatch yet).
+    last: Option<Arc<str>>,
+}
+
+// Per program, by the dispatch before a barrier: its dispatches, the barriers after one of them, of those needed,
+// unneeded, unknown, with no dispatch before the next, and with a dispatch of the same program next.
+const P_DISPATCHES: usize = 0;
+const P_BARRIERS: usize = 1;
+const P_NEEDED: usize = 2;
+const P_UNNEEDED: usize = 3;
+const P_UNKNOWN: usize = 4;
+const P_NO_DISPATCH: usize = 5;
+const P_SAME_NEXT: usize = 6;
+static PER_PROGRAM: Mutex<Option<HashMap<Arc<str>, [u64; 7]>>> = Mutex::new(None);
+
+fn per_program(hash: &Arc<str>, f: impl FnOnce(&mut [u64; 7])) {
+    let mut m = PER_PROGRAM.lock().unwrap_or_else(|e| e.into_inner());
+    f(m.get_or_insert_with(HashMap::new).entry(hash.clone()).or_default());
 }
 
 const C_BARRIERS: usize = 0;
@@ -202,6 +228,19 @@ impl ListAudit {
             C_UNNEEDED
         };
         COUNTS[k].fetch_add(1, Ordering::Relaxed);
+        if let Some(before) = &p.before {
+            let same = p.after.as_ref().is_some_and(|a| a == before);
+            per_program(before, |c| {
+                c[P_BARRIERS] += 1;
+                c[match k {
+                    C_NO_DISPATCH => P_NO_DISPATCH,
+                    C_NEEDED => P_NEEDED,
+                    C_UNKNOWN => P_UNKNOWN,
+                    _ => P_UNNEEDED,
+                }] += 1;
+                c[P_SAME_NEXT] += u64::from(same);
+            });
+        }
     }
 
     /// The title's barrier call: `named` when it was read and holds a dispatch-to-dispatch barrier; `drains`
@@ -215,7 +254,7 @@ impl ListAudit {
         }
         if let Some(named) = named {
             COUNTS[C_BARRIERS].fetch_add(1, Ordering::Relaxed);
-            self.pending = Some(Pending { named, ..Default::default() });
+            self.pending = Some(Pending { named, before: self.last.clone(), ..Default::default() });
         }
         report();
     }
@@ -235,7 +274,14 @@ impl ListAudit {
         if reach.contains(&Reach::Any) {
             COUNTS[C_DISPATCH_ANY].fetch_add(1, Ordering::Relaxed);
         }
+        self.last = program.map(|p| p.hash.clone());
+        if let Some(h) = &self.last {
+            per_program(h, |c| c[P_DISPATCHES] += 1);
+        }
         if let Some(p) = self.pending.as_mut() {
+            if p.dispatches == 0 {
+                p.after = self.last.clone();
+            }
             p.dispatches += 1;
             if !p.hit {
                 for n in &p.named {
@@ -255,6 +301,30 @@ impl ListAudit {
     /// The list closes: the encoder's end waits for everything.
     pub(crate) fn close(&mut self) {
         self.finish();
+        self.last = None;
+    }
+}
+
+/// The twelve programs with the most barriers after one of their dispatches (5 s), with what reached them.
+fn report_programs() {
+    let Some(m) = PER_PROGRAM.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let mut rows: Vec<_> = m.into_iter().filter(|(_, c)| c[P_BARRIERS] > 0).collect();
+    rows.sort_by_key(|(_, c)| std::cmp::Reverse(c[P_BARRIERS]));
+    for (hash, c) in rows.into_iter().take(12) {
+        let (any, any_buffer) = program(&hash).map_or((true, true), |p| (p.any, p.any_buffer));
+        tracing::info!(
+            hash = &*hash,
+            dispatches = c[P_DISPATCHES],
+            barriers_after = c[P_BARRIERS],
+            same_program_next = c[P_SAME_NEXT],
+            needed = c[P_NEEDED],
+            unneeded = c[P_UNNEEDED],
+            unknown = c[P_UNKNOWN],
+            no_dispatch_after = c[P_NO_DISPATCH],
+            reaches_any = any,
+            reaches_any_buffer = any_buffer,
+            "metal barrier audit by program (5 s): the title's barriers after a dispatch of it"
+        );
     }
 }
 
@@ -271,8 +341,10 @@ fn report() {
     drop(last);
     let c: [u64; 11] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if first {
+        PER_PROGRAM.lock().unwrap_or_else(|e| e.into_inner()).take();
         return;
     }
+    report_programs();
     tracing::info!(
         barriers = c[C_BARRIERS],
         needed = c[C_NEEDED],
