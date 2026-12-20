@@ -7144,17 +7144,19 @@ static void label_pipe(id<MTLCommandEncoder> enc, u64 pipe)
     NSString *l = enc.label;
     enc.label = l.length ? [l stringByAppendingFormat:@" %llx", pipe] : [NSString stringWithFormat:@"c %llx", pipe];
 }
-static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n)
+// Accounts one submission's encoder start/end timestamps (GPU ticks, two per encoder). The Metal 3 path feeds it
+// from a counter sample buffer (gt_account), the Metal 4 path from an MTL4CounterHeap (mtl4-compat.h).
+static void gt_account_ticks(const uint64_t *t, const struct gt_rec *rec, int n, double tick_ns)
 {
-    NSData *data = [sb resolveCounterRange:NSMakeRange(0, 2 * (NSUInteger)n)];
-    if (!data || data.length < 16 * (NSUInteger)n) return;
-    const uint64_t *t = data.bytes;
     MTLTimestamp cpu = 0, gpu = 0;
     [device sampleTimestamps:&cpu gpuTimestamp:&gpu];
     os_unfair_lock_lock(&gt_lock);
     if (!gt.clock_set) { gt.clock_set = 1; gt.cpu0 = cpu; gt.gpu0 = gpu; }
     else if (cpu > gt.cpu0 + 200000000ull && gpu > gt.gpu0) gt.ns_per_tick = (double)(cpu - gt.cpu0) / (double)(gpu - gt.gpu0);
-    if (gt.ns_per_tick > 0) {
+    // tick_ns > 0: the caller's timestamps are in a clock of their own (a Metal 4 counter heap's, at the device's
+    // queryTimestampFrequency), not the sample buffer's that the calibration above measures.
+    const double npt = tick_ns > 0 ? tick_ns : gt.ns_per_tick;
+    if (npt > 0) {
         // WINMAC_METAL_GPU_TIMES=4: every encoder of a submission with its start and length on the GPU's clock, in
         // the order encoded, and what was encoded untimed ahead of it, for four submissions of 60 encoders or more
         // (one every 20 s, the first after 60 s). For seeing whose time an interval is: the encoders run one after
@@ -7172,14 +7174,14 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                   for (int j = 0; j < n; j++) { uint64_t a = t[2 * j], b = t[2 * j + 1]; if (!a || a == ~0ull || b == ~0ull || b < a) continue;
                       sum += (double)(b - a); if (a < base) base = a; if ((double)b > hi) hi = (double)b; }
                   fprintf(stderr, "winmac_metal: timeline %u: %d encoders in the submission, their times add up to %.2f ms, first start to last end %.2f ms\n",
-                          k, n, sum * gt.ns_per_tick / 1e6, (hi - (double)base) * gt.ns_per_tick / 1e6);
+                          k, n, sum * npt / 1e6, (hi - (double)base) * npt / 1e6);
                   for (int j = 0; j < n; j++) {
                       uint64_t a = t[2 * j], b = t[2 * j + 1];
                       if (rec[j].pre_copies || rec[j].pre_fills || rec[j].pre_tex)
                           fprintf(stderr, "winmac_metal:     untimed ahead of %d: %u buffer copies, %u fills (%.2f MiB together), %u texture copies\n",
                                   j, rec[j].pre_copies, rec[j].pre_fills, (double)rec[j].pre_bytes / 1048576.0, rec[j].pre_tex);
                       if (!a || a == ~0ull || b == ~0ull) { fprintf(stderr, "winmac_metal:   %d: no sample\n", j); continue; }
-                      double at = ((double)a - (double)base) * gt.ns_per_tick / 1e3, len = ((double)b - (double)a) * gt.ns_per_tick / 1e3;
+                      double at = ((double)a - (double)base) * npt / 1e3, len = ((double)b - (double)a) * npt / 1e3;
                       if (rec[j].kind == 0) fprintf(stderr, "winmac_metal:   %d: compute start %.0f us, %.0f us long, %u dispatches, first %ux%ux%u of %ux%ux%u, pipeline %#llx\n",
                                                     j, at, len, rec[j].calls, rec[j].gx, rec[j].gy, rec[j].gz, rec[j].tx, rec[j].ty, rec[j].tz, rec[j].pipe);
                       else fprintf(stderr, "winmac_metal:   %d: render %ux%u start %.0f us, %.0f us long, %u draws\n", j, rec[j].w, rec[j].h, at, len, rec[j].calls);
@@ -7189,10 +7191,11 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
         uint64_t prev_end = 0;
         for (int i = 0; i < n; i++) {
             uint64_t a = t[2 * i], b = t[2 * i + 1];
-            if (a == ~0ull || b == ~0ull || b < a) continue;
-            double ms = (double)(b - a) * gt.ns_per_tick / 1e6;
+            // A slot never written reads as 0 or all ones (an invalidated Metal 4 counter heap entry): skipped.
+            if (!a || a == ~0ull || b == ~0ull || b < a) continue;
+            double ms = (double)(b - a) * npt / 1e6;
             uint64_t from = a > prev_end ? a : prev_end;
-            double ex = b > from ? (double)(b - from) * gt.ns_per_tick / 1e6 : 0.0;
+            double ex = b > from ? (double)(b - from) * npt / 1e6 : 0.0;
             if (b > prev_end) prev_end = b;
             int k = rec[i].kind;
             gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls; gt.excl[k] += ex;
@@ -7283,6 +7286,12 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
         memset(gt.top_ms, 0, sizeof gt.top_ms); gt.submits = 0; gt.last_ns = now;
     }
     os_unfair_lock_unlock(&gt_lock);
+}
+static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n)
+{
+    NSData *data = [sb resolveCounterRange:NSMakeRange(0, 2 * (NSUInteger)n)];
+    if (!data || data.length < 16 * (NSUInteger)n) return;
+    gt_account_ticks(data.bytes, rec, n, 0);
 }
 
 // WINMAC_METAL_SUBMIT_SPLIT=<ms>: where a submission's CPU time goes. Each submission is cut into waiting for the

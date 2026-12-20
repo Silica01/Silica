@@ -71,12 +71,31 @@ static inline u64 clamp_bytes(const u64 *o, int mode)
 static inline void pace_residency(id<MTLResidencySet> set) { [set commit]; }
 static inline void commit_timed(id<MTLCommandBuffer> cb) { [cb commit]; }
 
-// --- GPU timestamps: off on the Metal 4 queue ---
+// --- GPU timestamps on the Metal 4 queue (WINMAC_METAL_GPU_TIMES=1..4, as on Metal 3) ---
 
-static inline int gt_env_level(void) { return 0; }
+static inline int gt_env_level(void)
+{
+    static int level = -1;
+    if (level < 0) {
+        const char *e = getenv("WINMAC_METAL_GPU_TIMES");
+        level = e ? atoi(e) : 0;
+        if (level < 0) level = 0;
+    }
+    return level;
+}
+// The counter heap's resolved entries, two per encoder, are ticks of the device's timestamp clock
+// (queryTimestampFrequency), not the Metal 3 sample buffer's clock: with raw_ticks they are scaled by that
+// frequency (the calibrated scale gave times ~40x too small). The bridge's accounting (gt_account_ticks) prints
+// the 5 s summary.
 static inline void gt_account_timestamps(const uint64_t *t, const struct gt_rec *rec, int n, int raw_ticks)
 {
-    (void)t; (void)rec; (void)n; (void)raw_ticks;
+    static double tick_ns = -1;
+    if (tick_ns < 0) {
+        uint64_t hz = 0;
+        if (@available(macOS 26.0, *)) hz = [device queryTimestampFrequency];
+        tick_ns = hz ? 1e9 / (double)hz : 0;
+    }
+    gt_account_ticks(t, rec, n, raw_ticks ? tick_ns : 0);
 }
 
 // --- Ambient: no depth cache (this bridge's ambient pass has none) ---
