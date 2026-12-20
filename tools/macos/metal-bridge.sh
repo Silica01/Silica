@@ -458,7 +458,9 @@ static _Atomic u64 bp_bar_same, bp_bar_merge;
 static _Atomic u64 enc_compute, enc_blit, cmd_copy, cmd_fill, cmd_upload, cmd_copytex, cmd_download, cmd_clearuav;
 // WINMAC_METAL_TIMELINE=1: every 20 s the last 40 command buffers (commit, GPU start and end, completed handler) and the
 // presents between them, in ms from the first commit: where a frame waits.
-struct tl_ev { u64 serial; double commit, gs, ge, hdl; unsigned ne_c, nd, ne_r, ndraw; };
+// `own`: 0 for a submission of the title's; for one of the bridge's own command buffers its letter: M MetalFX
+// upscale, C the detached present's copies, I the frame made in between, P the present.
+struct tl_ev { u64 serial; double commit, gs, ge, hdl; unsigned ne_c, nd, ne_r, ndraw; char own; };
 static struct tl_ev tl_ring[64];
 static unsigned tl_head;
 static double tl_pres[32];
@@ -582,9 +584,27 @@ static void tl_dump(void)
             double pt = tl_pres[k];
             if (pt > prev && pt <= e->commit) fprintf(stderr, "winmac_metal: timeline PRESENT +%.2f\n", (pt - t0) * 1e3);
         }
+        if (e->own)
+            fprintf(stderr, "winmac_metal: timeline own %c commit +%.2f gpu +%.2f..+%.2f (%.2f ms) handler +%.2f\n", e->own,
+                    (e->commit - t0) * 1e3, (e->gs - t0) * 1e3, (e->ge - t0) * 1e3, (e->ge - e->gs) * 1e3, (e->hdl - t0) * 1e3);
+        else
         fprintf(stderr, "winmac_metal: timeline s%llu commit +%.2f gpu +%.2f..+%.2f (%.2f ms) handler +%.2f | %u compute enc %u dispatches, %u passes %u draws\n", e->serial,
                 (e->commit - t0) * 1e3, (e->gs - t0) * 1e3, (e->ge - t0) * 1e3, (e->ge - e->gs) * 1e3, (e->hdl - t0) * 1e3, e->ne_c, e->nd, e->ne_r, e->ndraw);
     }
+}
+// WINMAC_METAL_TIMELINE: one of the bridge's own command buffers on the timeline too (`own` its letter), called
+// just before it is committed.
+static void tl_own(id<MTLCommandBuffer> cb, char own)
+{
+    if (!tl_on()) return;
+    double commit = tl_now();
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.GPUEndTime <= done.GPUStartTime) return;
+        double hdl = tl_now();
+        os_unfair_lock_lock(&tl_lock);
+        tl_ring[tl_head++ % 64] = (struct tl_ev){ .commit = commit, .gs = done.GPUStartTime, .ge = done.GPUEndTime, .hdl = hdl, .own = own };
+        os_unfair_lock_unlock(&tl_lock);
+    }];
 }
 static _Atomic u64 *error_word;
 // Nanoseconds the GPU spent running command buffers, summed.
@@ -3155,7 +3175,8 @@ static NTSTATUS present(void *p)
         int filter = pipeline ? present_filter() : 0;
         id<MTLTexture> present_src = src;
         // WINMAC_METAL_PRESENT_DETACH: the title's output and UI overlay copied, so the drawable passes read only ours.
-        int detach = present_detach() && pfence && filter != 2;
+        // MetalFX spatial scaling (filter 2) reads the copy too: its blit waits on the present side's fence (pqf).
+        int detach = present_detach() && pfence;
         id<MTLTexture> ov_tex = a->overlay ? OBJ(a->overlay) : nil;
         if (detach && (ov_tex || src)) {
             id<MTLTexture> ovc = ov_tex ? pd_copy_tex(ov_tex, &pd_overlay) : nil;
@@ -3179,6 +3200,7 @@ static NTSTATUS present(void *p)
                 [pb endEncoding];
                 if (pqueue) [pc encodeSignalEvent:pevent value:++pseq];
                 mtl4_sync_from_m3(pc);
+                tl_own(pc, 'C');
                 [pc commit];
             }
         }
@@ -3327,12 +3349,25 @@ static NTSTATUS present(void *p)
                                 ipass.colorAttachments[0].texture = itarget;
                                 ipass.colorAttachments[0].storeAction = MTLStoreActionStore;
                                 ipass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                                // MetalFX spatial scaling (filter 2): the frame between scaled as the real one is, or
+                                // every other frame on screen would be the display's plain scaling.
+                                id<MTLTexture> iscaled = filter == 2 ? fx_prepare(out_c, itarget) : nil;
+                                if (iscaled) {
+                                    id<MTLBlitCommandEncoder> iblit = [cb_interp blitCommandEncoder];
+                                    [iblit waitForFence:qfence];
+                                    [iblit copyFromTexture:out_c toTexture:fx_in];
+                                    [iblit endEncoding];
+                                    fx_scaler.colorTexture = fx_in;
+                                    fx_scaler.outputTexture = fx_out;
+                                    fx_scaler.inputContentWidth = fx_iw; fx_scaler.inputContentHeight = fx_ih;
+                                    [fx_scaler encodeToCommandBuffer:cb_interp];
+                                }
                                 id<MTLRenderCommandEncoder> ienc = [cb_interp renderCommandEncoderWithDescriptor:ipass];
                                 [ienc waitForFence:qfence beforeStages:MTLRenderStageFragment];
-                                int imerge = a->overlay && present_overlay_pipeline && !(filter == 1 && present_linear_pipeline);
+                                int imerge = a->overlay && present_overlay_pipeline && !iscaled && !(filter == 1 && present_linear_pipeline);
                                 [ienc setRenderPipelineState:imerge ? present_overlay_pipeline
-                                                            : (filter == 1 && present_linear_pipeline) ? present_linear_pipeline : pipeline];
-                                [ienc setFragmentTexture:out_c atIndex:0];
+                                                            : (filter == 1 && present_linear_pipeline && !iscaled) ? present_linear_pipeline : pipeline];
+                                [ienc setFragmentTexture:iscaled ?: out_c atIndex:0];
                                 if (imerge) [ienc setFragmentTexture:ov_tex atIndex:1];
                                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                                 if (!imerge && a->overlay && overlay_pipeline) {
@@ -3369,6 +3404,7 @@ static NTSTATUS present(void *p)
                                 }];
                                 [cb_interp presentDrawable:drawable_interp];
                                 if (!pq) mtl4_sync_from_m3(cb_interp);
+                                tl_own(cb_interp, 'I');
                                 [cb_interp commit];
                                 fg_note_shown();
 
@@ -3435,7 +3471,7 @@ static NTSTATUS present(void *p)
 #endif
         if (scaled) {
             id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
-            [blit waitForFence:fence];
+            [blit waitForFence:pqf];
             [blit copyFromTexture:plane toTexture:fx_in];
             [blit endEncoding];
             fx_scaler.colorTexture = fx_in;
@@ -3488,6 +3524,7 @@ static NTSTATUS present(void *p)
         if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
         else [commands presentDrawable:drawable];
         if (!pq) mtl4_sync_from_m3(commands);
+        tl_own(commands, 'P');
         [commands commit];
         if (cap_at() >= 0) cap_at_present();
         else if (lv_frame) cap_present(lv_next - 1);
@@ -8293,6 +8330,7 @@ static NTSTATUS submit(void *p)
                                 }
                             }];
                             atomic_fetch_add(&cb_inflight, 1);
+                            tl_own(mfx_cb, 'M');
                             [mfx_cb commit];
                             // Copy / sharpen / RGB9E5-pack MetalFX output into the title's destination texture.
                             id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
@@ -8439,6 +8477,7 @@ static NTSTATUS submit(void *p)
                                 }
                             }];
                             atomic_fetch_add(&cb_inflight, 1);
+                            tl_own(mfx_cb, 'M');
                             [mfx_cb commit];
                             id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                             if (fp) {
