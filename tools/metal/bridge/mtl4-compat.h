@@ -14,10 +14,8 @@
 #endif
 
 static int ct_on(void);
+static int mtl4_fx_enabled(void); // mtl4-fx.h, after mtl4-cmd-state.h, which asks it first
 
-// MTL4_FX (mtl4-fx.h) is not taken yet: MetalFX stays on the Metal 3 queue, synced as in present.
-static int mtl4_fx_enabled(void) { return 0; }
-static void mtl4_fx_init(void) {}
 
 // --- Binding cache (upstream WINMAC_BIND_REUSE) ---
 

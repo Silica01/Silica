@@ -404,6 +404,12 @@ pub fn run(
     winmac_hle::runtime::set_title(winmac_hle::runtime::Title { storage, ..title });
     // mac: where the player sits, for the trackpad's pressure throttle (WINMAC_TRACKPAD_PRESSURE); build 1.0.2.1 only.
     winmac_hle::vehicle_seat::install(hash.as_str(), image.base());
+    // Handle-table guard and bounded lookup (`WINMAC_HANDLE_FIX=1`, sahib453/WinMac 5695275): the build whose bytes
+    // match only. SAFETY: the mapped title image; no title thread runs yet.
+    #[cfg(windows)]
+    unsafe {
+        crate::handle_table::install(image.base())
+    };
     crate::hooks::fence_wait(hash.as_str(), image.base());
     // The layer's settings for the title and the menu over the game (F10; `winmac_hle::settings`), off
     // unless `WINMAC_SETTINGS_MENU` asks: the settings file first, then the hooks that read it.

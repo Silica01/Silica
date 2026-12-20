@@ -1680,9 +1680,90 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+#[cfg(any(windows, test))]
+type PolledSlot = Option<Option<(PadState, u32)>>;
+#[cfg(any(windows, test))]
+type RumblePending = [Option<(u16, u16)>; PADS];
+
+/// Shared state between the title thread and background XInput poller/rumble
+/// workers so `XInputGetState` and `XInputSetState` never block the title thread.
+#[cfg(any(windows, test))]
+struct XInputShared {
+    /// `None`: not polled yet; `Some(None)`: empty slot; `Some(Some(_))`: connected.
+    slots: Mutex<[PolledSlot; PADS]>,
+    may_ask: std::sync::atomic::AtomicBool,
+    rumble: (Mutex<RumblePending>, std::sync::Condvar),
+}
+
+#[cfg(any(windows, test))]
+impl XInputShared {
+    fn new() -> Self {
+        Self {
+            slots: Mutex::new([None; PADS]),
+            may_ask: std::sync::atomic::AtomicBool::new(true),
+            rumble: (Mutex::new([None; PADS]), std::sync::Condvar::new()),
+        }
+    }
+
+    fn set_may_ask(&self, allowed: bool) {
+        let was = self.may_ask.swap(allowed, Ordering::AcqRel);
+        if allowed && !was {
+            self.rumble.1.notify_one();
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn may_ask(&self) -> bool {
+        self.may_ask.load(Ordering::Acquire)
+    }
+
+    fn update_slots(&self, snap: &[Option<Option<(PadState, u32)>>; PADS], updated: &[bool; PADS]) {
+        let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in 0..PADS {
+            if updated[slot] {
+                guard[slot] = snap[slot];
+            }
+        }
+    }
+
+    fn slot(&self, slot: usize) -> Option<Option<(PadState, u32)>> {
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(slot)
+            .copied()
+            .flatten()
+    }
+
+    fn set_rumble(&self, slot: usize, low: u16, high: u16) {
+        if slot >= PADS {
+            return;
+        }
+        let (lock, cv) = &self.rumble;
+        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+        pending[slot] = Some((low, high));
+        cv.notify_one();
+    }
+
+    #[cfg(test)]
+    fn take_pending_rumble(&self) -> Option<(usize, u16, u16)> {
+        if !self.may_ask() {
+            return None;
+        }
+        let mut pending = self.rumble.0.lock().unwrap_or_else(|e| e.into_inner());
+        for (slot, entry) in pending.iter_mut().enumerate() {
+            if let Some((low, high)) = entry.take() {
+                return Some((slot, low, high));
+            }
+        }
+        None
+    }
+}
+
 /// Host input: XInput pads, the keyboard while our process has focus.
 #[cfg(windows)]
 mod host {
+    use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
@@ -1707,6 +1788,116 @@ mod host {
 
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
+    const POLL_INTERVAL: Duration = Duration::from_millis(4);
+
+    /// `WINMAC_XINPUT_ASYNC` (on by default; `0` restores synchronous
+    /// title-thread XInput polling and rumble).
+    fn async_xinput_on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("WINMAC_XINPUT_ASYNC").as_deref() != Ok("0"))
+    }
+
+    /// Whether host XInput pads are enabled (`WINMAC_HOST_PADS!=0`).
+    fn host_pads_enabled() -> bool {
+        // macOS port: `WINMAC_HOST_PADS=0` leaves every XInput slot empty, so
+        // only the keyboard's stand-in pad exists (bench runs: a controller
+        // waking over Bluetooth took over from the scripted keys and paused
+        // The title, queue89 29 Nov).
+        static HOST_PADS: OnceLock<bool> = OnceLock::new();
+        *HOST_PADS.get_or_init(|| std::env::var("WINMAC_HOST_PADS").as_deref() != Ok("0"))
+    }
+
+    struct AsyncXInput {
+        shared: Arc<XInputShared>,
+    }
+
+    impl AsyncXInput {
+        fn get() -> &'static Self {
+            static INSTANCE: OnceLock<AsyncXInput> = OnceLock::new();
+            INSTANCE.get_or_init(Self::start)
+        }
+
+        fn start() -> Self {
+            let shared = Arc::new(XInputShared::new());
+
+            let poll_shared = Arc::clone(&shared);
+            let _ = std::thread::Builder::new()
+                .name("xinput poller".into())
+                .spawn(move || {
+                    let mut empty_until: [Option<Instant>; PADS] = [None; PADS];
+                    loop {
+                        if !poll_shared.may_ask() {
+                            std::thread::sleep(POLL_INTERVAL);
+                            continue;
+                        }
+                        let now = Instant::now();
+                        let mut snap: [Option<Option<(PadState, u32)>>; PADS] = [None; PADS];
+                        let mut updated = [false; PADS];
+                        for slot in 0..PADS {
+                            if !poll_shared.may_ask() {
+                                break;
+                            }
+                            if empty_until[slot].is_some_and(|u| now < u) {
+                                continue;
+                            }
+                            let mut state = XINPUT_STATE::default();
+                            // SAFETY: room for the state.
+                            if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
+                                empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
+                                snap[slot] = Some(None);
+                            } else {
+                                empty_until[slot] = None;
+                                snap[slot] = Some(Some((
+                                    convert(&state.Gamepad),
+                                    state.dwPacketNumber,
+                                )));
+                            }
+                            updated[slot] = true;
+                        }
+                        if updated.iter().any(|&u| u) {
+                            poll_shared.update_slots(&snap, &updated);
+                        }
+                        std::thread::sleep(POLL_INTERVAL);
+                    }
+                });
+
+            let rumble_shared = Arc::clone(&shared);
+            let _ = std::thread::Builder::new()
+                .name("xinput rumble".into())
+                .spawn(move || {
+                    let (lock, cv) = &rumble_shared.rumble;
+                    loop {
+                        let next = {
+                            let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if rumble_shared.may_ask() {
+                                    let mut found = None;
+                                    for (slot, entry) in pending.iter_mut().enumerate() {
+                                        if let Some((low, high)) = entry.take() {
+                                            found = Some((slot, low, high));
+                                            break;
+                                        }
+                                    }
+                                    if let Some(work) = found {
+                                        break work;
+                                    }
+                                }
+                                pending = cv.wait(pending).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let (slot, low, high) = next;
+                        let speeds = XINPUT_VIBRATION {
+                            wLeftMotorSpeed: low,
+                            wRightMotorSpeed: high,
+                        };
+                        // SAFETY: a valid vibration; an empty slot just fails.
+                        unsafe { XInputSetState(slot as u32, &speeds) };
+                    }
+                });
+
+            Self { shared }
+        }
+    }
 
     const BUTTONS: [(u16, u32); 14] = [
         (XINPUT_GAMEPAD_START, MENU),
@@ -2184,13 +2375,25 @@ mod host {
         }
 
         fn xinput_pad(&mut self, slot: usize) -> Option<PadState> {
-            // macOS port: `WINMAC_HOST_PADS=0` leaves every XInput slot empty, so
-            // only the keyboard's stand-in pad exists (bench runs: a controller
-            // waking over Bluetooth took over from the scripted keys and paused
-            // The title, queue89 29 Nov).
-            static HOST_PADS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if !*HOST_PADS.get_or_init(|| std::env::var("WINMAC_HOST_PADS").as_deref() != Ok("0")) {
-                return self.rearm.pad(slot, Some(None), now());
+            let t = now();
+            if !host_pads_enabled() {
+                return self.rearm.pad(slot, Some(None), t);
+            }
+            // `WINMAC_XINPUT_ASYNC=1` (sahib453/WinMac 09e2d85): XInput is polled on a background thread; the
+            // title's thread reads its last answer.
+            if async_xinput_on() {
+                let allowed = self.rearm.may_ask(t);
+                let xinput = AsyncXInput::get();
+                xinput.shared.set_may_ask(allowed);
+                if !allowed {
+                    return self.rearm.pad(slot, None, t);
+                }
+                // None: the first background poll has not finished yet (~1 ms after startup).
+                let polled = xinput.shared.slot(slot)?;
+                self.watch.pad(slot, polled, t);
+                let out = self.rearm.pad(slot, Some(polled), t);
+                xinput.shared.set_may_ask(self.rearm.may_ask(t));
+                return out;
             }
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 self.watch.pad(slot, None, now());
@@ -2211,8 +2414,8 @@ mod host {
             self.empty_until[slot] = None;
             let pad = convert(&state.Gamepad);
             let packet = state.dwPacketNumber;
-            self.watch.pad(slot, Some((pad, packet)), now());
-            self.rearm.pad(slot, Some(Some((pad, packet))), now())
+            self.watch.pad(slot, Some((pad, packet)), t);
+            self.rearm.pad(slot, Some(Some((pad, packet))), t)
         }
     }
 
@@ -2275,10 +2478,24 @@ mod host {
                 super::playstation::rumble(ps_id, low, high);
                 return;
             }
-            self.watch.rumble(slot, low, high, now());
+            let t = now();
+            self.watch.rumble(slot, low, high, t);
+            if !host_pads_enabled() {
+                return;
+            }
             // macOS port: `WINMAC_PAD_RUMBLE=0` drops it; not while
             // `WINMAC_PAD_REARM` re-arms XInput.
-            if super::mac::rumble_dropped() || !self.rearm.rumble(slot, low, high, now()) {
+            let allowed = self.rearm.rumble(slot, low, high, t);
+            if async_xinput_on() {
+                let xinput = AsyncXInput::get();
+                xinput.shared.set_may_ask(allowed);
+                if super::mac::rumble_dropped() || !allowed {
+                    return;
+                }
+                xinput.shared.set_rumble(slot, low, high);
+                return;
+            }
+            if super::mac::rumble_dropped() || !allowed {
                 return;
             }
             let speeds = XINPUT_VIBRATION {

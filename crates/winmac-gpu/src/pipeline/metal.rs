@@ -69,6 +69,9 @@ pub(crate) struct MetalPipeline {
     /// matching `layout.root.for_stage(v).samplers`), which the converter reads
     /// after that stage's root arguments (0: none).
     pub(crate) static_samplers: Vec<u64>,
+    /// A compute memory barrier right after each dispatch of this pipeline
+    /// (`WINMAC_METAL_BARRIER_AFTER_PIPES=<hash,...>`, sahib453/WinMac 3056cd6; default off).
+    pub(crate) barrier_after: bool,
 }
 
 /// An input layout as the bridge takes it, its slots, and per-vertex
@@ -359,6 +362,7 @@ impl MetalPipeline {
                     if names_handles() {
                         tracing::info!(handle = format_args!("{:#x}", p.handle), ?shaders, threads = ?p.threads, "metal: compute pipeline made");
                     }
+                    let barrier_after = barrier_after_pipes().contains(&shaders[0].hash.to_ascii_lowercase());
                     Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
@@ -372,6 +376,7 @@ impl MetalPipeline {
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
+                    barrier_after,
                 }))
                 }
                 Err(e) => {
@@ -450,6 +455,7 @@ impl MetalPipeline {
             vertex_slots,
             rect_inputs,
             static_samplers,
+            barrier_after: false,
         }))
     }
 }
@@ -468,6 +474,25 @@ fn names_handles() -> bool {
 }
 
 /// Counts a pipeline made of kind `kind` (compute, vertex, mesh, geometry).
+/// Parses a comma-separated list of compute shader hashes for
+/// `WINMAC_METAL_BARRIER_AFTER_PIPES` (case-insensitive, trimmed).
+fn parse_barrier_after_pipes(raw: &str) -> std::collections::HashSet<String> {
+    raw.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect()
+}
+
+/// Compute shader hashes (`WINMAC_METAL_BARRIER_AFTER_PIPES=<hash,...>`, default none) after whose
+/// dispatches a compute memory barrier is recorded.
+fn barrier_after_pipes() -> &'static std::collections::HashSet<String> {
+    static PIPES: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    PIPES.get_or_init(|| {
+        let set = std::env::var("WINMAC_METAL_BARRIER_AFTER_PIPES").ok().map(|v| parse_barrier_after_pipes(&v)).unwrap_or_default();
+        if !set.is_empty() {
+            tracing::info!(count = set.len(), "WINMAC_METAL_BARRIER_AFTER_PIPES: a compute barrier after {} pipeline(s)", set.len());
+        }
+        set
+    })
+}
+
 fn count_made(kind: usize, p: MetalPipeline) -> MetalPipeline {
     MADE[kind].fetch_add(1, Ordering::Relaxed);
     p
@@ -475,6 +500,15 @@ fn count_made(kind: usize, p: MetalPipeline) -> MetalPipeline {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parse_barrier_after_pipes_trims_and_lowercases() {
+        assert!(super::parse_barrier_after_pipes("").is_empty());
+        assert!(super::parse_barrier_after_pipes(" , , ").is_empty());
+        let set = super::parse_barrier_after_pipes(" D511F57AB09C0A90 , 214cae4f6e1ef745, ");
+        assert_eq!(set.len(), 2);
+        assert!(set.contains("d511f57ab09c0a90"));
+    }
+
     use super::*;
 
     #[test]

@@ -618,6 +618,15 @@ pub unsafe fn applying(block: *mut u8) {
         if o.def.key == "lod_scale" {
             lod_want(o.written());
         }
+        // The frame clock holds a frame-rate limit against the title's stale interval requests
+        // (sahib453/WinMac 5f7bb39): told whenever the limit given to the title changes.
+        if o.def.env == Some("WINMAC_FRAME_RATE") {
+            static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+            let fps = o.written().map_or(0, |v| v as u32);
+            if TOLD.swap(fps, Ordering::AcqRel) != fps {
+                winmac_gpu::frame::set_cap((fps != 0).then_some(fps));
+            }
+        }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;

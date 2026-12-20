@@ -4,6 +4,8 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+// sahib453/WinMac 5695275: the title's handle-table freeze guard (WINMAC_HANDLE_FIX=1).
+mod handle_table;
 #[cfg(windows)]
 mod hooks;
 mod inspect;
