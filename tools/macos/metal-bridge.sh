@@ -122,7 +122,7 @@ typedef uint64_t u64;
 static void mtl4_slow_note(const char *where, u64 commit_ns, double ks, double ke, double gs, double ge);
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 32
+#define ABI 33
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -4867,9 +4867,12 @@ struct graphics_args {
     u64 ok, handle, threads[3], convert_us, build_us;
     char err[256];
 };
+#include "wire-overlay.h"
 static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
+    int wire = (a->kind & WIRE_OVERLAY) != 0;
+    a->kind &= ~WIRE_OVERLAY;
     @autoreleasepool {
         u64 t = now_ns();
         NSString *json = nil;
@@ -4877,6 +4880,21 @@ static NTSTATUS make_graphics(void *p)
         id<MTLFunction> first = a->kind == 3
             ? convert_as(a->first, a->first_len, EMULATED_VERTEX, &vertex_output, 0, a->err, sizeof(a->err), NULL)
             : convert(a->first, a->first_len, a->err, sizeof(a->err), &json);
+        // WINMAC_WIRE_OVERLAY: the title's vertex or mesh program with the coverage fragment program.
+        if (wire) {
+            if (!first || (a->kind != 1 && a->kind != 2)) {
+                if (first) SAY(a->err, "wire overlay: graphics kind %llu", a->kind);
+                return 0;
+            }
+            if (a->kind == 2) three(json, "num_threads", a->threads);
+            id<MTLRenderPipelineState> pipeline = wire_overlay_pipeline(first, a->kind == 2, a->topology, a->threads,
+                                                                        a->colors[0], a->blend[0], a->err, sizeof(a->err));
+            a->convert_us = (now_ns() - t) / 1000;
+            if (!pipeline) return 0;
+            a->handle = hand_out(pipeline);
+            a->ok = 1;
+            return 0;
+        }
         id<MTLFunction> geometry = first && a->kind == 3
             ? convert_as(a->geometry, a->geometry_len, EMULATED_GEOMETRY, &vertex_output, 0, a->err, sizeof(a->err), &json)
             : nil;
@@ -5206,6 +5224,7 @@ enum {
                          // in the copy, its vertices, the buffer unmapped title memory resolves to (0: none), then the
                          // geometry's 13 words as the build has them (rt_bottom): its triangles' positions into the copy
     K_DRAIN = 42,    // WINMAC_DRAIN_BEFORE: commit the command buffer here; 1: and wait until the GPU has run it
+    K_WIRE_RESOLVE = 45, // WINMAC_WIRE_OVERLAY (wire-overlay.h)
  // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
 
@@ -8230,6 +8249,14 @@ static NTSTATUS submit(void *p)
                 }
                 END_BLIT
                 break;
+            case K_WIRE_RESOLVE: {
+                if (len != 7) { ok = 0; break; }
+                COMPUTE
+                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                RESET_COMPUTE_CACHE();
+                if (wire_resolve(compute, OBJ(o[0]), OBJ(o[1]), o)) compute_dirty = 0;
+                break;
+            }
             case K_SPATIAL_UPSCALE: {
                 if (len != 7) { ok = 0; break; }
                 id<MTLTexture> src_tex = OBJ(o[0]);

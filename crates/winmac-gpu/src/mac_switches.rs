@@ -872,6 +872,24 @@ pub(crate) fn structure_views() -> bool {
     })
 }
 
+/// mac, `WINMAC_METAL_RT_FAST_TRACE` (0 unless set; needs [`metal_rt`]; not measured on any Apple family yet):
+/// which structures are built for faster ray traversal (`MTLAccelerationStructureUsagePreferFastIntersection`)
+/// at the cost of slower builds. `1`: every top level. `2`: also the bottom levels the title asks to trace fast
+/// (D3D12 `PREFER_FAST_TRACE`) and never updates, which are built once; they may grow.
+pub(crate) fn metal_rt_fast_trace() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("WINMAC_METAL_RT_FAST_TRACE").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0);
+        let on = if metal_rt() { asked.min(2) } else { 0 };
+        if on != 0 {
+            tracing::info!("WINMAC_METAL_RT_FAST_TRACE={on}: ray structures built for fast traversal (1 top levels, 2 static bottom levels too)");
+        } else if asked != 0 {
+            tracing::warn!("WINMAC_METAL_RT_FAST_TRACE is ignored: it needs WINMAC_METAL_RT=1");
+        }
+        on
+    })
+}
+
 /// mac, `WINMAC_METAL_RT=1` (off unless set; `docs/metal/ray-tracing-roadmap.md`, Stage 1):
 /// Metal acceleration structures are built from the title's own builder calls, beside the
 /// console's structures (`crate::bvh`, `crate::metal::rt`). It needs the builder running
