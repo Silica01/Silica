@@ -246,11 +246,17 @@ struct Elastic {
     starved: bool,
 }
 
+/// Room the budget always leaves over what the title holds (sahib453/WinMac 0108a21, 6b6eb3a): with the budget at
+/// exactly its use (as here until 22 Dec) the title's tile heap stood full and every map was refused, the state in
+/// which the crash at ntdll+0xccaa0 (a call through a garbage pointer) came in the long runs of 20-21 Dec.
+const LIVE_CUSHION: u64 = 128 << 20;
+
 /// The next pool budget, or `None` to keep it. Over the device's target it shrinks by a step, to no less than
-/// half the baseline and never under what the title already holds (a budget under its use refuses every map, and
-/// the title does not give back enough to get under it again: the world stops streaming in). Under the target it
-/// grows back by a step with room to spare, and at once while the title is starved: the target's own passes trim
-/// textures if the step goes over it.
+/// half the baseline and never under what the title already holds plus [`LIVE_CUSHION`] (a budget at or under its
+/// use refuses every map, and the title does not give back enough to get out of it: the world stops streaming in).
+/// A budget under that floor goes back up to it at once, over the target or not. Under the target it grows back by
+/// a step with room to spare, and at once while the title is starved: the target's own passes trim textures if the
+/// step goes over it.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn elastic_step(e: Elastic) -> Option<u64> {
     const SHRINK_STEP: u64 = 64 << 20;
@@ -258,16 +264,17 @@ fn elastic_step(e: Elastic) -> Option<u64> {
     const GROW_HEADROOM: u64 = 256 << 20;
     const MIN_FLOOR: u64 = 512 << 20;
     const ALIGN: u64 = 0xFFFF;
-    let floor = MIN_FLOOR.min(e.base).max((e.base / 2) & !ALIGN);
-    let next = if e.used > e.target {
-        let floor = floor.max((e.pool_used + ALIGN) & !ALIGN).min(e.base);
+    let live_floor = ((e.pool_used.saturating_add(LIVE_CUSHION) + ALIGN) & !ALIGN).min(e.base);
+    let floor = MIN_FLOOR.min(e.base).max((e.base / 2) & !ALIGN).max(live_floor);
+    let next = if e.current < live_floor {
+        live_floor
+    } else if e.used > e.target {
         if e.current <= floor {
             return None;
         }
         e.current.saturating_sub(SHRINK_STEP).max(floor) & !ALIGN
     } else if e.current < e.base && (e.starved || e.used.saturating_add(GROW_HEADROOM) <= e.target) {
-        let at_least = if e.starved { (e.pool_used + ALIGN) & !ALIGN } else { 0 };
-        e.current.saturating_add(GROW_STEP).max(at_least).min(e.base) & !ALIGN
+        e.current.saturating_add(GROW_STEP).max(live_floor).min(e.base) & !ALIGN
     } else {
         return None;
     };
@@ -2035,22 +2042,29 @@ mod elastic_tests {
     }
 
     #[test]
-    fn over_the_target_it_shrinks_but_never_under_the_titles_use() {
+    fn over_the_target_it_shrinks_but_keeps_room_over_the_titles_use() {
         assert_eq!(at(4 * GIB, GIB, 13 * GIB, false), Some(4 * GIB - 64 * MIB));
-        // The title holds 3.98 GiB: the budget stops there, not at the half.
-        assert_eq!(at(4 * GIB, 4 * GIB - 20 * MIB, 13 * GIB, false), Some(4 * GIB - 20 * MIB));
-        assert_eq!(at(4 * GIB - 20 * MIB, 4 * GIB - 20 * MIB, 13 * GIB, false), None);
+        // The title holds 3.5 GiB: the budget stops 128 MiB above it, not at the half.
+        assert_eq!(at(4 * GIB, 3 * GIB + 512 * MIB, 13 * GIB, false), Some(3 * GIB + 640 * MIB));
+        assert_eq!(at(3 * GIB + 640 * MIB, 3 * GIB + 512 * MIB, 13 * GIB, false), None);
         // Down to half the baseline at most.
         assert_eq!(at(2 * GIB, 0, 13 * GIB, false), None);
+    }
+
+    #[test]
+    fn a_budget_at_the_titles_use_goes_back_up_to_the_cushion_at_once() {
+        // Over the target as well: a full heap is worse than the governor's trims.
+        assert_eq!(at(3 * GIB, 3 * GIB, 13 * GIB, false), Some(3 * GIB + 128 * MIB));
+        assert_eq!(at(2 * GIB, 3 * GIB, 12 * GIB - 50 * MIB, true), Some(3 * GIB + 128 * MIB));
+        // Never past the baseline.
+        assert_eq!(at(4 * GIB, 4 * GIB, 13 * GIB, false), None);
     }
 
     #[test]
     fn a_starved_title_gets_room_back_without_the_headroom() {
         // 50 MiB under the target: no growth for a title that is not short.
         assert_eq!(at(2 * GIB, GIB, 12 * GIB - 50 * MIB, false), None);
-        // Starved, with its use above the budget (an old shrink): back to its use and a step at once.
-        assert_eq!(at(2 * GIB, 3 * GIB, 12 * GIB - 50 * MIB, true), Some(3 * GIB));
-        assert_eq!(at(3 * GIB, 3 * GIB, 12 * GIB - 50 * MIB, true), Some(3 * GIB + 32 * MIB));
+        assert_eq!(at(3 * GIB + 128 * MIB, 3 * GIB, 12 * GIB - 50 * MIB, true), Some(3 * GIB + 160 * MIB));
         // Never past the baseline; with room to spare it grows as before.
         assert_eq!(at(4 * GIB, 4 * GIB, 11 * GIB, true), None);
         assert_eq!(at(2 * GIB, GIB, 11 * GIB, false), Some(2 * GIB + 32 * MIB));
