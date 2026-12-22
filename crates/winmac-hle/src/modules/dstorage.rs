@@ -1842,6 +1842,79 @@ fn into_destination(
     result
 }
 
+/// What a destination address range is, as the host's protection has it.
+enum Destination {
+    Writable,
+    /// Some page is not committed (freed, or never given): writing would fault.
+    Missing,
+    /// Committed, but some region is not writable: the regions (base, size, protection) to open.
+    ReadOnly(Vec<(usize, usize, u32)>),
+}
+
+static MISSING_WARNED: AtomicU32 = AtomicU32::new(0);
+static READ_ONLY_WARNED: AtomicU32 = AtomicU32::new(0);
+
+/// The first few of a kind are logged, the rest counted (in the last line's `seen`).
+fn warn_once(count: &AtomicU32, at: usize, len: usize, what: &'static str) {
+    let seen = count.fetch_add(1, Ordering::Relaxed) + 1;
+    if seen <= 8 || seen.is_power_of_two() {
+        tracing::warn!(at = format_args!("{at:#x}"), len, seen, "{what}");
+    }
+}
+
+fn writable_protection(protect: u32) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_READWRITE, PAGE_WRITECOPY};
+    let base = protect & 0xff;
+    protect & 0x100 == 0 // PAGE_GUARD
+        && matches!(base, PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+}
+
+fn destination_state(at: usize, len: usize) -> Destination {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let end = at.saturating_add(len.max(1));
+    let (mut cursor, mut closed) = (at, Vec::new());
+    while cursor < end {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of an address, into a struct of the right size.
+        if unsafe { VirtualQuery(cursor as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            return Destination::Missing;
+        }
+        let (base, size) = (info.BaseAddress as usize, info.RegionSize);
+        if info.State != MEM_COMMIT || size == 0 {
+            return Destination::Missing;
+        }
+        let region_end = base.saturating_add(size).min(end);
+        if !writable_protection(info.Protect) {
+            closed.push((cursor, region_end - cursor, info.Protect));
+        }
+        cursor = region_end;
+    }
+    if closed.is_empty() { Destination::Writable } else { Destination::ReadOnly(closed) }
+}
+
+/// Makes `regions` read-write; returns what to put back.
+fn open_for_write(regions: &[(usize, usize, u32)]) -> Vec<(usize, usize, u32)> {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    regions
+        .iter()
+        .map(|&(at, len, protect)| {
+            let mut old = 0;
+            // SAFETY: committed title memory (just queried); its protection is put back after the copy.
+            unsafe { VirtualProtect(at as *const c_void, len, PAGE_READWRITE, &mut old) };
+            (at, len, if old != 0 { old } else { protect })
+        })
+        .collect()
+}
+
+fn close_after_write(restore: Vec<(usize, usize, u32)>) {
+    use windows_sys::Win32::System::Memory::VirtualProtect;
+    for (at, len, protect) in restore {
+        let mut old = 0;
+        // SAFETY: as in `open_for_write`.
+        unsafe { VirtualProtect(at as *const c_void, len, protect, &mut old) };
+    }
+}
+
 fn into_destination_inner(
     request: &Request,
     len: usize,
@@ -1851,6 +1924,27 @@ fn into_destination_inner(
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first.
         let _writing = winmac_gpu::kernel_will_write(request.destination as usize, len);
+        let at = request.destination as usize;
+        match destination_state(at, len) {
+            Destination::Writable => {}
+            Destination::Missing => {
+                warn_once(&MISSING_WARNED, at, len, "dstorage: a destination is not committed memory; the request fails");
+                return Err(INVALID_DATA);
+            }
+            Destination::ReadOnly(regions) => {
+                // The console's DMA writes past CPU protection; a decoder faulting here took its thread
+                // down (22 Dec: libdeflate in `dstorage 4`, then 405 nested faults and a stack overflow,
+                // the world stopped streaming). Decode aside, open the pages, copy, put them back.
+                warn_once(&READ_ONLY_WARNED, at, len, "dstorage: a destination is read-only; written past its protection");
+                let mut data = vec![0; len];
+                let n = fill(&mut data)?;
+                let restore = open_for_write(&regions);
+                // SAFETY: committed title memory of at least `len` bytes, writable until `restore` runs.
+                unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), at as *mut u8, n) };
+                close_after_write(restore);
+                return Ok(());
+            }
+        }
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
