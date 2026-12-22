@@ -220,6 +220,8 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         std::fs::write(file, lock(&lines).join("\n"))?;
     }
     let mut todo = todo.into_inner().unwrap_or_else(|e| e.into_inner());
+    // For the launcher's progress: how many the pack has, how many an earlier pre-build made already.
+    eprintln!("pipelines    plan: {} in the pack, {listed} built before, {} to make", jobs.len(), todo.len());
     todo.sort_by_key(|&(later, _)| later);
     let todo: Vec<Job> = todo.into_iter().map(|(_, job)| job).collect();
 

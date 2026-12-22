@@ -239,9 +239,12 @@ if [ "${1:-}" = run ] && [ "${2:-}" = --execute ] && [ "${WINMAC_GPU:-}" = metal
             pack="${3%\\*}\\shaders.rpf"
             prebuild_log="$ROOT/target/prebuild-$(date +%Y%m%d-%H%M).log"
             echo "Metal pipeline pre-build ($pack), log: $prebuild_log" >&2
+            # The launcher follows the pre-build through this name (tools/macos/game-launcher).
+            ln -sf "$prebuild_log" "$ROOT/target/prebuild-current.log"
             "$WINE" "$target_dir/$TARGET/release/winmac.exe" translate --cache --pipelines \
                 --jobs "${WINMAC_PREWARM_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 8)}" "$pack" 2>&1 |
                 tee "$prebuild_log" | grep --line-buffered -E '^(containers|pipelines|cache) |skipped|error' >&2 || true
+            echo "WINMAC_END" >> "$prebuild_log"
             [ "$WINMAC_PREWARM" = full ] || exit 0
             ;;
     esac

@@ -551,7 +551,9 @@ pub(crate) fn report<T>(
         return;
     }
     let terminal = std::io::stderr().is_terminal();
-    let every = std::time::Duration::from_secs(if terminal { 1 } else { 10 });
+    // The launcher's progress (tools/macos/game-launcher) reads the lines from a file: once a second there.
+    let quick = terminal || std::env::var_os("WINMAC_PREWARM").is_some();
+    let every = std::time::Duration::from_secs(if quick { 1 } else { 10 });
     let line = || {
         // `next` counts jobs handed out; a worker still running holds one.
         let busy = workers.iter().filter(|w| !w.is_finished()).count();
