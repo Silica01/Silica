@@ -389,6 +389,17 @@ impl MetalPipeline {
     /// pixel shaders with the graphics state `g`; `None` (said once per
     /// reason, counted in [`refused`]) when it cannot be made.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<MetalPipeline> {
+        Self::build(shaders, g, false)
+    }
+
+    /// The offline pre-build's variant (`winmac translate --cache --pipelines`, sahib453/WinMac d8f412c): the
+    /// same pipeline, compiled and so put in the binary archive, without what only a draw needs (static
+    /// sampler tables, the depth-stencil state, the wire overlay's program).
+    pub(crate) fn new_for_prebuild(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<MetalPipeline> {
+        Self::build(shaders, g, true)
+    }
+
+    fn build(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, prebuild: bool) -> Option<MetalPipeline> {
         let m = crate::metal::metal()?;
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
@@ -438,6 +449,9 @@ impl MetalPipeline {
         let dxils: Vec<Arc<[u8]>> = stages.iter().map(|(s, _)| Some(s.translated()?.dxil())).collect::<Option<_>>()?;
         let layout = layout(&host, compute.is_some(), true);
         let stage_samplers = |v: Visibility| {
+            if prebuild {
+                return 0;
+            }
             let s = layout.root.for_stage(v).samplers;
             if s.is_empty() { 0 } else { crate::descriptor::metal::static_sampler_table(&s).unwrap_or(0) }
         };
@@ -538,7 +552,7 @@ impl MetalPipeline {
         if names_handles() {
             tracing::info!(handle = format_args!("{:#x}", pipeline.handle), ?shaders, "metal: render pipeline made");
         }
-        let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
+        let depth = if depth_used && !prebuild { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
         // `WINMAC_WIRE_OVERLAY`: wires with no input layout and no geometry program, that write no UAV or
         // title memory (atomics, counters are not scene geometry), keep their first program for the overlay.
@@ -546,7 +560,7 @@ impl MetalPipeline {
             s.translated().is_none_or(|t| t.host.memory_writes || t.host.heap_writes || !t.host.root_uavs.is_empty())
         });
         let raster = Raster { scene_wire: raster.scene_wire && !writes, ..raster };
-        let overlay_src = (raster.scene_wire && wire_overlay_on() && geometry.is_none() && inputs.is_empty())
+        let overlay_src = (raster.scene_wire && wire_overlay_on() && geometry.is_none() && inputs.is_empty() && !prebuild)
             .then(|| Box::new(OverlaySrc { first: containers[0].clone(), mesh: is_mesh, topology: targets.topology }));
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
             compute: false,

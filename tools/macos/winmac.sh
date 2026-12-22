@@ -230,6 +230,22 @@ fi
 # WINMAC_METAL=1: the native Metal bridge (docs/metal/). Builds the Mac-side
 # dylib and injects it into Wine's process; winmac.exe connects to it through
 # the file WINMAC_METAL_BOX names.
+# WINMAC_PREWARM=full: before the game, every graphics and compute pipeline of its shader pack is made once
+# into the Metal binary archive the run reads (sahib453/WinMac d8f412c), with this run's switches, so the cache
+# keys are the run's; =pipelines does only that and exits. A second time only what is missing is made.
+if [ "${1:-}" = run ] && [ "${2:-}" = --execute ] && [ "${WINMAC_GPU:-}" = metal ]; then
+    case "${WINMAC_PREWARM:-0}" in
+        full|pipelines)
+            pack="${3%\\*}\\shaders.rpf"
+            prebuild_log="$ROOT/target/prebuild-$(date +%Y%m%d-%H%M).log"
+            echo "Metal pipeline pre-build ($pack), log: $prebuild_log" >&2
+            "$WINE" "$target_dir/$TARGET/release/winmac.exe" translate --cache --pipelines \
+                --jobs "${WINMAC_PREWARM_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 8)}" "$pack" 2>&1 |
+                tee "$prebuild_log" | grep --line-buffered -E '^(containers|pipelines|cache) |skipped|error' >&2 || true
+            [ "$WINMAC_PREWARM" = full ] || exit 0
+            ;;
+    esac
+fi
 set --  "$WINE" "$target_dir/$TARGET/release/winmac.exe" "$@"
 if [ "${WINMAC_METAL:-0}" = 1 ]; then
     cargo build --quiet --release -p winmac-metal-host --target x86_64-apple-darwin

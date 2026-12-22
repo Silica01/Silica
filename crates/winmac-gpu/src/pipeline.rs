@@ -1632,6 +1632,35 @@ impl Prebuild {
     /// Makes the host pipeline, or finds it in the library; why not if it
     /// gets none.
     pub fn make(&self) -> Result<(), String> {
+        // Metal (sahib453/WinMac d8f412c): compiling the pipeline puts it in the bridge's binary archive,
+        // which the run then finds it in; the handle itself is not kept.
+        #[cfg(windows)]
+        if crate::metal::on() {
+            let quiet = tracing::Dispatch::none();
+            let made = tracing::dispatcher::with_default(&quiet, || {
+                metal::MetalPipeline::new_for_prebuild(&self.shaders, self.graphics.as_deref())
+            });
+            return match made {
+                Some(mut pipeline) => {
+                    // Released now: no frame ever ends here, so what `Drop` buries would never go.
+                    if let Some(device) = crate::metal::made() {
+                        for handle in [&mut pipeline.handle, &mut pipeline.depth] {
+                            if *handle != 0 {
+                                device.release(std::mem::take(handle));
+                            }
+                        }
+                    }
+                    drop(pipeline);
+                    library::note_prebuilt(self.key());
+                    library::save(false);
+                    Ok(())
+                }
+                None => Err(match self.shaders.iter().find(|s| s.translated().is_none()) {
+                    Some(s) => format!("{} shader does not translate", s.stage),
+                    None => "Metal refuses it".into(),
+                }),
+            };
+        }
         let key = self.key();
         library::keep_early_list();
         // Without the run's log lines per shader and pipeline: tens of

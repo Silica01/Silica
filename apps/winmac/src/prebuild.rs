@@ -248,6 +248,12 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         });
     });
     pipeline::save_pipeline_cache();
+    // Metal: the bridge saves its binary archives on a timer (8 s after the last pipeline added); the
+    // process must still be here then, or the last pipelines made are lost.
+    if std::env::var("WINMAC_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal")) && !todo.is_empty() {
+        eprintln!("pipelines    waiting 12 s for the Metal archives to be saved");
+        std::thread::sleep(std::time::Duration::from_secs(12));
+    }
     let (made, loaded) = counts();
     println!(
         "pipelines    {} in the pack, {:.1} s: {made} made, {} already in the library",
