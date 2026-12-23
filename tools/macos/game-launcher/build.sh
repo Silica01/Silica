@@ -11,21 +11,18 @@ mkdir -p "$work" "$app/Contents/MacOS" "$app/Contents/Resources"
 export CLANG_MODULE_CACHE_PATH="$work/cache"
 swiftc -target arm64-apple-macosx15.0 -O -parse-as-library "$src/GameLauncher.swift" -o "$work/SilicaLauncher"
 mv -f "$work/SilicaLauncher" "$app/Contents/MacOS/SilicaLauncher"
-# App icon: SILICA_LAUNCHER_ICON=<png> picks a picture; without it the app keeps macOS's default icon.
-icon_src="${SILICA_LAUNCHER_ICON:-}"
-icon_key=""
-if [ -f "$icon_src" ]; then
-    set_dir="$work/AppIcon.iconset"
-    rm -rf "$set_dir"; mkdir -p "$set_dir"
-    for s in 16 32 128 256 512; do
-        sips -z $s $s "$icon_src" --out "$set_dir/icon_${s}x${s}.png" >/dev/null
-        sips -z $((s * 2)) $((s * 2)) "$icon_src" --out "$set_dir/icon_${s}x${s}@2x.png" >/dev/null
-    done
-    iconutil -c icns "$set_dir" -o "$app/Contents/Resources/AppIcon.icns"
-    icon_key="<key>CFBundleIconFile</key><string>AppIcon</string>"
-else
-    echo "no SILICA_LAUNCHER_ICON given, the app keeps the default icon" >&2
-fi
+# The background and the icon are drawn here by Artwork.swift. SILICA_LAUNCHER_ICON=<png> picks another icon.
+swiftc -target arm64-apple-macosx15.0 -O "$src/Artwork.swift" -o "$work/artwork"
+"$work/artwork" background "$app/Contents/Resources/Background.png" 1040 585 2
+icon_src="${SILICA_LAUNCHER_ICON:-$work/icon.png}"
+[ -n "${SILICA_LAUNCHER_ICON:-}" ] || "$work/artwork" tile "$icon_src" 1024
+set_dir="$work/AppIcon.iconset"
+rm -rf "$set_dir"; mkdir -p "$set_dir"
+for s in 16 32 128 256 512; do
+    sips -z $s $s "$icon_src" --out "$set_dir/icon_${s}x${s}.png" >/dev/null
+    sips -z $((s * 2)) $((s * 2)) "$icon_src" --out "$set_dir/icon_${s}x${s}@2x.png" >/dev/null
+done
+iconutil -c icns "$set_dir" -o "$app/Contents/Resources/AppIcon.icns"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -39,7 +36,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>SilicaRoot</key><string>$root</string>
-    $icon_key
+    <key>CFBundleIconFile</key><string>AppIcon</string>
 </dict>
 </plist>
 PLIST

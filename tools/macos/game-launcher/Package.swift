@@ -10,7 +10,7 @@ let package = Package(
         .executableTarget(
             name: "SilicaLauncher",
             path: ".",
-            exclude: ["build.sh"],
+            exclude: ["build.sh", "Artwork.swift"],
             sources: ["GameLauncher.swift"]
         )
     ],

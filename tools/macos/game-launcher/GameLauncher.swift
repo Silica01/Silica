@@ -47,16 +47,50 @@ enum GameFolder {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
-        panel.message = "Wähle den Ordner, in dem \(executable) liegt."
-        panel.prompt = "Auswählen"
+        panel.message = tr("Wähle den Ordner, in dem \(executable) liegt.", "Choose the folder that holds \(executable).", "Choisissez le dossier qui contient \(executable).")
+        panel.prompt = tr("Auswählen", "Choose", "Choisir")
         if !folder.isEmpty { panel.directoryURL = URL(fileURLWithPath: folder) }
         return panel.runModal() == .OK ? panel.url?.path : nil
     }
 }
 
+// MARK: - Language
+
+/// The launcher's language: the one chosen in the window, English until then.
+enum Language: String, CaseIterable {
+    case en, de, fr
+
+    static let key = "language"
+    static var current: Language {
+        Language(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .en
+    }
+    var name: String {
+        switch self {
+        case .de: "Deutsch"
+        case .en: "English"
+        case .fr: "Français"
+        }
+    }
+}
+
+/// A text in every language, for one that is kept: it follows when the language changes.
+struct Phrase {
+    let de: String, en: String, fr: String
+    init(_ de: String, _ en: String, _ fr: String) { (self.de, self.en, self.fr) = (de, en, fr) }
+    var text: String {
+        switch Language.current {
+        case .de: de
+        case .en: en
+        case .fr: fr
+        }
+    }
+}
+
+func tr(_ de: String, _ en: String, _ fr: String) -> String { Phrase(de, en, fr).text }
+
 // MARK: - Look
 
-/// Colors, type and sizes of the launcher in one place. The colors come from the key art: its frame, its sunset.
+/// Colors, type and sizes of the launcher in one place. The colors are those of the background's crystals.
 enum Theme {
     static let ink = Color(red: 0.106, green: 0.012, blue: 0.176)
     static let raised = Color(red: 0.180, green: 0.063, blue: 0.278)
@@ -70,7 +104,7 @@ enum Theme {
     /// Below the title bar, which the art runs under.
     static let height: CGFloat = 684
     static let barHeight: CGFloat = 158
-    /// How far the bar's upper edge climbs from left to right, like the cuts between the art's panels.
+    /// How far the bar's upper edge climbs from left to right, like the dunes in the art.
     static let climb: CGFloat = 20
 
     static func poster(_ size: CGFloat) -> Font { .system(size: size, weight: .heavy).width(.condensed) }
@@ -89,7 +123,7 @@ struct BarShape: Shape {
     }
 }
 
-/// The start button: the left edge falls away as the V of the logo does.
+/// The start button: the left edge falls away as a crystal's side does.
 struct WedgeShape: Shape {
     func path(in r: CGRect) -> Path {
         Path { p in
@@ -133,9 +167,15 @@ final class LauncherSettings: ObservableObject {
     @AppStorage("gpuTimes") var gpuTimes = false
     @AppStorage("texCompress") var texCompress = false
     @AppStorage("prebuild") var prebuild = false
+    @AppStorage(Language.key) private var chosenLanguage = ""
     @AppStorage("gameFolder") private var chosenFolder = ""
     /// Why the folder chosen last was not taken.
-    @Published var folderProblem = ""
+    @Published var folderProblem: Phrase?
+
+    var language: Language {
+        get { Language(rawValue: chosenLanguage) ?? .current }
+        set { chosenLanguage = newValue.rawValue }
+    }
 
     /// The game's folder: the chosen one, else the usual one if the game is there; empty when there is none.
     var gameFolder: String {
@@ -146,10 +186,13 @@ final class LauncherSettings: ObservableObject {
     func chooseFolder() {
         guard let folder = GameFolder.ask(startingAt: gameFolder) else { return }
         guard GameFolder.holdsGame(folder) else {
-            folderProblem = "In „\((folder as NSString).lastPathComponent)“ liegt keine \(GameFolder.executable). Wähle den Ordner mit dieser Datei."
+            let name = (folder as NSString).lastPathComponent
+            folderProblem = Phrase("In „\(name)“ liegt keine \(GameFolder.executable). Wähle den Ordner mit dieser Datei.",
+                                   "There is no \(GameFolder.executable) in “\(name)”. Choose the folder with this file.",
+                                   "Le dossier « \(name) » ne contient pas \(GameFolder.executable). Choisissez celui qui contient ce fichier.")
             return
         }
-        folderProblem = ""
+        folderProblem = nil
         chosenFolder = folder
     }
 
@@ -180,7 +223,7 @@ final class LauncherSettings: ObservableObject {
 final class GameRunner: ObservableObject {
     @Published var running = false
     @Published var lastLog: URL?
-    @Published var message = ""
+    @Published var message: Phrase?
     @Published var startedAt: Date?
     @Published var prebuild: PrebuildProgress?
     private var poll: Timer?
@@ -188,11 +231,11 @@ final class GameRunner: ObservableObject {
     func start(_ settings: LauncherSettings) {
         guard !running else { return }
         guard FileManager.default.isExecutableFile(atPath: startScript.path) else {
-            message = "Startskript nicht gefunden: \(startScript.path)"
+            message = Phrase("Startskript nicht gefunden: \(startScript.path)", "Start script not found: \(startScript.path)", "Script de démarrage introuvable : \(startScript.path)")
             return
         }
         guard !settings.gameFolder.isEmpty else {
-            message = "Wähle zuerst deinen Spielordner."
+            message = Phrase("Wähle zuerst deinen Spielordner.", "Choose your game folder first.", "Choisissez d’abord le dossier du jeu.")
             return
         }
         var env = ProcessInfo.processInfo.environment
@@ -224,8 +267,8 @@ final class GameRunner: ObservableObject {
                 self.running = false
                 let minutes = self.startedAt.map { Int(Date().timeIntervalSince($0) / 60) } ?? 0
                 self.message = status == 0
-                    ? "Spiel beendet nach \(minutes) min."
-                    : "Spiel beendet (Status \(status)) nach \(minutes) min."
+                    ? Phrase("Spiel beendet nach \(minutes) min.", "Game ended after \(minutes) min.", "Jeu terminé après \(minutes) min.")
+                    : Phrase("Spiel beendet (Status \(status)) nach \(minutes) min.", "Game ended (status \(status)) after \(minutes) min.", "Jeu terminé (statut \(status)) après \(minutes) min.")
                 NSApp.unhide(nil)
                 NSApp.activate(ignoringOtherApps: true)
                 NSApp.windows.first?.makeKeyAndOrderFront(nil)
@@ -237,22 +280,22 @@ final class GameRunner: ObservableObject {
             startedAt = Date()
             if settings.prebuild {
                 // Kept in front while the pipelines are built: hidden once the game starts.
-                message = "Pipelines werden geprüft …"
+                message = Phrase("Pipelines werden geprüft …", "Checking pipelines …", "Vérification des pipelines…")
                 prebuild = PrebuildProgress()
                 startPolling()
             } else {
-                message = "Spiel läuft …"
+                message = Phrase("Spiel läuft …", "Game is running …", "Le jeu est en cours…")
                 NSApp.hide(nil)
             }
         } catch {
-            message = "Start fehlgeschlagen: \(error.localizedDescription)"
+            message = Phrase("Start fehlgeschlagen: \(error.localizedDescription)", "Start failed: \(error.localizedDescription)", "Échec du démarrage : \(error.localizedDescription)")
         }
     }
 }
 
 /// What the pre-build (SILICA_PREWARM=full, tools/macos/silica.sh) has done, read from its log.
 struct PrebuildProgress {
-    var phase = "Spiel wird vorbereitet …"
+    var phase = Phrase("Spiel wird vorbereitet …", "Preparing the game …", "Préparation du jeu…")
     var total = 0       // pipelines in the shader pack
     var before = 0      // built by an earlier pre-build
     var toMake = 0      // to make this time
@@ -264,16 +307,16 @@ struct PrebuildProgress {
     mutating func read(_ text: String) {
         for raw in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
             let line = String(raw)
-            if line.hasPrefix("SILICA_END") { done = true; phase = "Fertig, Spiel startet …"; continue }
+            if line.hasPrefix("SILICA_END") { done = true; phase = Phrase("Fertig, Spiel startet …", "Done, starting the game …", "Terminé, le jeu démarre…"); continue }
             if line.contains("pipelines    plan:") {
                 let n = numbers(in: line.components(separatedBy: "plan:").last ?? "")
                 if n.count >= 3 { (total, before, toMake) = (n[0], n[1], n[2]) }
-                phase = toMake == 0 ? "Alle Pipelines schon gebaut" : "Pipelines werden gebaut"
+                phase = toMake == 0 ? Phrase("Alle Pipelines schon gebaut", "All pipelines already built", "Tous les pipelines sont déjà prêts") : Phrase("Pipelines werden gebaut", "Building pipelines", "Construction des pipelines")
                 fraction = toMake == 0 ? 1 : 0
                 continue
             }
             // "<file>: 13480 of 27145 pipelines to make (49%), 153 s; ..." / "...: 900 of 25889 containers (3%) ..."
-            for (what, name) in [(" pipelines to make", "Pipelines werden gebaut"), (" containers", "Shader werden übersetzt")] {
+            for (what, name) in [(" pipelines to make", Phrase("Pipelines werden gebaut", "Building pipelines", "Construction des pipelines")), (" containers", Phrase("Shader werden übersetzt", "Translating shaders", "Traduction des shaders"))] {
                 guard let r = line.range(of: what), let colon = line[..<r.lowerBound].range(of: ": ", options: .backwards) else { continue }
                 let n = numbers(in: String(line[colon.upperBound..<r.lowerBound]))
                 if n.count == 2, n[1] > 0 {
@@ -322,7 +365,7 @@ extension GameRunner {
 
     private func finishPrebuild() {
         stopPolling()
-        message = "Spiel läuft …"
+        message = Phrase("Spiel läuft …", "Game is running …", "Le jeu est en cours…")
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { NSApp.hide(nil) }
     }
 }
@@ -364,19 +407,19 @@ struct Option: Identifiable {
     var id: String { choice.value }
 }
 
-let upscalerOptions = [
-    Option(choice: upscalers[0], note: "schärfer", detail: "Das schärfere Bild."),
-    Option(choice: upscalers[1], note: "schneller", detail: "Etwas schneller, rund 1,5 ms pro Bild."),
-]
-let modeOptions = [
-    Option(choice: modes[0], note: "67 % pro Seite", detail: "Rendert mit 67 % pro Seite. Schönstes Bild."),
-    Option(choice: modes[1], note: "58 % pro Seite", detail: "Rendert mit 58 % pro Seite."),
-    Option(choice: modes[2], note: "50 % pro Seite", detail: "Rendert mit 50 % pro Seite. Schnellstes Bild."),
-]
-let outputOptions = outputs.map { c in
+var upscalerOptions: [Option] { [
+    Option(choice: upscalers[0], note: tr("schärfer", "sharper", "plus net"), detail: tr("Das schärfere Bild.", "The sharper picture.", "L’image la plus nette.")),
+    Option(choice: upscalers[1], note: tr("schneller", "faster", "plus rapide"), detail: tr("Etwas schneller, rund 1,5 ms pro Bild.", "A little faster, about 1.5 ms a frame.", "Un peu plus rapide, environ 1,5 ms par image.")),
+] }
+var modeOptions: [Option] { [
+    Option(choice: modes[0], note: tr("67 % pro Seite", "67% per side", "67 % par côté"), detail: tr("Rendert mit 67 % pro Seite. Schönstes Bild.", "Renders at 67% per side. Best picture.", "Rendu à 67 % par côté. La plus belle image.")),
+    Option(choice: modes[1], note: tr("58 % pro Seite", "58% per side", "58 % par côté"), detail: tr("Rendert mit 58 % pro Seite.", "Renders at 58% per side.", "Rendu à 58 % par côté.")),
+    Option(choice: modes[2], note: tr("50 % pro Seite", "50% per side", "50 % par côté"), detail: tr("Rendert mit 50 % pro Seite. Schnellstes Bild.", "Renders at 50% per side. Fastest.", "Rendu à 50 % par côté. Le plus rapide.")),
+] }
+var outputOptions: [Option] { outputs.map { c in
     Option(choice: c, note: c.value.replacingOccurrences(of: "x", with: " × "),
-           detail: "Hochskaliert auf \(c.value.replacingOccurrences(of: "x", with: " × ")).")
-}
+           detail: tr("Hochskaliert auf ", "Upscaled to ", "Mise à l’échelle vers ") + c.value.replacingOccurrences(of: "x", with: " × ") + ".")
+} }
 
 /// A setting with a list that opens above the bar.
 struct OptionItem: View {
@@ -416,15 +459,15 @@ struct OptionItem: View {
 
 /// The start button; while the game starts or runs it says so instead.
 struct StartButton: View {
+    let title: String
     let running: Bool
-    let building: Bool
     let hasGame: Bool
     let action: () -> Void
     @State private var hover = false
 
     var body: some View {
         Button(action: action) {
-            Text(building ? "Startet" : running ? "Läuft" : hasGame ? "Spielen" : "Ordner wählen")
+            Text(title)
                 .font(Theme.poster(hasGame || running ? 36 : 25))
                 .foregroundStyle(running ? Theme.lilac : Theme.ink)
                 .padding(.leading, 20)
@@ -442,6 +485,8 @@ struct StartButton: View {
 /// What the start is doing, in the settings' place while it builds shaders and pipelines.
 struct ProgressRow: View {
     let progress: PrebuildProgress
+    /// Named here so the row is drawn again when it changes.
+    let language: Language
 
     var body: some View {
         HStack(alignment: .center, spacing: 22) {
@@ -449,10 +494,10 @@ struct ProgressRow: View {
                 .font(Theme.poster(56)).monospacedDigit().foregroundStyle(Theme.paper)
                 .frame(minWidth: 128, alignment: .leading)
             VStack(alignment: .leading, spacing: 3) {
-                Text(progress.phase).font(Theme.poster(22)).foregroundStyle(Theme.paper)
+                Text(progress.phase.text).font(Theme.poster(22)).foregroundStyle(Theme.paper)
                 Text(progress.total > 0
-                     ? "\(progress.made) von \(progress.toMake) neu, \(progress.before) von \(progress.total) schon fertig"
-                     : "Das dauert beim ersten Mal einige Minuten.")
+                     ? tr("\(progress.made) von \(progress.toMake) neu, \(progress.before) von \(progress.total) schon fertig", "\(progress.made) of \(progress.toMake) new, \(progress.before) of \(progress.total) already done", "\(progress.made) sur \(progress.toMake) nouveaux, \(progress.before) sur \(progress.total) déjà prêts")
+                     : tr("Das dauert beim ersten Mal einige Minuten.", "The first time this takes a few minutes.", "La première fois, cela prend quelques minutes."))
                     .font(.system(size: 13)).monospacedDigit().foregroundStyle(Theme.lilac)
             }
             .lineLimit(1)
@@ -472,11 +517,17 @@ struct ControlBar: View {
         return p
     }
 
+    private var startTitle: String {
+        if building != nil { return tr("Startet", "Starting", "Démarre") }
+        if runner.running { return tr("Läuft", "Running", "En cours") }
+        return settings.gameFolder.isEmpty ? tr("Ordner wählen", "Choose folder", "Choisir dossier") : tr("Spielen", "Play", "Jouer")
+    }
+
     private var status: String {
-        if building != nil { return "Das Spiel startet danach von selbst." }
-        if !settings.folderProblem.isEmpty { return settings.folderProblem }
-        if !runner.message.isEmpty { return runner.message }
-        return settings.gameFolder.isEmpty ? "Zeig Silica den Ordner mit deinem Spiel." : "Bereit"
+        if building != nil { return tr("Das Spiel startet danach von selbst.", "The game starts by itself afterwards.", "Le jeu démarre ensuite tout seul.") }
+        if let problem = settings.folderProblem { return problem.text }
+        if let message = runner.message { return message.text }
+        return settings.gameFolder.isEmpty ? tr("Zeig Silica den Ordner mit deinem Spiel.", "Show Silica the folder with your game.", "Indiquez à Silica le dossier de votre jeu.") : tr("Bereit", "Ready", "Prêt")
     }
 
     var body: some View {
@@ -490,23 +541,23 @@ struct ControlBar: View {
             }
             HStack(alignment: .center, spacing: 0) {
                 if let p = building {
-                    ProgressRow(progress: p)
+                    ProgressRow(progress: p, language: settings.language)
                 } else {
                     HStack(spacing: 14) {
                         OptionItem(name: "Upscaler", options: upscalerOptions, value: $settings.fsr4)
-                        OptionItem(name: "Modus", options: modeOptions, value: $settings.mode)
-                        OptionItem(name: "Ausgabe", options: outputOptions, value: $settings.output)
-                        BarItem(name: "Frame Generation", value: settings.frameGen ? "An" : "Aus",
-                                note: settings.frameGen ? "mit Zwischenbildern" : "nur echte Bilder") { settings.frameGen.toggle() }
-                            .help("Erzeugt Zwischenbilder. Das kostet GPU-Zeit, ohne sie sind es mehr echte Bilder.")
+                        OptionItem(name: tr("Modus", "Mode", "Mode"), options: modeOptions, value: $settings.mode)
+                        OptionItem(name: tr("Ausgabe", "Output", "Sortie"), options: outputOptions, value: $settings.output)
+                        BarItem(name: "Frame Generation", value: settings.frameGen ? tr("An", "On", "Activé") : tr("Aus", "Off", "Désactivé"),
+                                note: settings.frameGen ? tr("mit Zwischenbildern", "with in-between frames", "images intermédiaires") : tr("nur echte Bilder", "real frames only", "images réelles seules")) { settings.frameGen.toggle() }
+                            .help(tr("Erzeugt Zwischenbilder. Das kostet GPU-Zeit, ohne sie sind es mehr echte Bilder.", "Makes in-between frames. That costs GPU time; without them there are more real frames.", "Crée des images intermédiaires. Cela coûte du temps GPU ; sans elles, il y a plus d’images réelles."))
                     }
                     .disabled(runner.running)
                 }
                 Spacer(minLength: 8)
-                BarItem(name: "Technik", value: settings.metal4 ? "Metal 4" : "Metal 3",
-                        note: settings.gpuTimes ? "Messlauf an" : "Schalter und Läufe", active: workshop) { workshop.toggle() }
+                BarItem(name: tr("Technik", "Advanced", "Avancé"), value: settings.metal4 ? "Metal 4" : "Metal 3",
+                        note: settings.gpuTimes ? tr("Messlauf an", "measuring run on", "mesure activée") : tr("Schalter und Läufe", "switches and runs", "options et parties"), active: workshop) { workshop.toggle() }
                     .padding(.trailing, 14)
-                StartButton(running: runner.running, building: building != nil, hasGame: !settings.gameFolder.isEmpty) {
+                StartButton(title: startTitle, running: runner.running, hasGame: !settings.gameFolder.isEmpty) {
                     guard !settings.gameFolder.isEmpty else { return settings.chooseFolder() }
                     workshop = false
                     runner.start(settings)
@@ -517,13 +568,13 @@ struct ControlBar: View {
             .padding(.top, 38)
             HStack(spacing: 14) {
                 Text(status).font(.system(size: 13))
-                    .foregroundStyle(settings.folderProblem.isEmpty ? Theme.lilac : Theme.sun)
+                    .foregroundStyle(settings.folderProblem == nil ? Theme.lilac : Theme.sun)
                     .lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 12)
                 if !settings.gameFolder.isEmpty {
                     Text((settings.gameFolder as NSString).abbreviatingWithTildeInPath).font(.system(size: 13))
                         .foregroundStyle(Theme.lilac).lineLimit(1).truncationMode(.head)
-                    if !runner.running { LinkButton(title: "Spielordner ändern") { settings.chooseFolder() } }
+                    if !runner.running { LinkButton(title: tr("Spielordner ändern", "Change game folder", "Changer de dossier")) { settings.chooseFolder() } }
                 }
             }
             .frame(height: 24)
@@ -581,37 +632,37 @@ struct Workshop: View {
     var body: some View {
         HStack(alignment: .top, spacing: 56) {
             VStack(alignment: .leading, spacing: 24) {
-                Text("Technik").font(Theme.poster(40)).foregroundStyle(Theme.paper)
+                Text(tr("Technik", "Advanced", "Avancé")).font(Theme.poster(40)).foregroundStyle(Theme.paper)
                 Group {
-                    SwitchRow(title: "Metal 4", detail: "Neuer Befehlsweg zur GPU. Aus nimmt den Weg über Metal 3.", on: $settings.metal4)
-                    SwitchRow(title: "Pipelines vor dem Start bauen",
-                              detail: "Beim ersten Mal rund 6 Minuten, danach nur fehlende. Weniger Hänger im Spiel.", on: $settings.prebuild)
-                    SwitchRow(title: "Texturkompression (Test)",
-                              detail: "Verlustfrei. Lernt im ersten Lauf (mindestens 5 Minuten spielen) und spart ab dem nächsten Start.",
+                    SwitchRow(title: "Metal 4", detail: tr("Neuer Befehlsweg zur GPU. Aus nimmt den Weg über Metal 3.", "New command path to the GPU. Off takes the path over Metal 3.", "Nouvelle voie de commande vers le GPU. Désactivé : passe par Metal 3."), on: $settings.metal4)
+                    SwitchRow(title: tr("Pipelines vor dem Start bauen", "Build pipelines before the start", "Construire les pipelines avant le démarrage"),
+                              detail: tr("Beim ersten Mal rund 6 Minuten, danach nur fehlende. Weniger Hänger im Spiel.", "About 6 minutes the first time, later only missing ones. Fewer hitches in the game.", "Environ 6 minutes la première fois, ensuite seulement ceux qui manquent. Moins de saccades en jeu."), on: $settings.prebuild)
+                    SwitchRow(title: tr("Texturkompression (Test)", "Texture compression (test)", "Compression des textures (test)"),
+                              detail: tr("Verlustfrei. Lernt im ersten Lauf (mindestens 5 Minuten spielen) und spart ab dem nächsten Start.", "Lossless. Learns in the first run (play at least 5 minutes) and saves memory from the next start on.", "Sans perte. Apprend pendant la première partie (au moins 5 minutes) et économise de la mémoire dès le démarrage suivant."),
                               on: $settings.texCompress)
-                    SwitchRow(title: "GPU-Zeiten messen",
-                              detail: "Schreibt alle 5 Sekunden die Zeiten pro Shader und Durchgang ins Log.", on: $settings.gpuTimes)
+                    SwitchRow(title: tr("GPU-Zeiten messen", "Measure GPU times", "Mesurer les temps GPU"),
+                              detail: tr("Schreibt alle 5 Sekunden die Zeiten pro Shader und Durchgang ins Log.", "Writes the times per shader and pass to the log every 5 seconds.", "Écrit toutes les 5 secondes dans le journal les temps par shader et par passe."), on: $settings.gpuTimes)
                 }
                 .disabled(runner.running)
                 HStack(spacing: 22) {
-                    LinkButton(title: "Silica-Ordner zeigen") { NSWorkspace.shared.activateFileViewerSelecting([repoRoot]) }
-                    LinkButton(title: "Startskript zeigen") { NSWorkspace.shared.activateFileViewerSelecting([startScript]) }
+                    LinkButton(title: tr("Silica-Ordner zeigen", "Show Silica folder", "Afficher le dossier Silica")) { NSWorkspace.shared.activateFileViewerSelecting([repoRoot]) }
+                    LinkButton(title: tr("Startskript zeigen", "Show start script", "Afficher le script")) { NSWorkspace.shared.activateFileViewerSelecting([startScript]) }
                 }
             }
             .frame(width: 470, alignment: .leading)
 
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .center) {
-                    Text("Läufe").font(Theme.poster(40)).foregroundStyle(Theme.paper)
+                    Text(tr("Läufe", "Runs", "Parties")).font(Theme.poster(40)).foregroundStyle(Theme.paper)
                     Spacer()
                     Button { shown = false } label: {
                         Image(systemName: "xmark").font(.system(size: 15, weight: .bold)).foregroundStyle(Theme.lilac)
                             .frame(width: 32, height: 32).contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain).keyboardShortcut(.cancelAction).accessibilityLabel("Schließen")
+                    .buttonStyle(.plain).keyboardShortcut(.cancelAction).accessibilityLabel(tr("Schließen", "Close", "Fermer"))
                 }
                 if logs.isEmpty {
-                    Text("Noch kein Lauf. Nach dem ersten Start steht hier sein Log.")
+                    Text(tr("Noch kein Lauf. Nach dem ersten Start steht hier sein Log.", "No run yet. After the first start its log is listed here.", "Aucune partie. Après le premier démarrage, son journal apparaît ici."))
                         .font(.system(size: 13)).foregroundStyle(Theme.lilac)
                 }
                 VStack(spacing: 6) {
@@ -619,8 +670,8 @@ struct Workshop: View {
                         HStack(spacing: 16) {
                             Text(runName(log)).font(.system(size: 14)).monospacedDigit().foregroundStyle(Theme.paper)
                             Spacer()
-                            LinkButton(title: "Öffnen") { NSWorkspace.shared.open(log) }
-                            LinkButton(title: "Im Finder") { NSWorkspace.shared.activateFileViewerSelecting([log]) }
+                            LinkButton(title: tr("Öffnen", "Open", "Ouvrir")) { NSWorkspace.shared.open(log) }
+                            LinkButton(title: tr("Im Finder", "In Finder", "Dans le Finder")) { NSWorkspace.shared.activateFileViewerSelecting([log]) }
                         }
                     }
                 }
@@ -632,11 +683,11 @@ struct Workshop: View {
         .onAppear(perform: reload)
     }
 
-    /// "play-2026-12-23-2130.log" as "23.12.2026, 21:30".
+    /// "play-2026-12-23-2130.log" as "23.12.2026, 21:30", in English as "2026-12-23, 21:30", in French as "23/12/2026, 21:30".
     private func runName(_ log: URL) -> String {
         let p = log.deletingPathExtension().lastPathComponent.split(separator: "-").map(String.init)
         guard p.count == 5, p[4].count == 4 else { return log.lastPathComponent }
-        return "\(p[3]).\(p[2]).\(p[1]), \(p[4].prefix(2)):\(p[4].suffix(2))"
+        return tr("\(p[3]).\(p[2]).\(p[1])", "\(p[1])-\(p[2])-\(p[3])", "\(p[3])/\(p[2])/\(p[1])") + ", \(p[4].prefix(2)):\(p[4].suffix(2))"
     }
 
     private func reload() {
@@ -650,23 +701,43 @@ struct Workshop: View {
 
 // MARK: - Window
 
-/// The game's own key art, read from the user's game folder (never copied into the repository), or the game's name on
-/// a sunset where the art is missing.
-struct ArtView: View {
-    let folder: String
-    @State private var keyArt: NSImage?
+/// The languages side by side; the one in use is bright.
+struct LanguagePicker: View {
+    @Binding var language: Language
 
     var body: some View {
-        picture.task(id: folder) { keyArt = folder.isEmpty ? nil : NSImage(contentsOfFile: folder + "/xbs_splash.png") }
+        HStack(spacing: 2) {
+            ForEach(Language.allCases, id: \.self) { l in
+                Button { language = l } label: {
+                    Text(l.rawValue.uppercased()).font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(l == language ? Theme.ink : Theme.paper)
+                        .frame(width: 38, height: 26)
+                        .background(l == language ? Theme.paper : .clear, in: RoundedRectangle(cornerRadius: 4))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).help(l.name).accessibilityLabel(l.name)
+                .accessibilityAddTraits(l == language ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .background(Theme.ink.opacity(0.55), in: RoundedRectangle(cornerRadius: 6))
     }
+}
 
-    @ViewBuilder private var picture: some View {
-        if let keyArt {
-            Image(nsImage: keyArt).resizable().interpolation(.high).scaledToFill()
-                .accessibilityLabel("Grand Theft Auto VI")
-        } else {
-            LinearGradient(colors: [Theme.raised, Theme.pink, Theme.sun], startPoint: .top, endPoint: .bottom)
-                .overlay { Text("GTA VI").font(Theme.poster(150)).foregroundStyle(Theme.paper) }
+/// Our own picture (drawn by Artwork.swift when build.sh makes the app) with the name on it; a plain gradient where the
+/// picture is missing, as in Xcode's previews.
+struct ArtView: View {
+    private static let art = Bundle.main.url(forResource: "Background", withExtension: "png").flatMap(NSImage.init(contentsOf:))
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if let art = Self.art {
+                Image(nsImage: art).resizable().interpolation(.high).scaledToFill().accessibilityHidden(true)
+            } else {
+                LinearGradient(colors: [Theme.ink, Theme.raised, Theme.sun], startPoint: .top, endPoint: .bottom)
+            }
+            Text("Silica").font(Theme.poster(132)).foregroundStyle(Theme.paper)
+                .padding(.leading, 40).padding(.top, 92)
         }
     }
 }
@@ -685,7 +756,10 @@ struct LauncherView: View {
     var body: some View {
         ZStack(alignment: .top) {
             Theme.ink
-            ArtView(folder: settings.gameFolder).frame(width: Theme.width, height: Theme.artHeight).clipped()
+            ArtView().frame(width: Theme.width, height: Theme.artHeight).clipped()
+                .overlay(alignment: .topTrailing) {
+                    LanguagePicker(language: $settings.language).padding(.top, 36).padding(.trailing, 28)
+                }
             if workshop {
                 Workshop(settings: settings, runner: runner, shown: $workshop)
                     .transition(reduceMotion ? .opacity : .move(edge: .bottom))
