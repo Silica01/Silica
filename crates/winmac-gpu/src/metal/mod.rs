@@ -650,7 +650,7 @@ pub(crate) fn watch_hitches(dump: fn()) {
         // other from ones that are slow; at most `FREEZES` such stops a run.
         const FROZEN_S: u64 = 5;
         const FREEZES: u32 = 2;
-        const STALL_S: u64 = 2;
+        const STALL_MS: u64 = 500;
         let mut told = false;
         let (mut freezes, mut frozen_at, mut frozen_dumps) = (0u32, 0u64, 0u64);
         loop {
@@ -666,9 +666,9 @@ pub(crate) fn watch_hitches(dump: fn()) {
             }
             // For tools/macos/stall-sample.sh, which samples the process from outside: the dump below needs the
             // locks a stall can hold (22 s on 23 Dec, the dump stuck with the title).
-            if !told && overdue >= STALL_S * 1_000_000_000 {
+            if !told && overdue >= STALL_MS * 1_000_000 {
                 told = true;
-                eprintln!("WinMac: stall: no frame for {STALL_S} s");
+                eprintln!("WinMac: stall: no frame for {STALL_MS} ms");
             }
             if freezes < FREEZES && frozen_dumps < 2 && overdue >= (frozen_dumps + 1) * FROZEN_S * 1_000_000_000 {
                 frozen_dumps += 1;
