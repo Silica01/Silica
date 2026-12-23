@@ -41,3 +41,13 @@ of executables, shader containers, textures, media or archives. The two
 exceptions above are listed with their reasons in `xtask/src/policy.rs`;
 `shaders/replace/` is exempt as a directory because some replacement programs
 are larger than 512 KiB.
+
+A few places have a rule of their own, each named in `xtask/src/policy.rs`:
+
+* `third-party/` holds unchanged releases of libdeflate 1.27 and Opus 1.5.2: their C sources and licence files pass,
+  with the constant tables in them;
+* our own x86-64 assembly (`src/x86/*.s`) and the two files `tools/macos/x86-blobs.sh` assembles from it;
+* PNG pictures in `docs/images/`, when they really are PNG files;
+* `tools/macos/metal-bridge.sh`, up to 1 MiB.
+
+The signatures of executables, shader containers, textures, media and archives are refused there too.

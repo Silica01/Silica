@@ -46,6 +46,22 @@ const EXEMPT_DIRS: &[(&str, &str)] = &[(
     "replacement shaders a user supplies (none are shipped): HLSL of their own, keyed by program hash",
 )];
 
+/// Unchanged releases of other projects' C libraries. Their C sources, build lists and licence files pass, with the hex
+/// tables in them; every other check stays.
+const LIBRARIES: &[&str] = &["third-party/libdeflate-1.27/", "third-party/opus-1.5.2/"];
+
+/// Our own x86-64 assembly, which Rust cannot build for arm64ec.
+const ASSEMBLY: &[&str] = &["apps/silica/src/x86/", "crates/silica-loader/src/x86/"];
+
+/// What tools/macos/x86-blobs.sh assembles from the sources in `ASSEMBLY`: the hex literals in them are that code.
+const ASSEMBLED: &[&str] = &[
+    "apps/silica/src/x86/subrender_blob.rs",
+    "crates/silica-loader/src/x86/replay_blob.rs",
+];
+
+/// Files of ours that may be larger, and up to what size.
+const LARGER: &[(&str, usize)] = &[("tools/macos/metal-bridge.sh", 1024 * 1024)];
+
 /// Whether a path is exempt from the static checks.
 pub fn is_exempt(path: &str) -> bool {
     EXEMPT_DIRS.iter().any(|(dir, _)| path.starts_with(dir))
@@ -174,8 +190,14 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let metal_source = (path.starts_with("tools/metal/")
         || path.starts_with("crates/silica-metal-proto/tests/metal/"))
         && matches!(ext.as_deref(), Some("m" | "c" | "h" | "metal"));
+    let library = LIBRARIES.iter().any(|dir| path.starts_with(dir));
+    let library_source = library
+        && (matches!(ext.as_deref(), Some("c" | "h" | "mk")) || matches!(name, "COPYING" | "AUTHORS"));
+    let assembly = ASSEMBLY.iter().any(|dir| path.starts_with(dir)) && ext.as_deref() == Some("s");
     let allowed = readme_art
         || metal_source
+        || library_source
+        || assembly
         || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
@@ -183,9 +205,10 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     if !allowed {
         problems.push("file type not on the allowlist".to_owned());
     }
-    if content.len() > MAX_FILE_SIZE {
+    let limit = LARGER.iter().find(|(p, _)| *p == path).map_or(MAX_FILE_SIZE, |(_, size)| *size);
+    if content.len() > limit {
         problems.push(format!(
-            "{} bytes exceeds the {MAX_FILE_SIZE}-byte limit",
+            "{} bytes exceeds the {limit}-byte limit",
             content.len()
         ));
     }
@@ -199,13 +222,18 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     if ext.as_deref() == Some("patch") && has_binary_patch(content) {
         problems.push("a binary patch (embedded data)".to_owned());
     }
+    // A picture is binary, but only a real PNG passes as one.
+    let picture = readme_art && ext.as_deref() == Some("png") && content.starts_with(b"\x89PNG\r\n\x1a\n");
+    if picture {
+        return problems;
+    }
     if content.contains(&0) {
         problems.push("binary content (NUL bytes)".to_owned());
     } else if let Some(run) = longest_encoded_run(content)
         && run > MAX_ENCODED_RUN
     {
         problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
-    } else {
+    } else if !library && !ASSEMBLED.contains(&path) {
         let digits = longest_hex_literal_run(content);
         if digits > MAX_ENCODED_RUN {
             problems.push(format!(
@@ -345,6 +373,28 @@ mod tests {
             !check("tools/metal/x.m", b"MZ\x90\0").is_empty(),
             "magic still wins"
         );
+    }
+
+    #[test]
+    fn libraries_assembly_and_pictures_pass_only_in_their_places() {
+        let table = format!("static const int t[] = {{ {} }};\n", "0x1234abcd, ".repeat(100));
+        assert!(check("third-party/opus-1.5.2/celt/x.c", table.as_bytes()).is_empty());
+        assert!(!check("third-party/other/x.c", b"int x;\n").is_empty(), "another library");
+        assert!(!check("third-party/opus-1.5.2/x.bin", b"x").is_empty(), "another file type");
+        assert!(!check("third-party/opus-1.5.2/x.c", b"DXBC\x01").is_empty(), "magic still wins");
+        assert!(!check("third-party/opus-1.5.2/x.c", b"a\0b").is_empty(), "binary");
+        assert!(check("crates/silica-loader/src/x86/x.s", b"ret\n").is_empty());
+        assert!(!check("crates/other/x.s", b"ret\n").is_empty());
+        assert!(check("apps/silica/src/x86/subrender_blob.rs", table.as_bytes()).is_empty());
+        assert!(!check("apps/silica/src/x86/other_blob.rs", table.as_bytes()).is_empty());
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        assert!(check("docs/images/x.png", png).is_empty());
+        assert!(!check("assets/x.png", png).is_empty(), "a picture elsewhere");
+        assert!(!check("docs/images/x.png", b"DDS \x7c\0\0\0").is_empty(), "not a PNG");
+        let big = "echo hello\n".repeat(60_000);
+        assert!(check("tools/macos/metal-bridge.sh", big.as_bytes()).is_empty());
+        assert!(!check("tools/macos/other.sh", big.as_bytes()).is_empty());
+        assert!(!check("tools/macos/metal-bridge.sh", big.repeat(2).as_bytes()).is_empty());
     }
 
     #[test]
