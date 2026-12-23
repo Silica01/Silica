@@ -27,6 +27,8 @@
 //! wrote into that folder is therefore followed by one more run of the
 //! script, which writes nothing.
 
+mod icon;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -35,7 +37,22 @@ use std::time::SystemTime;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    program_icon();
     replacements();
+}
+
+/// Links the launcher's icon into the program (`icon.rs`).
+fn program_icon() {
+    const ICON: &str = "../../docs/images/app-icon.png";
+    println!("cargo:rerun-if-changed=icon.rs");
+    println!("cargo:rerun-if-changed={ICON}");
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+        return;
+    }
+    let png = std::fs::read(ICON).expect("docs/images/app-icon.png");
+    let out = Path::new(&std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("icon.res");
+    std::fs::write(&out, icon::resource(&png)).expect("icon.res");
+    println!("cargo:rustc-link-arg-bins={}", out.display());
 }
 
 /// A replacement's stage names and dxc's target profiles.
