@@ -18,6 +18,8 @@ If you are on **macOS 27 or newer** and want Silica's own runtime, GPU command t
 
 If you use `Silica.app`, open **System → Native ARM64 Wine** for the guided checklist and one-click installer, then switch **Performance → Wine runtime** once installed.
 
+**Silica Launcher** (see [Install with the launcher](../README.md#install-with-the-launcher-macos-27)) has a setup page of its own that runs the same script, and an update button.
+
 From the command line, run the guided setup script from the top of the repository:
 
 ```sh

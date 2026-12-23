@@ -64,6 +64,11 @@ ARM64** setup, not the one `./setup.sh` makes, so it needs its own setup (about 
    ([docs/macos-arm64.md](docs/macos-arm64.md)).
 3. "Set up" in the app runs `tools/macos/setup-arm64.sh`, which you can also run yourself: safe to run again, and it
    stops with instructions when something is missing. The app's log of it is `target/setup.log`.
+4. **Updates:** when `main` on GitHub is newer than the commit the app was built from, an update button appears at the top
+   right ("Check for updates" on the Advanced page looks at once). It runs `git pull --ff-only`, builds the app again and
+   reopens it; the next start of the game builds Silica and the Metal bridge again, so that start takes longer. It
+   stops when files in the checkout were changed by hand; the app's build log is `target/update.log`. An app from before
+   the button existed gets it by running the `curl` line once more.
 
 `tools/macos/start-game.zsh` holds the launcher's defaults. They were measured on an M5 with 16 GB. On a 16 GB Mac
 it raises the GPU memory limit (`iogpu.wired_limit_mb`) to 13312 MiB until the next restart; macOS asks the user for the

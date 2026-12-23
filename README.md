@@ -76,7 +76,8 @@ Using an AI agent? Point it at [AGENTS.md](AGENTS.md): it has the setup, the run
 
 ## New in Silica
 
-- A launcher app for macOS in English, German and French, where you pick your own game folder and the main settings: It sets Silica up by itself (macOS 27); its defaults were measured on an M5 with 16 GB.
+- A launcher app for macOS in English, German and French, where you pick your own game folder and the main settings. It sets Silica up by itself (macOS 27) and has an update button; its defaults were measured on an M5 with 16 GB.
+- The running game shows Silica's icon in the Dock (native ARM64 setup).
 - PlayStation pads over HID with the title's PS5 trigger effects and PlayStation button prompts (the native Bluetooth path for the DualSense comes from WinMac).
 - Fewer hitches: priorities for the submit, upload and audio threads, and faster streaming.
 
