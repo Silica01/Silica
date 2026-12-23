@@ -857,6 +857,8 @@ impl Metal {
             let took = (now - last).as_nanos() as u64;
             p.worst_ns = p.worst_ns.max(took);
             let limit = hitch_ms();
+            crate::watch::holds::init();
+            let guards = crate::watch::holds::take_frame();
             if limit != 0 {
                 let made = crate::pipeline::metal::made();
                 let wraps = memory::counts().1;
@@ -884,6 +886,7 @@ impl Metal {
                         upload_ms = format_args!("{:.0}", ms(3)),
                         new_pipelines = ?new,
                         new_wraps = wraps as i64 - p.before.1 as i64,
+                        guards = %crate::watch::holds::frame_text(guards),
                         "metal hitch: a frame longer than WINMAC_METAL_HITCH_MS"
                     );
                 }
@@ -958,6 +961,8 @@ impl Metal {
                 "metal frame summary"
             );
             upload_pool::window_ended(frames);
+            crate::watch::holds::log(frames);
+            crate::descriptor::metal::view_cache_reasons(frames);
             if let Some(line) = crate::exception_sites::line(frames) {
                 tracing::info!("{line}");
                 // With it, the guard lock's waits and the protection calls a frame, as the D3D12 host's frame line has them.

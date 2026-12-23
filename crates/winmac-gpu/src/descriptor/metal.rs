@@ -309,6 +309,54 @@ pub(crate) fn take_view_cache_counts() -> (u64, u64) {
     (VIEW_CACHE_HITS.swap(0, Ordering::Relaxed), VIEW_CACHE_MISSES.swap(0, Ordering::Relaxed))
 }
 
+/// Why slots that looked for a kept entry made theirs, and what became of it, since the last line
+/// ([`view_cache_reasons`]).
+#[derive(Clone, Copy)]
+enum Why {
+    /// No entry was kept for the view.
+    Absent,
+    /// The kept one was of an older record.
+    Older,
+    /// Its texture is gone or evicted.
+    Gone,
+    /// The new entry was kept.
+    Kept,
+    /// It was not, as the title let some view go meanwhile.
+    Forgot,
+    /// It is a buffer's (looked for in the buffer cache first).
+    Buffer,
+    /// It cannot be kept: waits for a wrap or a finer level, or a texture copied back.
+    Waits,
+    /// It cannot be kept: no texture to check it by.
+    Unowned,
+}
+
+static WHY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+fn why(reason: Why, n: usize) {
+    WHY[reason as usize].fetch_add(n as u64, Ordering::Relaxed);
+}
+
+/// The window's line on [`Why`], a frame.
+pub(crate) fn view_cache_reasons(frames: f64) {
+    let n = WHY.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    if !view_cache_on() || n.iter().sum::<f64>() == 0.0 {
+        return;
+    }
+    let of = |reason: Why| format!("{:.0}", n[reason as usize]);
+    tracing::info!(
+        absent = %of(Why::Absent),
+        older = %of(Why::Older),
+        gone = %of(Why::Gone),
+        kept = %of(Why::Kept),
+        forgot = %of(Why::Forgot),
+        buffer = %of(Why::Buffer),
+        waits = %of(Why::Waits),
+        unowned = %of(Why::Unowned),
+        "metal view cache misses, a frame: why no entry was found, and what became of the one made"
+    );
+}
+
 fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> Option<ResolvedCachedView> {
     if cached.sampler != sampler {
         return None;
@@ -339,11 +387,19 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
 
 fn lookup_view_cache(i: u32, generation: u32, sampler: bool, frame: u64) -> Option<ResolvedCachedView> {
     let shard = VIEW_CACHE[(i as usize) & (VIEW_CACHE_SHARDS - 1)].read().unwrap_or_else(|e| e.into_inner());
-    let cached = shard.get((i as usize) >> 6)?.as_ref()?;
+    let Some(cached) = shard.get((i as usize) >> 6).and_then(Option::as_ref) else {
+        why(Why::Absent, 1);
+        return None;
+    };
     if cached.generation != generation {
+        why(Why::Older, 1);
         return None;
     }
-    resolve_cached_entry(cached, sampler, frame)
+    let found = resolve_cached_entry(cached, sampler, frame);
+    if found.is_none() {
+        why(Why::Gone, 1);
+    }
+    found
 }
 
 /// Keeps entries made by [`MetalHeap::write_view_in_stripe`], each with its
@@ -374,15 +430,18 @@ fn keep_cached(entries: &mut Vec<(u32, u32, CachedMetalView)>, forgot_before: u6
 /// (`super::views_forgot`): one of them may be stale.
 fn insert_view_cache_batch(entries: &mut Vec<(u32, CachedMetalView)>, forgot_before: u64) {
     if entries.is_empty() || super::views_forgot() != forgot_before {
+        why(Why::Forgot, entries.len());
         entries.clear();
         return;
     }
+    let mut left = entries.len();
     entries.sort_unstable_by_key(|(i, _)| (*i as usize) & (VIEW_CACHE_SHARDS - 1));
     let mut it = std::mem::take(entries).into_iter().peekable();
     while let Some(&(first, _)) = it.peek() {
         let s = (first as usize) & (VIEW_CACHE_SHARDS - 1);
         let mut shard = VIEW_CACHE[s].write().unwrap_or_else(|e| e.into_inner());
         if super::views_forgot() != forgot_before {
+            why(Why::Forgot, left);
             return;
         }
         while let Some((i, cached)) = it.next_if(|(i, _)| (*i as usize) & (VIEW_CACHE_SHARDS - 1) == s) {
@@ -391,6 +450,8 @@ fn insert_view_cache_batch(entries: &mut Vec<(u32, CachedMetalView)>, forgot_bef
                 shard.resize_with(place + 1, || None);
             }
             shard[place] = Some(cached);
+            left -= 1;
+            why(Why::Kept, 1);
         }
     }
 }
@@ -481,7 +542,15 @@ fn placed_shard(key: u64) -> usize {
 
 fn lookup_placed_cache(key: u64, frame: u64) -> Option<ResolvedCachedView> {
     let shard = PLACED_CACHE[placed_shard(key)].read().unwrap_or_else(|e| e.into_inner());
-    resolve_cached_entry(shard.as_ref()?.entries.get(&key)?, false, frame)
+    let Some(cached) = shard.as_ref().and_then(|s| s.entries.get(&key)) else {
+        why(Why::Absent, 1);
+        return None;
+    };
+    let found = resolve_cached_entry(cached, false, frame);
+    if found.is_none() {
+        why(Why::Gone, 1);
+    }
+    found
 }
 
 fn insert_placed_cache_batch(entries: &mut Vec<(u64, CachedMetalView)>) {
@@ -496,6 +565,7 @@ fn insert_placed_cache_batch(entries: &mut Vec<(u64, CachedMetalView)>) {
         let shard = shard.get_or_insert_with(PlacedShard::new);
         while let Some((k, cached)) = it.next_if(|(k, _)| placed_shard(*k) == s) {
             shard.entries.insert(k, cached);
+            why(Why::Kept, 1);
         }
         shard.trim(amortize_placed_sweeps());
     }
@@ -1206,6 +1276,12 @@ impl MetalHeap {
         });
         if cache && has_view && self.cacheable(generation) {
             VIEW_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+            if wrap_id != 0 {
+                why(Why::Buffer, 1);
+            } else if cached.is_none() {
+                let waits = meta.missed_va != 0 || new_texback.is_some() || revisit;
+                why(if waits { Why::Waits } else { Why::Unowned }, 1);
+            }
         }
         let defer_view = view.as_ref().is_some_and(|v| v.has_held());
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);

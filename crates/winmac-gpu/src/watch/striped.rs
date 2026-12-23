@@ -48,15 +48,18 @@ pub(super) fn page_stripe(page: usize) -> usize {
 
 pub(super) struct StripeLock {
     guard: Option<std::sync::MutexGuard<'static, ()>>,
+    hold: holds::Hold,
 }
 
 impl Drop for StripeLock {
     fn drop(&mut self) {
         drop(self.guard.take());
+        self.hold.end();
         HOLDING_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
     }
 }
 
+#[track_caller]
 pub(super) fn page_lock(stripe: usize) -> StripeLock {
     let guard = match PAGE_LOCKS[stripe].try_lock() {
         Ok(g) => g,
@@ -66,11 +69,12 @@ pub(super) fn page_lock(stripe: usize) -> StripeLock {
             let g = PAGE_LOCKS[stripe].lock().unwrap_or_else(|e| e.into_inner());
             let us = waited_for_guards(started);
             DIAG[0].fetch_add(us, Ordering::Relaxed);
+            holds::waited(std::panic::Location::caller(), holds::Kind::Stripe, started);
             g
         }
     };
     HOLDING_DEPTH.with(|d| d.set(d.get() + 1));
-    StripeLock { guard: Some(guard) }
+    StripeLock { guard: Some(guard), hold: holds::Hold::begin(std::panic::Location::caller(), holds::Kind::Stripe) }
 }
 
 /// Restores `PAGE_READWRITE` on `[first, last)` outside `GUARDS` while the

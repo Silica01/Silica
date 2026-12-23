@@ -1287,6 +1287,13 @@ fn workers() {
         });
         let _ = std::thread::Builder::new().name("winmac metal completion".into()).spawn(|| {
             let Some(m) = super::metal() else { return };
+            // `WINMAC_METAL_COMPLETION_QOS=1` (off unless set): this thread promoted as the submit thread is. It hears
+            // that the GPU is done, copies textures back and sets the fences the title waits on, about once a frame;
+            // work held behind them is let go from here too.
+            if std::env::var("WINMAC_METAL_COMPLETION_QOS").is_ok_and(|v| v.trim() == "1") {
+                let (ok, status, qos_rc, _) = super::bridge::promote_current_thread_qos(false);
+                tracing::info!(ok, status, qos_rc, "metal completion thread promoted (WINMAC_METAL_COMPLETION_QOS=1)");
+            }
             loop {
                 let next = {
                     let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());

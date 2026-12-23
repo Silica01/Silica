@@ -89,6 +89,20 @@ impl Shared {
     }
 }
 
+/// `WINMAC_HEAP_SYNC_QOS=1` (off unless set): worker `i` promoted as the Metal submit thread is. The thread that
+/// syncs waits for the workers inside its round, so one that lost its core holds up the execute.
+fn promote(i: usize) {
+    #[cfg(windows)]
+    if std::env::var("WINMAC_HEAP_SYNC_QOS").is_ok_and(|v| v.trim() == "1") {
+        let (ok, status, qos_rc, _) = crate::metal::bridge::promote_current_thread_qos(false);
+        if i == 1 {
+            tracing::info!(ok, status, qos_rc, "heap sync workers promoted (WINMAC_HEAP_SYNC_QOS=1)");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = i;
+}
+
 /// Worker threads waiting for rounds of work ([`Pool::run`]).
 pub(crate) struct Pool {
     shared: Arc<Shared>,
@@ -106,6 +120,7 @@ impl Pool {
         for i in 1..threads.max(1) {
             let shared = shared.clone();
             let started = std::thread::Builder::new().name(format!("winmac-heap-sync-{i}")).spawn(move || {
+                promote(i);
                 let mut state = shared.state();
                 // The round this thread last worked in: its indices are all
                 // taken, so it is not entered again while it stays open.

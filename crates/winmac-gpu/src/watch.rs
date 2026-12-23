@@ -42,6 +42,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
+pub(crate) mod holds;
 mod striped;
 
 /// `WINMAC_WATCH_STRIPES=1` (off unless set): a
@@ -710,6 +711,7 @@ fn open_under_lock(page: usize) {
 /// line that took it ([`held_times`]).
 struct Held {
     guard: Option<std::sync::RwLockWriteGuard<'static, Guards>>,
+    hold: holds::Hold,
     #[cfg(feature = "diagnostics")]
     since: std::time::Instant,
     #[cfg(feature = "diagnostics")]
@@ -759,12 +761,14 @@ fn guards() -> Held {
             let started = std::time::Instant::now();
             let guard = GUARDS.write().unwrap_or_else(|e| e.into_inner());
             waited_for_guards(started);
+            holds::waited(std::panic::Location::caller(), holds::Kind::Sole, started);
             guard
         }
     };
     HOLDING_DEPTH.with(|d| d.set(d.get() + 1));
     let mut held = Held {
         guard: Some(guard),
+        hold: holds::Hold::begin(std::panic::Location::caller(), holds::Kind::Sole),
         #[cfg(feature = "diagnostics")]
         since: std::time::Instant::now(),
         #[cfg(feature = "diagnostics")]
@@ -788,11 +792,12 @@ fn guards() -> Held {
 }
 
 /// The guard lock held shared ([`guards_read`]).
-struct Shared(Option<std::sync::RwLockReadGuard<'static, Guards>>);
+struct Shared(Option<std::sync::RwLockReadGuard<'static, Guards>>, holds::Hold);
 
 impl Drop for Shared {
     fn drop(&mut self) {
         drop(self.0.take());
+        self.1.end();
         HOLDING_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
     }
 }
@@ -840,11 +845,12 @@ fn guards_read() -> Look {
             let started = std::time::Instant::now();
             let guard = GUARDS.read().unwrap_or_else(|e| e.into_inner());
             waited_for_guards(started);
+            holds::waited(std::panic::Location::caller(), holds::Kind::Shared, started);
             guard
         }
     };
     HOLDING_DEPTH.with(|d| d.set(d.get() + 1));
-    Look::Shared(Shared(Some(guard)))
+    Look::Shared(Shared(Some(guard), holds::Hold::begin(std::panic::Location::caller(), holds::Kind::Shared)))
 }
 
 impl std::ops::Deref for Held {
@@ -869,6 +875,7 @@ static HELD: [[std::sync::atomic::AtomicU64; 3]; 16] =
 impl Drop for Held {
     fn drop(&mut self) {
         drop(self.guard.take());
+        self.hold.end();
         HOLDING_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         #[cfg(feature = "diagnostics")]
         {
