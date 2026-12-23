@@ -215,6 +215,23 @@ static id<MTLBinaryArchive> archive_for(int k)
 {
     return archive_split_on() && kind_archives[k] ? kind_archives[k] : binary_archive;
 }
+// Shards (23 Dec, as sahib453/WinMac's): an archive made from a file and saved again keeps only the pipelines added
+// in this process, so every run's save wiped what earlier runs (and the WINMAC_PREWARM pre-build) had kept: mesh
+// 537 MB -> 2.8 MB, render 72 MB -> 1.1 MB after one game. Now the files of earlier runs are only read; a run adds
+// to an empty archive of its own, saved as a new file beside them, and pipelines are looked up in all of them.
+// WINMAC_METAL_ARCHIVE_SHARDS (16) files a kind keeps, the newest; older ones are deleted at loading.
+static NSArray<id<MTLBinaryArchive>> *kind_lookup[4];
+static NSArray<id<MTLBinaryArchive>> *archives_for(int k)
+{
+    if (archive_split_on() && kind_lookup[k]) return kind_lookup[k];
+    return @[archive_for(k)];
+}
+static int archive_shards(void)
+{
+    static int n = 0;
+    if (!n) { const char *e = getenv("WINMAC_METAL_ARCHIVE_SHARDS"); n = e && atoi(e) > 0 ? atoi(e) : 16; }
+    return n;
+}
 static pthread_rwlock_t archive_lock = PTHREAD_RWLOCK_INITIALIZER;
 static dispatch_queue_t archive_save_queue;
 static _Atomic u64 archive_dirty_count, archive_save_scheduled;
@@ -310,18 +327,44 @@ static void init_cache(void)
     }
     archive_save_queue = dispatch_queue_create("winmac.metal.archive_save", DISPATCH_QUEUE_SERIAL);
     if (archive_split_on()) {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:root error:nil] ?: @[];
+        NSDateFormatter *stamp = [NSDateFormatter new];
+        stamp.dateFormat = @"yyyyMMdd-HHmmss";
+        NSString *now = [stamp stringFromDate:[NSDate date]];
         for (int k = 0; k < 4; k++) {
-            kind_paths[k] = [root stringByAppendingPathComponent:[NSString stringWithFormat:@"pipelines-%s.metallib", kind_archive_names[k]]];
-            MTLBinaryArchiveDescriptor *kd = [MTLBinaryArchiveDescriptor new];
-            if ([[NSFileManager defaultManager] fileExistsAtPath:kind_paths[k]]) {
-                kd.url = [NSURL fileURLWithPath:kind_paths[k]];
-                kind_archives[k] = [device newBinaryArchiveWithDescriptor:kd error:&err];
-                if (!kind_archives[k])
-                    fprintf(stderr, "winmac_metal: binary archive %s reload failed (%s), starting fresh\n", kind_archive_names[k],
-                            err.localizedDescription.UTF8String ?: "?");
-                kd.url = nil;
+            NSString *plain = [NSString stringWithFormat:@"pipelines-%s.metallib", kind_archive_names[k]];
+            NSString *prefix = [NSString stringWithFormat:@"pipelines-%s-", kind_archive_names[k]];
+            NSMutableArray<NSString *> *files = [NSMutableArray array];
+            for (NSString *n in names) {
+                if ([n containsString:@".tmp."] || ![n hasSuffix:@".metallib"]) continue;
+                // pipelines-mesh-... is not a mesh2 file, nor pipelines-mesh2-... a mesh one: the stamp starts with a digit.
+                BOOL shard = [n hasPrefix:prefix] && n.length > prefix.length && isdigit([n characterAtIndex:prefix.length]);
+                if ([n isEqualToString:plain] || shard) [files addObject:[root stringByAppendingPathComponent:n]];
             }
-            if (!kind_archives[k]) kind_archives[k] = [device newBinaryArchiveWithDescriptor:kd error:&err];
+            [files sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+                NSDate *da = [fm attributesOfItemAtPath:a error:nil].fileModificationDate ?: [NSDate distantPast];
+                NSDate *db = [fm attributesOfItemAtPath:b error:nil].fileModificationDate ?: [NSDate distantPast];
+                return [db compare:da];
+            }];
+            NSMutableArray<id<MTLBinaryArchive>> *loaded = [NSMutableArray array];
+            u64 bytes = 0;
+            for (NSUInteger i = 0; i < files.count; i++) {
+                if ((int)i >= archive_shards()) { [fm removeItemAtPath:files[i] error:nil]; continue; }
+                MTLBinaryArchiveDescriptor *kd = [MTLBinaryArchiveDescriptor new];
+                kd.url = [NSURL fileURLWithPath:files[i]];
+                NSError *le = nil;
+                id<MTLBinaryArchive> one = [device newBinaryArchiveWithDescriptor:kd error:&le];
+                if (one) { [loaded addObject:one]; bytes += [fm attributesOfItemAtPath:files[i] error:nil].fileSize; }
+                else fprintf(stderr, "winmac_metal: binary archive %s left out (%s)\n", files[i].lastPathComponent.UTF8String,
+                             le.localizedDescription.UTF8String ?: "?");
+            }
+            kind_archives[k] = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
+            kind_paths[k] = [root stringByAppendingPathComponent:[NSString stringWithFormat:@"pipelines-%s-%@-%d.metallib",
+                                                                   kind_archive_names[k], now, (int)getpid()]];
+            kind_lookup[k] = kind_archives[k] ? [loaded arrayByAddingObject:kind_archives[k]] : loaded;
+            fprintf(stderr, "winmac_metal: binary archive %s: %lu files of earlier runs read (%.0f MB)\n", kind_archive_names[k],
+                    (unsigned long)loaded.count, bytes / 1048576.0);
         }
         binary_archive = kind_archives[0];
         fprintf(stderr, "winmac_metal: binary archives by kind in %s (WINMAC_METAL_ARCHIVE_SPLIT)\n", root.UTF8String);
@@ -383,9 +426,12 @@ static void save_archive_now(void)
                 for (long q = no - 1; q <= no + 1 && no >= 0; q++)
                     if (q >= 0 && q < (long)probe_render_adds.count) fprintf(stderr, "winmac_metal: archive probe:   %ld: %s\n", q, probe_render_adds[q].UTF8String);
             }
-            all_ok &= kok;
-            n += snprintf(said + n, sizeof said - n, "%s%s %s%s%.160s", k ? ", " : "", kind_archive_names[k], kok ? "saved" : "NOT saved",
-                          kok ? "" : ": ", kok ? "" : (ke.localizedDescription.UTF8String ?: "?"));
+            // This run's own archive (shards): nothing added to it yet is not a failure.
+            int nothing = !kok && [ke.localizedDescription containsString:@"Nothing to serialize"];
+            all_ok &= kok || nothing;
+            n += snprintf(said + n, sizeof said - n, "%s%s %s%s%.900s", k ? ", " : "", kind_archive_names[k],
+                          kok ? "saved" : nothing ? "nothing new" : "NOT saved",
+                          kok || nothing ? "" : ": ", kok || nothing ? "" : (ke.localizedDescription.UTF8String ?: "?"));
             if (n >= (int)sizeof said) n = sizeof said - 1;
         }
         fprintf(stderr, "winmac_metal: binary archives %s (%s): %llu found in them, %llu made without them, %llu added, %llu refused\n",
@@ -4791,7 +4837,7 @@ static NTSTATUS make_pipeline(void *p)
             cd.computeFunction = function;
             if (immutable_args() >= 1) cd.buffers[2].mutability = MTLMutabilityImmutable;
             apply_compute_hints(cd, a->threads_x, a->threads_y, a->threads_z);
-            cd.binaryArchives = @[archive_for(0)];
+            cd.binaryArchives = archives_for(0);
             pthread_rwlock_rdlock(&archive_lock);
             pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
             pthread_rwlock_unlock(&archive_lock);
@@ -4984,7 +5030,7 @@ static NTSTATUS make_graphics(void *p)
                     d.vertexDescriptor = v;
                 }
                 if (use_binary_archive()) {
-                    d.binaryArchives = @[archive_for(1)];
+                    d.binaryArchives = archives_for(1);
                     pthread_rwlock_rdlock(&archive_lock);
                     pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
@@ -5037,7 +5083,7 @@ static NTSTATUS make_graphics(void *p)
                 u64 threads = a->threads[0] * (a->threads[1] ? a->threads[1] : 1) * (a->threads[2] ? a->threads[2] : 1);
                 if (threads) d.maxTotalThreadsPerMeshThreadgroup = threads;
                 if (use_binary_archive()) {
-                    d.binaryArchives = @[archive_for(2)];
+                    d.binaryArchives = archives_for(2);
                     pthread_rwlock_rdlock(&archive_lock);
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
@@ -5085,7 +5131,7 @@ static NTSTATUS make_graphics(void *p)
                 d.rasterSampleCount = a->samples ? a->samples : 1;
                 d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
                 if (use_binary_archive()) {
-                    d.binaryArchives = @[archive_for(3)];
+                    d.binaryArchives = archives_for(3);
                     pthread_rwlock_rdlock(&archive_lock);
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
