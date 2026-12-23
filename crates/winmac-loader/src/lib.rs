@@ -55,6 +55,8 @@ pub mod probe_guard;
 pub mod srl_slice;
 pub mod stream_budget;
 pub mod time_step;
+#[cfg(windows)]
+pub mod title_fixes;
 pub mod wide;
 #[cfg(windows)]
 mod patch;

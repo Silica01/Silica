@@ -419,6 +419,12 @@ pub fn run(
         crate::handle_table::install(image.base())
     };
     crate::hooks::fence_wait(hash.as_str(), image.base());
+    // Rewrites of hot title code (`WINMAC_TITLE_FIXES`, from PengVIn). SAFETY: the mapped title image, which stays
+    // mapped; no title thread runs yet.
+    #[cfg(windows)]
+    unsafe {
+        winmac_loader::title_fixes::install(image.base(), image.info().size_of_image as usize)
+    };
     // The layer's settings for the title and the menu over the game (F10; `winmac_hle::settings`), off
     // unless `WINMAC_SETTINGS_MENU` asks: the settings file first, then the hooks that read it.
     if std::env::var("WINMAC_SETTINGS_MENU").is_ok_and(|v| !v.is_empty() && v != "0") {

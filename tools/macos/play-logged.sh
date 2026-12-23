@@ -22,4 +22,8 @@ echo "log: $REPO/bench-logs/$tag.log"
 # tools/macos/play-rays.sh (the same).
 launcher="$REPO/tools/macos/repro-native.sh"
 [ "${RAYS:-}" = 1 ] && launcher="$REPO/tools/macos/play-rays.sh"
+# A native sample of the title whenever it stands still for 2 s (WINMAC_STALL_SAMPLES=0: none). It ends with this
+# process, which the launcher takes over (exec keeps the pid).
+: > "$REPO/bench-logs/$tag.log"
+"$REPO/tools/macos/stall-sample.sh" "$REPO/bench-logs/$tag.log" $$ < /dev/null > /dev/null 2>&1 &
 exec "$launcher" "$exe" > "$REPO/bench-logs/$tag.log" 2>&1

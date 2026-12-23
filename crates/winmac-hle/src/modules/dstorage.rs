@@ -596,15 +596,18 @@ fn scheduler() -> Option<&'static Scheduler> {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&n| (1..=256).contains(&n))
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+        // `WINMAC_DSTORAGE_FRONT=<n>` (as PengVIn keeps its worker 0): the first `n` workers stay out of the
+        // background band `WINMAC_BACKGROUND_ECORES` puts them in, so reads go on when the title takes every core.
+        let front = std::env::var("WINMAC_DSTORAGE_FRONT").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
         let started = (0..workers)
-            .filter(|i| {
+            .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, i >= front))
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, front = front.min(workers), "dstorage: workers");
     });
     Some(scheduler)
 }
@@ -635,9 +638,11 @@ impl Scheduler {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, background: bool) {
     // `WINMAC_BACKGROUND_ECORES=1`: reads and decompression on the efficiency cores first.
-    winmac_gpu::background_thread_qos();
+    if background {
+        winmac_gpu::background_thread_qos();
+    }
     let mut input = Vec::new();
     let mut lanes = scheduler.lock();
     loop {
