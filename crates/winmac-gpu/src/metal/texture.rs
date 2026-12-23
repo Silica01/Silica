@@ -25,7 +25,7 @@ use rayon::prelude::*;
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
 use super::format::{self, mtl};
-use super::{Handle, Object, Stream, TextureArgs, ViewArgs};
+use super::{Handle, Object, Stream, TextureArgs, ViewArgs, upload_pool};
 use crate::object::This;
 use crate::resource::{MemoryKey, ResourceDesc};
 
@@ -1246,6 +1246,7 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     if !HAS_UNTRIED.swap(false, Ordering::AcqRel) {
         return Vec::new();
     }
+    let started = std::time::Instant::now();
     let todo: Vec<Arc<MetalTexture>> = {
         let mut q = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q)
@@ -1281,50 +1282,12 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             }
         }
     }
-    if work.is_empty() {
-        return Vec::new();
-    }
-    if work.len() >= 2 {
-        let workers = work.len().min(rayon::current_num_threads().clamp(2, 8));
-        let mut buckets: Vec<Vec<&DirtyWork>> = (0..workers).map(|_| Vec::new()).collect();
-        for (i, dw) in work.iter().enumerate() {
-            buckets[i % workers].push(dw);
-        }
-        let results: Vec<(Vec<UploadCmd>, Option<Staging>)> = buckets
-            .into_par_iter()
-            .map(|slice| {
-                let mut cmds = Vec::new();
-                let mut batch = StagingBatch::default();
-                for dw in slice {
-                    dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
-                }
-                (cmds, batch.finish())
-            })
-            .collect();
-        let mut stagings = Vec::new();
-        for (cmds, staging) in results {
-            for c in cmds {
-                stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
-            }
-            if let Some(s) = staging {
-                stagings.push(s);
-            }
-        }
-        stagings
-    } else {
-        let mut cmds = Vec::new();
-        let mut batch = StagingBatch::default();
-        for dw in &work {
-            dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
-        }
-        for c in cmds {
-            stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
-        }
-        batch.finish().into_iter().collect()
-    }
+    upload_pool::lap(&upload_pool::TAKE, started);
+    detile_all(&work, stream)
 }
 
 pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
+    let started = std::time::Instant::now();
     let compact = viewed_scan();
     let queued: Vec<Arc<MetalTexture>> = if !HAS_UNTRIED.swap(false, Ordering::AcqRel) {
         Vec::new()
@@ -1471,6 +1434,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     if compact && sweep {
         TRACKERS_SWEPT.store(TRACKERS_TAKEN.load(Ordering::Acquire), Ordering::Relaxed);
     }
+    let looked = upload_pool::lap(&upload_pool::LOOK, started);
     // Phase 1 (single-threaded): attach trackers and take dirty pages without
     // spawning a multi-thread convoy on `watch::PROTECT_SYSCALL`. From
     // `WINMAC_WATCH_TAKE_MANY`: in shared holds of the
@@ -1486,68 +1450,64 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             }
         }
     }
+    upload_pool::lap(&upload_pool::TAKE, looked);
     // Phase 2 (parallel): read memory, hash/detile dirty subresources/rows with
     // zero `watch` locks held.
-    let stagings: Vec<Staging> = if work.is_empty() {
-        Vec::new()
-    } else if work.len() >= 2 {
-        let workers = work.len().min(rayon::current_num_threads().clamp(2, 8));
-        // LPT greedy bin-packing by estimated pixel count so large streamed
-        // textures balance across workers instead of stacking on one core.
-        let mut order: Vec<(usize, u64)> = work
-            .iter()
-            .enumerate()
-            .map(|(i, dw)| {
-                let w = u64::from(dw.tex.width.max(1))
-                    * u64::from(dw.tex.height.max(1))
-                    * u64::from(dw.tex.depth_or_layers.max(1));
-                (i, w)
-            })
-            .collect();
-        order.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-        let mut buckets: Vec<Vec<&DirtyWork>> = (0..workers).map(|_| Vec::new()).collect();
-        let mut loads = vec![0u64; workers];
-        for (idx, weight) in order {
-            let best = loads
-                .iter()
-                .enumerate()
-                .min_by_key(|&(_, &l)| l)
-                .map_or(0, |(b, _)| b);
-            buckets[best].push(&work[idx]);
-            loads[best] = loads[best].saturating_add(weight);
+    detile_all(&work, stream)
+}
+
+/// Reads, hashes and detiles what was taken of each texture of `work`, split over the upload's threads
+/// (`upload_pool`), and records the copies into `stream`; the staging memory they read.
+fn detile_all(work: &[DirtyWork], stream: &mut Stream) -> Vec<Staging> {
+    if work.is_empty() {
+        return Vec::new();
+    }
+    // Greedy bin-packing, so large streamed textures balance across workers instead of stacking on one core.
+    let bytes = |dw: &DirtyWork| -> u64 {
+        if dw.tried && dw.tracked && !dw.copy.is_empty() {
+            dw.copy.iter().map(|&(from, to)| (to - from) as u64).sum()
+        } else {
+            dw.tex.layout.as_ref().map_or(0, |l| l.size)
         }
-        let results: Vec<(Vec<UploadCmd>, Option<Staging>)> = buckets
-            .into_par_iter()
-            .map(|slice| {
-                let mut cmds = Vec::new();
-                let mut batch = StagingBatch::default();
-                for dw in slice {
-                    dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
-                }
-                (cmds, batch.finish())
-            })
-            .collect();
-        let mut stagings = Vec::new();
-        for (cmds, staging) in results {
-            for c in cmds {
-                stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+    };
+    let weights: Vec<u64> = work
+        .iter()
+        .map(|dw| {
+            let bytes = bytes(dw);
+            let (count, of) = if dw.tried {
+                (&upload_pool::AGAIN, &upload_pool::AGAIN_BYTES)
+            } else {
+                (&upload_pool::FIRST, &upload_pool::FIRST_BYTES)
+            };
+            count.fetch_add(1, Ordering::Relaxed);
+            of.fetch_add(bytes, Ordering::Relaxed);
+            if upload_pool::weigh_bytes() {
+                bytes
+            } else {
+                u64::from(dw.tex.width.max(1)) * u64::from(dw.tex.height.max(1)) * u64::from(dw.tex.depth_or_layers.max(1))
             }
-            if let Some(s) = staging {
-                stagings.push(s);
-            }
-        }
-        stagings
-    } else {
+        })
+        .collect();
+    let parts = if work.len() == 1 { vec![vec![0]] } else { upload_pool::split(&weights, upload_pool::parts(work.len())) };
+    let results = upload_pool::run(parts, |part: Vec<usize>| {
         let mut cmds = Vec::new();
         let mut batch = StagingBatch::default();
-        for dw in &work {
+        for i in part {
+            let (dw, before) = (&work[i], cmds.len());
             dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
+            if dw.tried && cmds.len() == before {
+                upload_pool::AGAIN_CLEAN.fetch_add(1, Ordering::Relaxed);
+            }
         }
+        (cmds, batch.finish())
+    });
+    let mut stagings = Vec::new();
+    for (cmds, staging) in results {
         for c in cmds {
             stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
         }
-        batch.finish().into_iter().collect()
-    };
+        stagings.extend(staging);
+    }
     stagings
 }
 
@@ -4408,6 +4368,111 @@ mod tests {
         drop(texs);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(out.cast(), 0, MEM_RELEASE) };
+        crate::watch::tests::free(pool);
+    }
+
+    const MANY: usize = 40;
+    const SIDE: usize = 256;
+
+    /// [`MANY`] textures of [`SIDE`] x [`SIDE`] RGBA8 in a write-watched pool; the pool and its bytes.
+    fn many_textures() -> (usize, &'static mut [u8], Vec<Arc<MetalTexture>>) {
+        let res = crate::resource::test_texture(SIDE as u64, SIDE as u32, 28, 1);
+        let (_, desc) = crate::resource::texture_memory(res).expect("test texture desc");
+        let bytes = SIDE * SIDE * 4;
+        let pool = crate::watch::tests::pool(MANY * bytes / crate::watch::PAGE);
+        // SAFETY: the pool's bytes.
+        let texels = unsafe { std::slice::from_raw_parts_mut(pool as *mut u8, MANY * bytes) };
+        let texs = (0..MANY).map(|i| Arc::new(make(pool + i * bytes, &desc, 0, None).expect("Metal texture"))).collect();
+        (pool, texels, texs)
+    }
+
+    /// Every texture split over the upload's threads arrives whole, the first time and again.
+    #[test]
+    fn textures_split_over_threads_all_arrive() {
+        let name = "textures_split_over_threads_all_arrive";
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (WINMAC_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let (pool, texels, texs) = many_textures();
+        let bytes = SIDE * SIDE * 4;
+        let errors = m.errors();
+        // SAFETY: a fresh allocation of ours.
+        let out = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!out.is_null());
+        let w = m.wrap(out, bytes).expect("wrapped");
+        for round in 0..3usize {
+            // The third round writes every third texture alone.
+            for (i, tex) in texels.chunks_exact_mut(bytes).enumerate().filter(|(i, _)| round < 2 || i % 3 == 0) {
+                for (j, b) in tex.iter_mut().enumerate() {
+                    *b = ((i * 31 + round * 17 + j * 7) % 251) as u8;
+                }
+            }
+            let mut work = Vec::new();
+            take_dirty_together(texs.clone(), round as u64 + 1, &mut work);
+            let mut s = Stream::default();
+            let staging = detile_all(&work, &mut s);
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            drop(staging);
+            for (i, tex) in texels.chunks_exact(bytes).enumerate() {
+                let mut s = Stream::default();
+                s.download(texs[i].handle, 0, 0, [0; 3], [SIDE as u32, SIDE as u32, 1], w.handle, 0, SIDE as u64 * 4, bytes as u64);
+                let serial = m.submit(&mut s).expect("submit");
+                assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+                // SAFETY: `out` holds `bytes`, and the GPU is done.
+                assert!(unsafe { std::slice::from_raw_parts(out, bytes) } == tex, "texture {i} in round {round}");
+            }
+        }
+        assert_eq!(m.errors(), errors);
+        m.release(w.handle);
+        drop(texs);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(out.cast(), 0, MEM_RELEASE) };
+        crate::watch::tests::free(pool);
+    }
+
+    /// A frame's detiling on rayon's threads and on the pool's, by turns, with ten busy threads beside it.
+    /// `WINMAC_METAL_UPLOAD_POOL=alt`, `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn uploads_beside_busy_threads() {
+        super::super::metal().expect("the bridge");
+        let (pool, texels, texs) = many_textures();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for busy in [0, 10] {
+                for _ in 0..busy {
+                    scope.spawn(|| {
+                        let mut data = vec![1u8; 1 << 20];
+                        while !stop.load(Ordering::Relaxed) {
+                            data[0] = data[0].wrapping_add(hash_bytes(&data) as u8);
+                        }
+                    });
+                }
+                let mut times = [Vec::new(), Vec::new()];
+                for frame in 0..600u64 {
+                    for page in texels.chunks_mut(crate::watch::PAGE) {
+                        page[0] = page[0].wrapping_add(1);
+                    }
+                    let mut work = Vec::new();
+                    take_dirty_together(texs.clone(), frame + busy * 1000 + 1, &mut work);
+                    let side = (frame % 2) as usize;
+                    upload_pool::use_shared(side == 0);
+                    let started = std::time::Instant::now();
+                    drop(detile_all(&work, &mut Stream::default()));
+                    times[side].push(started.elapsed().as_secs_f64() * 1e3);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                for (name, t) in ["rayon", "pool "].iter().zip(&mut times) {
+                    t.sort_by(f64::total_cmp);
+                    let mean = t.iter().sum::<f64>() / t.len() as f64;
+                    println!("{busy:2} busy, {name}: mean {mean:.2} ms, median {:.2}, 95 % {:.2}, longest {:.2}", t[t.len() / 2], t[t.len() * 95 / 100], t[t.len() - 1]);
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        drop(texs);
         crate::watch::tests::free(pool);
     }
 

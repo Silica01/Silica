@@ -37,7 +37,7 @@ pub(crate) enum Call {
     Wait = 8,
     Texture = 9,
     Sampler = 10,
-    #[cfg(all(test, winmac_dxc_metal))]
+    #[cfg(test)]
     Region = 11,
     Graphics = 12,
     Depth = 13,
@@ -508,7 +508,7 @@ pub(crate) struct SamplerArgs {
     pub(crate) resource_id: u64,
 }
 
-#[cfg(all(test, winmac_dxc_metal))]
+#[cfg(test)]
 #[repr(C)]
 #[derive(Default)]
 pub(crate) struct RegionArgs {

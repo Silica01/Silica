@@ -19,6 +19,7 @@ pub(crate) mod queue;
 pub(crate) mod rt;
 pub(crate) mod stream;
 pub(crate) mod texture;
+mod upload_pool;
 // `WINMAC_WIRE_OVERLAY`: overhead wires drawn again at output resolution after the upscale.
 pub(crate) mod wire_overlay;
 #[cfg(test)]
@@ -28,7 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-#[cfg(all(test, winmac_dxc_metal))]
+#[cfg(test)]
 use bridge::RegionArgs;
 use bridge::{HostMemoryArgs, VmDetachArgs, VmRemapArgs};
 use bridge::{
@@ -516,7 +517,7 @@ impl Metal {
 
     /// Copies a 2D region of level 0, slice 0 of a shared texture from
     /// (`upload`) or into `memory`, rows `row_bytes` apart, on the CPU.
-    #[cfg(all(test, winmac_dxc_metal))]
+    #[cfg(test)]
     pub(crate) fn texture_region(&self, texture: Handle, upload: bool, size: (u32, u32), memory: *mut u8, row_bytes: usize) {
         let mut a = RegionArgs {
             texture,
@@ -956,6 +957,7 @@ impl Metal {
                 exec_sync_ms = format_args!("{:.2}", ahead[5]),
                 "metal frame summary"
             );
+            upload_pool::window_ended(frames);
             if let Some(line) = crate::exception_sites::line(frames) {
                 tracing::info!("{line}");
                 // With it, the guard lock's waits and the protection calls a frame, as the D3D12 host's frame line has them.
