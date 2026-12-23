@@ -52,6 +52,20 @@ SILICA_GAME_EXE="/path/to/<the game's executable>.exe" tools/macos/play-logged.s
 
 The launchers press Enter on the first screens by themselves (20, 30 and 40 s after start).
 
+## The launcher app (macOS 27 or newer)
+
+Silica Launcher is a window with the main settings and a button to choose the game folder. It starts the **native
+ARM64** setup, not the one `./setup.sh` makes, so it needs its own setup (about 20 GB free):
+
+1. The user downloads and installs Apple's Metal Shader Converter, and leaves the Game Porting Toolkit 4.0 beta 4 (or
+   newer) `.dmg` in `~/Downloads`; both need their Apple sign-in ([docs/macos-arm64.md](docs/macos-arm64.md)).
+2. `tools/macos/setup-arm64.sh`: safe to run again; it stops with instructions when something is missing.
+3. `tools/macos/game-launcher/build.sh` puts `Silica Launcher.app` on the Desktop.
+
+`tools/macos/start-game.zsh` holds the launcher's defaults. They were measured on an M5 with 16 GB: it sets the GPU
+memory limit (`iogpu.wired_limit_mb`) to 13312 MiB, asking for the Mac's password. **On a Mac with another memory size
+change or remove that line first.** On macOS 15 or 26 use `./setup.sh` and `tools/macos/repro-native.sh` instead.
+
 ## Tell the user this before the first start: shaders compile on the first run
 
 The first start translates every one of the game's shaders for Metal. **Say this to the user before you launch**:
