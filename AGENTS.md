@@ -62,9 +62,9 @@ ARM64** setup, not the one `./setup.sh` makes, so it needs its own setup (about 
 2. `tools/macos/setup-arm64.sh`: safe to run again; it stops with instructions when something is missing.
 3. `tools/macos/game-launcher/build.sh` puts `Silica Launcher.app` on the Desktop.
 
-`tools/macos/start-game.zsh` holds the launcher's defaults. They were measured on an M5 with 16 GB: it sets the GPU
-memory limit (`iogpu.wired_limit_mb`) to 13312 MiB, asking for the Mac's password. **On a Mac with another memory size
-change or remove that line first.** On macOS 15 or 26 use `./setup.sh` and `tools/macos/repro-native.sh` instead.
+`tools/macos/start-game.zsh` holds the launcher's defaults. They were measured on an M5 with 16 GB. On a 16 GB Mac
+it raises the GPU memory limit (`iogpu.wired_limit_mb`) to 13312 MiB until the next restart; macOS asks the user for the
+password, and the game starts without it too. Other memory sizes keep macOS's own limit. On macOS 15 or 26 use `./setup.sh` and `tools/macos/repro-native.sh` instead.
 
 ## Tell the user this before the first start: shaders compile on the first run
 

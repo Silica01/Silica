@@ -25,11 +25,22 @@ else
     metal_cache_default="$SILICA/target/metal-cache"
 fi
 
-# GPU memory limit 13312 MiB (lost at every reboot). Asks for the password
-# only when it is not set yet.
-if [ "$(sysctl -n iogpu.wired_limit_mb)" != 13312 ]; then
-    echo "GPU-Speichergrenze auf 13312 MiB setzen – bitte Mac-Passwort eingeben:"
-    sudo sysctl iogpu.wired_limit_mb=13312 || echo "Nicht gesetzt – das Spiel startet trotzdem."
+# GPU memory limit 13312 MiB on a 16 GB Mac (lost at every reboot). Other sizes keep what macOS gives: nothing was
+# measured there. Asks for the password only when the limit is lower: in a terminal by sudo, from the launcher app by
+# macOS's own window. Without it the game starts all the same. SILICA_LANG (en, de, fr) comes from the launcher.
+wired_limit=13312
+if [ "$(sysctl -n hw.memsize)" = 17179869184 ] && [ "$(sysctl -n iogpu.wired_limit_mb)" -lt $wired_limit ]; then
+    case "${SILICA_LANG:-en}" in
+        de) why="Silica möchte der GPU bis zum nächsten Neustart mehr Arbeitsspeicher geben ($wired_limit MB). Das Spiel startet auch ohne." ;;
+        fr) why="Silica souhaite donner plus de mémoire au GPU jusqu’au prochain redémarrage ($wired_limit Mo). Le jeu démarre aussi sans cela." ;;
+        *) why="Silica wants to give the GPU more memory until the next restart ($wired_limit MB). The game also starts without it." ;;
+    esac
+    if [ -t 0 ]; then
+        echo "$why"
+        sudo sysctl iogpu.wired_limit_mb=$wired_limit
+    else
+        osascript -e 'on run a' -e 'do shell script "/usr/sbin/sysctl iogpu.wired_limit_mb=" & item 1 of a with prompt (item 2 of a) with administrator privileges' -e 'end run' $wired_limit "$why"
+    fi || echo "GPU memory limit not changed; the game starts anyway."
 fi
 
 export SILICA_SET=${SILICA_SET:-16gb}

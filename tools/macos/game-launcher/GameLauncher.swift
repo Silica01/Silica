@@ -200,6 +200,7 @@ final class LauncherSettings: ObservableObject {
     var environment: [String: String] {
         var env = [
             "SILICA_GAME_EXE": GameFolder.winePath(gameFolder),
+            "SILICA_LANG": language.rawValue,
             "SILICA_FSR4": fsr4,
             "SILICA_UPSCALER_MODE": mode,
             "SILICA_OUTPUT": output,
