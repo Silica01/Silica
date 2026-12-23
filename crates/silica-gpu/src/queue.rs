@@ -1040,7 +1040,7 @@ const PAGE: u64 = 64 << 10;
 /// shortcut: done ahead of work the queue still holds (counted in the frame
 /// line); queue it as an item like Signal if that count is not 0.
 ///
-/// The flags (the console SDK's header, `cargo xtask gdk-slots`) are 1 "no
+/// The flags (the console SDK's header) are 1 "no
 /// hazard" and 2 "2 MiB pages". shortcut: pages are taken as 64 KiB
 /// whatever the flags say; a title that passes 2 is logged once, as its
 /// ranges would then map a 32nd of what it asks.
@@ -1163,8 +1163,8 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
-/// 48 slots: the newest console SDK's queue has 38 (`cargo xtask
-/// gdk-slots`), and a call past the table's end would jump into whatever
+/// 48 slots: the newest console SDK's queue has 38,
+/// and a call past the table's end would jump into whatever
 /// follows it instead of logging.
 const fn queue_table(newer: bool) -> [*const (); 48] {
     let mut f = object::d3d12_object(object::missing_table::<QUEUE, 48>());

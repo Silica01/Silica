@@ -1527,7 +1527,7 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 /// same address; null on failure. The title's BVH builder puts
 /// its instance descriptions there (and wrote through our old
 /// `E_NOTIMPL` as a pointer). Both arguments are 32-bit (the console SDK's
-/// `AllocateFromCommandAllocatorX`, `cargo xtask gdk-slots`): the high
+/// `AllocateFromCommandAllocatorX`): the high
 /// halves of their registers are whatever the caller left there.
 extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
     let align = (alignment as usize).max(16);
@@ -2319,7 +2319,7 @@ const fn newer_slot(slot: usize) -> usize {
 /// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
 /// called from the title's state flush: the console SDK's header
 /// names it `OMSetSampleMaskX`, a sample mask over a quad of pixels
-/// (`cargo xtask gdk-slots`). shortcut: ignored, so every sample is
+/// of the target. shortcut: ignored, so every sample is
 /// written; that is wrong only for a mask that leaves some out.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
     (142, sample_mask_x as *const ()),

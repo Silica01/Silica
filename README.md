@@ -1,6 +1,6 @@
 # Silica
 
-Silica is a modified version of an earlier GPL-3.0-or-later project; see [NOTICE](NOTICE).
+Silica builds on the GPL-3.0-or-later projects WinMac and Victory; [NOTICE](NOTICE) names their authors.
 
 ![Silica: a program window above the layers Silica, Wine with D3DMetal, Metal and Apple Silicon](docs/images/banner.svg)
 
@@ -55,6 +55,14 @@ Silica is a modified version of an earlier GPL-3.0-or-later project; see [NOTICE
 Using an AI agent? Point it at [AGENTS.md](AGENTS.md): it has the setup, the run command, the defaults and what to tell you about the first run.
 
 `tools/macos/play-main-mac.sh "<title executable>"` alone runs the D3DMetal path, which has no Metal ray tracing.
+
+---
+
+## New in Silica
+
+- A launcher app for macOS where you pick your own game folder and the main settings: `tools/macos/game-launcher/build.sh` builds it onto your Desktop. Run the setup first. It is still made for one Mac: its defaults were measured on an M5 with 16 GB.
+- PlayStation pads over HID with the title's PS5 trigger effects and PlayStation button prompts (the native Bluetooth path for the DualSense comes from WinMac).
+- Fewer hitches: priorities for the submit, upload and audio threads, and faster streaming.
 
 ---
 

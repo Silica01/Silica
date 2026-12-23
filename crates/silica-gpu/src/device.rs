@@ -247,7 +247,7 @@ extern "system" fn node_count(_: This) -> u32 {
 /// where the title wants a real object of that IID — not null and not the
 /// device — so this is a probe, not a fix.)
 ///
-/// The console SDK's header (`cargo xtask gdk-slots`) names the three:
+/// The console SDK's header names the three:
 /// 0x1b8 `CreateDerivedGraphicsPipelineStateX` `(base pipeline, count,
 /// state records, iid, out)`, 0x1c8 `DeserializeGraphicsPipelineStateX`
 /// and 0x218 `DeserializeComputePipelineStateX`, and the IID is the

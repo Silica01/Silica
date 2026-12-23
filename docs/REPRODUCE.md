@@ -1,7 +1,7 @@
 # Reproduce the native Metal numbers
 
 This is the exact setup behind the published fps numbers, so that someone with the same Mac gets the same result. You need
-your own copy of the title; the replacement shaders are in `shaders/replace/` (see [asset-policy.md](asset-policy.md)).
+your own copy of the title; no replacement shaders are shipped, `shaders/replace/` describes their format (see [asset-policy.md](asset-policy.md)).
 
 ## The machine the numbers come from
 

@@ -247,7 +247,7 @@ fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
         Some(t) => {
             // A tail mip keeps the resource's mode and has its position in
             // the tail, whether or not an offset places it (the console
-            // SDK's xg_xs.dll does both; `tests/gdk_xg.rs`).
+            // SDK's xg_xs.dll does both).
             out.in_tail = 1;
             out.alignment = 256;
             out.swizzle = l.desc.swizzle.0;

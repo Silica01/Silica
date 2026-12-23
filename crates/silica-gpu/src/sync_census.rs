@@ -5,7 +5,7 @@
 //! (we copy back marked pages at every wait now, 40-60 ms a frame), or join
 //! the submissions the title chains.
 //!
-//! What the console SDK's header (`cargo xtask gdk-slots`) says the values
+//! What the console SDK's header says the values
 //! are, for reading the log:
 //! - Bottom-of-pipe writes (`write32`/`write64`): `flush` is a
 //!   `D3D12XBOX_FLUSH` mask; TEXTURE_L2_WRITEBACK is 0x800 at the bottom of

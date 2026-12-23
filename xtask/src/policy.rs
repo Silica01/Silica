@@ -15,6 +15,8 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
+    // The launcher app and its start script (tools/macos).
+    "swift", "zsh",
     // Measuring scripts (tools/macos).
     "py",
     // Source patches applied to the Wine Silica runs on (tools/macos/patches).

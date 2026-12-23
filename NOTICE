@@ -1,6 +1,6 @@
 Silica
-Copyright (C) 2026 the authors of the project Silica is based on
-Copyright (C) 2026 Silica contributors
+Copyright (C) 2026 Silica Dev and Silica contributors
+Copyright (C) 2026 WinMac contributors
 
 This program is free software: you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
@@ -13,14 +13,20 @@ FOR A PARTICULAR PURPOSE.
 
 Modified work
 -------------
-Silica was made from an earlier GPL-3.0-or-later project and renamed on 23
-December 2026. The authors of that project keep their copyright in the parts
-that come from them.
+Silica Dev began in November 2026 with a native Metal backend of their own
+(vmd3d12) and the fork mtl4 of the project Victory. Silica continues that work.
+It is a modified version of WinMac (sahib453 and contributors, among them
+dartersfloss and froziik), taken over and changed since December 2026 and
+renamed to Silica on 23 December 2026.
 
-Silica is a modified version of earlier GPL-3.0-or-later compatibility-layer
-projects, combined and changed for Apple Silicon Macs from 2026 onward. The
-copyright of their authors in the parts that come from them is kept; this
-release carries no change to their licence.
+WinMac is in turn a modified version of earlier GPL-3.0-or-later
+compatibility-layer projects. Much of its first version is also found in
+Victory (Marvis, halfwave50, johnnyfranks, AeroUp, Pragyaan Gaur and others).
+Parts were ported from vodka (skuza-oss) and larp-macos; comments in the code
+name these and further sources where a part comes from them.
+
+All of these are GPL-3.0-or-later. Their authors keep the copyright in the
+parts that come from them; this release carries no change to their licence.
 
 Included third-party material
 -----------------------------

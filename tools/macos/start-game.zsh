@@ -1,0 +1,333 @@
+#!/bin/zsh
+# Starts GTA VI under Silica (native Metal backend) with
+# the settings chosen on 2026-12-10: 1920x1080 output, upscaler mode
+# balanced (1120x624 rendered; the title's FidelityFX path on Series S ignores
+# SILICA_RENDER_SCALE, the mode is what sets its render size; performance
+# showed black specks), MetalFX frame generation on, and the switch set for
+# 16 GB Macs. Double-click in Finder to run.
+# Log: bench-logs/play-<date-time>.log in this checkout. The game: SILICA_GAME_EXE, which the launcher sets from the
+# folder chosen there; without it ~/Games/GTA6.
+# A variable set before starting wins (e.g. SILICA_METALFX_FG=0 turns frame
+# generation off).
+
+SILICA="${0:A:h:h:h}"   # this checkout, wherever it is
+
+# Native ARM64 Wine with Apple's CrossArchitecture (19 Dec, branch arm64-wine): Silica's own code runs without
+# Rosetta, the game's x86-64 code through CrossArchitecture. Measured warm: frame 43 ms at GPU 41 ms (Rosetta:
+# 43.4 at 35.8, 7-8 ms of Rosetta overhead), upload 3.9 -> 0.7 ms, worst stall 58 ms. Its own prefix
+# (target/wineprefix-arm64-play-crossarch) and pipeline cache. No extra recording threads there (x86-64 only), so
+# texture ultra + hair high + RT shadows together run out of a title pool at start. SILICA_WINE_ARM64=0 is Rosetta.
+export SILICA_WINE_ARM64=${SILICA_WINE_ARM64:-1}
+if [ "$SILICA_WINE_ARM64" = 1 ]; then
+    export SILICA_ARM64_TRANSLATOR=${SILICA_ARM64_TRANSLATOR:-crossarch}
+    metal_cache_default="$SILICA/target/metal-cache-arm64"
+else
+    metal_cache_default="$SILICA/target/metal-cache"
+fi
+
+# GPU memory limit 13312 MiB (lost at every reboot). Asks for the password
+# only when it is not set yet.
+if [ "$(sysctl -n iogpu.wired_limit_mb)" != 13312 ]; then
+    echo "GPU-Speichergrenze auf 13312 MiB setzen – bitte Mac-Passwort eingeben:"
+    sudo sysctl iogpu.wired_limit_mb=13312 || echo "Nicht gesetzt – das Spiel startet trotzdem."
+fi
+
+export SILICA_SET=${SILICA_SET:-16gb}
+export SILICA_OUTPUT=${SILICA_OUTPUT:-1920x1080}
+# 20 Dec: FSR 4 (tools/macos/fsr4, model v4.7 in ~/Library/Application Support/Silica/fsr4-native-macos-v4.7, bridge
+# target/metal-arm64-fsr4) upscales in MetalFX temporal's place, at quality (1280x720 rendered). Run 0310: 21.0 fps,
+# GPU 44.4 ms, 0 errors (MetalFX balanced, 0253: 22.2 fps, 42.9 ms; recounted without loading frames). SILICA_FSR4=0 goes back to MetalFX; a stale or
+# missing FSR bridge falls back to MetalFX by itself. SILICA_UPSCALER_MODE=balanced was the mode before.
+# 20 Dec, later: FSR 4 off again. Together with the Metal 4 command queue it stood still for 4.0 s about every
+# 30 s while driving on this 16 GB Mac (runs 0609, 0626, 1551, 1602; no GPU error, the title's threads all
+# waiting); the original project's launcher turns the Metal 4 queue off with FSR 4 for the same stall (#452), and
+# players of 0.1.13 report FSR 4 crashes. MetalFX temporal with the Metal 4 queue is the combination kept.
+# SILICA_FSR4=1 puts FSR 4 back.
+# 21 Dec: FSR 4 on again. The stall comes with MetalFX too (run 2314) and is the Metal 4 "AGX: Channel error"
+# (see PRESENT_DETACH below); FSR 4 now runs in line on the Metal 4 queue (the original project 9946df3). Run 2246
+# (8.8 min driving): 24.2 fps median, GPU 38.2 ms, 0 errors. SILICA_FSR4=0 goes back to MetalFX.
+export SILICA_FSR4=${SILICA_FSR4:-1}
+export SILICA_UPSCALER_MODE=${SILICA_UPSCALER_MODE:-quality}
+# 21 Dec: frame generation off. With it, present() waits 25-31 ms a frame for its two drawables on the submit
+# thread, the title starts its next frame late and the GPU idles 7.7 ms a frame (trace 0014); off: 0.6 ms
+# (trace 0028), 22.9 -> 26.3 fps, GPU 41.5 -> 36.4 ms. PRESENT_DEPTH=2 did not help (0034: 22.3 fps).
+# bench-logs/idle-trace-2026-12-21-0014/summary.md. SILICA_METALFX_FG=1 puts it back.
+export SILICA_METALFX_FG=${SILICA_METALFX_FG:-0}
+# Float fix-ups the translation can prove unnecessary left out: bit for bit the
+# same picture, ~1.5-2 ms GPU a frame less (balcony A/B, 2026-12-10).
+export SILICA_FAST_MATH=${SILICA_FAST_MATH:-1}
+export SILICA_FAST_FLUSH=${SILICA_FAST_FLUSH:-1}
+# No flush of results the M5 already flushed in hardware, legacy-mul zero test as
+# one float compare: bit for bit the same on Apple GPUs (tested through the IR
+# converter), 7-19 % fewer instructions in the top shaders. 12 Dec: picture fine,
+# felt faster; no measured A/B yet (run 1503 on: 21.1 fps, GPU 44.5 ms).
+export SILICA_HOST_FLUSH=${SILICA_HOST_FLUSH:-1}
+# Concurrent compute encoders, a barrier where the compute pipeline changes:
+# dispatches of one program overlap instead of draining the GPU between them.
+# 12 Dec A/B (2035-2053, alternating): GPU 48.5 -> 45.0 ms, 20.2 -> 21.7 fps,
+# 0 GPU errors; picture checked by eye in run 2152.
+# 13 Dec: `direct` (indirect dispatches overlap too, up to the title's barrier) with the three switches below, as one
+# package: two alternating pairs (runs 1607-1628, no GPU_TIMES): GPU 43.0/43.0 -> 42.2/41.7 ms, 21.2/22.0 -> 22.7/22.7 fps,
+# 0 GPU errors, picture checked by the user. `pipeline` was the default before.
+# 20 Dec: `0` (compute fully concurrent, only the title's own barriers) with upstream's one targeted barrier after the
+# exposure histogram clear (SILICA_METAL_BARRIER_AFTER_PIPES below; the white screen `0` gave on 13 Dec was that race).
+# At the spawn, runs 0349 (day) and 0354 (evening): 24-25.6 fps, GPU 38-40 ms against 22.3-23.8 fps, 41-43 ms with
+# direct (0310, day); hitches 2.2 and 1.3/min against 5.1; picture normal (user). Run 0349 froze once while driving
+# right after a new shader was built (no GPU error); 0354 ran 3 min without. Not a clean A/B. =direct goes back.
+export SILICA_METAL_SERIAL_COMPUTE=${SILICA_METAL_SERIAL_COMPUTE:-0}
+# Indirect light in shadow (rays are skipped on 16 GB, so it comes from the estimate): a floor
+# of 1.5 (play-main-mac.sh has 0.1, which left shadowed areas near black). 12 Dec, spawn
+# screenshots: 0.1 black, 0.3 dark, 1.0 good, 1.5 chosen by the user.
+# The title's screen-probe resolve (34fb51b8, the most expensive compute program, ~2-3 ms) is
+# not dispatched: with AMBIENT_LEFT=0 the estimate replaces its light anyway (SKIP_RESOLVE needs
+# LEFT=0). Picture checked by the user 12 Dec (run 2351); no clean A/B yet.
+export SILICA_AMBIENT_LEFT=${SILICA_AMBIENT_LEFT:-0}
+export SILICA_AMBIENT_FLOOR=${SILICA_AMBIENT_FLOOR:-1.5}
+# 17 Dec: the title's own lighting as compute (its BVH builder and ray programs translated), as MacBox does, in place
+# of the stand-ins above. Run play-2026-12-17-0019 (title default settings, quality 1280x720, FG off): 19.4 fps,
+# GPU 50.1 ms, 0 errors, picture like MacBox; the user's low settings were no faster (19.6 fps).
+# 17 Dec: off again by default (driving 76-86 ms GPU, ~12 fps); COMPUTE_RAYS=1 turns it on.
+# 20 Dec: hardware ray tracing by the title's own ray programs, translated as Metal ray queries (the original project's
+# translator, branch arm64-rays, with the BVH geometry clean-up): on by default, lighting checked by the user.
+# First run 19 Dec: 19.4 fps, GPU 48 ms (shader cache still filling). RAYS=0 turns it off, COMPUTE_RAYS=1 the compute way.
+if [ "${COMPUTE_RAYS:-0}" != 0 ]; then
+  export RAYS=${RAYS:-0}
+  export SILICA_BVH_BUILDER=${SILICA_BVH_BUILDER:-1}
+  export SILICA_STRUCTURE_VIEWS=${SILICA_STRUCTURE_VIEWS:-1}
+  export SILICA_BVH_BRANCH=${SILICA_BVH_BRANCH:-3}
+  export SILICA_RAY_SKIP=${SILICA_RAY_SKIP-0}
+  export SILICA_AMBIENT=${SILICA_AMBIENT-}
+  export SILICA_ALPHA_LIGHT=${SILICA_ALPHA_LIGHT-}
+  export SILICA_SKIP_RESOLVE=${SILICA_SKIP_RESOLVE:-0}
+fi
+export RAYS=${RAYS:-1}
+# 20 Dec: upstream's RT speed-ups (cb7cbd6, RT part of 1f59afa, rt.rs part of ef7c4f4): slim top-level builds,
+# vertex-only refit, size queries and TLAS copies deferred to the end of the build pass (always on in the build),
+# structure sizes reused. Run play-2026-12-20-0055: 23.6 fps, GPU 33.6 ms, 0 errors (before: 19.4 fps, 48 ms, cache
+# still filling, not a clean A/B). REUSE_SIZES=0 turns the size reuse off; REBUILD_EVERY (staggered rebuilds) stays off.
+export SILICA_METAL_RT_REUSE_SIZES=${SILICA_METAL_RT_REUSE_SIZES:-1}
+# 20 Dec: five bridge/translator switches from the original project (9a34da5, a1b0142, a6b4795, 313d6f9). Run
+# play-2026-12-20-0116: 23.4 fps, GPU 34.6 ms, 0 errors (0055 without: 23.6 fps, 33.6 ms): no gain measured, on by
+# the user's choice. SHADOW_26 never matched here (its two blur shaders did not appear); BARRIER_FILTER skipped ~2 %
+# of the barrier groups; IR_YIELD=0 is what FAST_IR=1 already does. Each =0 turns it off.
+export SILICA_METAL_SINGLE_CLAMP=${SILICA_METAL_SINGLE_CLAMP:-1}
+export SILICA_METAL_BARRIER_FILTER=${SILICA_METAL_BARRIER_FILTER:-1}
+export SILICA_METAL_IR_YIELD=${SILICA_METAL_IR_YIELD:-0}
+export SILICA_METAL_REFLECTION_OPT=${SILICA_METAL_REFLECTION_OPT:-1}
+export SILICA_SHADOW_26=${SILICA_SHADOW_26:-1}
+# 20 Dec: the Metal 4 command path from the original project (mtl4-*.h, with this fork's adapter and EARLY_COMMIT in it),
+# blits coalesced (=2, as upstream's launcher), and stage-scoped barriers from the title's enhanced barriers. Run
+# play-2026-12-20-0154: 23.4 fps, GPU 35.3 ms, 0 errors, picture checked by the user (Metal 3, 0116: 23.4 fps,
+# 34.6 ms): no gain yet, on by the user's choice. SILICA_METAL4_CMD=0 goes back to Metal 3.
+export SILICA_METAL4_CMD=${SILICA_METAL4_CMD:-1}
+export SILICA_MTL4_BLIT_COALESCE=${SILICA_MTL4_BLIT_COALESCE:-2}
+export SILICA_METAL_SCOPED_BARRIERS=${SILICA_METAL_SCOPED_BARRIERS:-1}
+# 20 Dec: the drawable passes detached from the next frame (PRESENT_DETACH) and on a queue of their own
+# (PRESENT_QUEUE), so the next frame no longer waits for the display to give a drawable back. Runs 1648 / 1702
+# (1440p render, frame generation on by settings.ini at the time, Metal 3, RT on, same drive): 15.0 -> 17.2 fps, GPU idle 19.1 -> 9.3 ms a frame, the gap after the
+# present 7.4 -> 1.0 ms, GPU work unchanged (60.6 ms). Run 1807 (Metal 4, FG, MetalFX scaling): stable.
+# SILICA_METAL_PRESENT_DETACH=0 goes back.
+# 21 Dec: off again. On Metal 4 every ~4 s stall while driving (9 of 9 on 20 Dec, 22:41-23:46) came with the kernel's
+# "AGX: Channel error 2", the GPU idle meanwhile (trace bench-logs/stall-trace/stall-2345); Metal 3 had none.
+# Run 2359 (Metal 4, FSR 4, FG off, DETACH=0, 1.8 min): 0 stalls, 0 channel errors, 23.6 fps, GPU 40.3 ms.
+# Short run, not proven yet. SILICA_METAL_PRESENT_DETACH=1 puts it back.
+export SILICA_METAL_PRESENT_DETACH=${SILICA_METAL_PRESENT_DETACH:-0}
+export SILICA_METAL_PRESENT_QUEUE=${SILICA_METAL_PRESENT_QUEUE:-1}
+# 20 Dec: the rest of the original project's 7973888 default set (its m4max-seriesx switches, 34.4 -> 38.5 fps upstream on a
+# 24 GB M5 Pro without frame generation). Its shader translation switches come from play-main-mac.sh already. Not
+# taken: METAL_MTL4_COMPILER (upstream's whole pipeline cache; load time only), SYNC_SCRATCH (no gain here, removed),
+# SERIAL_COMPUTE=0 (taken later on 20 Dec, see SERIAL_COMPUTE above; BARRIER_AFTER_PIPES is what makes it safe).
+# Inline MetalFX on the Metal 4 queue (mtl4-fx.h, scalers only).
+export SILICA_MTL4_FX=${SILICA_MTL4_FX:-1}
+# Compute pipeline hints (macOS 27).
+export SILICA_METAL_FWD_PROGRESS=${SILICA_METAL_FWD_PROGRESS:-2}
+export SILICA_METAL_CONTENTION_RELIEF=${SILICA_METAL_CONTENTION_RELIEF:-1}
+# 21 Dec: 0, as upstream since 20 Dec (d3541b3): indirect compute dispatches go through the clamp again; run from the
+# title's arguments they made far trees and buildings blink for a frame (seen on Apple family 10). GPU cost of 0 not
+# measured here. 1 puts the direct dispatches back.
+export SILICA_METAL_DIRECT_INDIRECT_COMPUTE=${SILICA_METAL_DIRECT_INDIRECT_COMPUTE:-0}
+# 21 Dec, from upstream 0.1.15 (both launcher defaults there): render targets the title released are let go after
+# cutscenes and new areas (3b1ecba), and overhead wires are drawn again as solid lines after the upscale (0e60f97).
+# 0 turns each off. SILICA_METALFX_TEMPORAL_CLAMP=1 (off, as upstream) is for green or magenta fringes in dark scenes.
+export SILICA_METAL_TARGET_EVICT_ANY=${SILICA_METAL_TARGET_EVICT_ANY:-1}
+export SILICA_WIRE_OVERLAY=${SILICA_WIRE_OVERLAY:-1}
+# 22 Dec, from upstream 8870f92 (its rays.sh default): the world radiance cache's second tier (b58eb3ca6ee46427)
+# traces against the empty top level, ~1.2 ms GPU less, no visible change on another M5 Pro. On here as a test.
+# Empty (SILICA_RAY_EMPTY_PROGRAMS=) traces it again.
+export SILICA_RAY_EMPTY_PROGRAMS=${SILICA_RAY_EMPTY_PROGRAMS-b58eb3ca6ee46427}
+# 22 Dec, upstream bdb3993 defaults (CPU side, picture unchanged): BIND_REUSE skips Metal encoder bindings equal to
+# the last ones (0642fba), PACKET_WINDOW merges command batches up to 88,000 words while work is queued (faad896).
+export SILICA_BIND_REUSE=${SILICA_BIND_REUSE:-1}
+export SILICA_PACKET_WINDOW=${SILICA_PACKET_WINDOW:-1}
+# From PengVIn (23 Dec): one storage thread at normal priority, and four rewrites of hot title code
+# (1 = all, or a list of lock,jobs,stream,prefetch; 0 = none).
+export SILICA_DSTORAGE_FRONT=${SILICA_DSTORAGE_FRONT:-1}
+# The storage threads ask macOS whether a destination is writable, not Wine (whose answer holds its process-wide memory
+# lock; ten threads side by side: 249 -> 3.7 ms for 4,000 checks, 23 Dec). 0: Wine as before; verify: both, compared.
+export SILICA_DSTORAGE_FAST_CHECK=${SILICA_DSTORAGE_FAST_CHECK:-1}
+export SILICA_TITLE_FIXES=${SILICA_TITLE_FIXES:-1}
+# Converter without bounds checks (FAST_IR=1 had them off already); 1 puts them back.
+export SILICA_METAL_BOUNDS=${SILICA_METAL_BOUNDS:-0}
+export SILICA_METAL_BARRIER_AFTER_PIPES=${SILICA_METAL_BARRIER_AFTER_PIPES-d511f57ab09c0a90}
+# CPU, bridge and streaming: texture heap hints, packet reuse, descriptor syncs on the heap workers, a 512 MiB
+# DirectStorage decode cache (16 GB Mac), batched DirectStorage, the title's handle-table freeze guard, XInput polled
+# off the title's thread.
+export SILICA_METAL_TEX_HEAP_CACHE=${SILICA_METAL_TEX_HEAP_CACHE:-1}
+export SILICA_PACKET_REUSE=${SILICA_PACKET_REUSE:-1}
+export SILICA_METAL_HEAP_ASSIST=${SILICA_METAL_HEAP_ASSIST:-1}
+export SILICA_DSTORAGE_MEMCACHE=${SILICA_DSTORAGE_MEMCACHE:-1}
+export SILICA_DSTORAGE_MEMCACHE_MB=${SILICA_DSTORAGE_MEMCACHE_MB:-256}
+export SILICA_DSTORAGE_BATCH=${SILICA_DSTORAGE_BATCH:-1}
+export SILICA_HANDLE_FIX=${SILICA_HANDLE_FIX:-1}
+export SILICA_XINPUT_ASYNC=${SILICA_XINPUT_ASYNC:-1}
+export SILICA_SKIP_RESOLVE=${SILICA_SKIP_RESOLVE:-1}
+# The five costliest compute programs without the console's float rules (legacy multiply plain, no denormal flush,
+# no signed-zero order): not exact. A/B 13 Dec, two alternating pairs: 35.6/34.7 ms on vs 36.7/35.5 off; picture
+# checked by the user (run 0315).
+export SILICA_LOOSE_MATH=${SILICA_LOOSE_MATH:-be6ce5d849d51127,8bbcbda6008eaa37,776d835da5ffa646,922e1d0ee1e19a85,940c2635dc1312f4}
+# The two costliest wave64 programs with each 32-lane half as its own wave, instead of the walk that runs every lane
+# through all of the program around its reads across the halves: not exact where the halves would decide differently.
+# 13 Dec, two alternating pairs (GPU_TIMES): be6ce5d8 615/594 -> 254/107 us a dispatch, 922e1d0e 977/941 -> 269/390 us;
+# picture checked by the user at night (runs 0639, 0651). Empty (SILICA_HALVES_LOCAL_FOR=) turns it off.
+# 17 Dec: off by default (suspected tree-shadow flicker in sunlight); SILICA_HALVES_LOCAL_FOR=be6ce5d8,922e1d0e turns it on.
+export SILICA_HALVES_LOCAL_FOR=${SILICA_HALVES_LOCAL_FOR-}
+# Heap slots the title changed are made ahead on a thread of ours, not all at
+# once before each submit: ~4.8 ms a frame less, +1 fps (A/B, 2026-12-10;
+# Silica d85467c, on by default there too). 0 turns it off.
+export SILICA_METAL_HSYNC_AHEAD=${SILICA_METAL_HSYNC_AHEAD:-1}
+# RAM leak fixed in the code (Silica 16dc5c1, always on, no switch): the view shape table no
+# longer grows ~100 MB a minute (was 15 GB after one mission, 18 GB after two; now ~14.4 GB
+# after 36 min). SILICA_HEAP_COUNT=1 builds a measuring silica.exe that logs Silica's own
+# memory by call site every 30 s (a little slower; 0 = normal build).
+export SILICA_HEAP_COUNT=${SILICA_HEAP_COUNT:-0}
+# Wine's msync (mach-port events and waits, no wineserver round trip): ~5-20 hitches a
+# minute instead of ~95 in a one-hour run (2026-12-11). Also in the 16gb set; 0 turns it off.
+export WINEMSYNC=${WINEMSYNC:-1}
+# The title's barrier groups read for the textures they name, so a clear waits for its target's
+# next pass instead of running as a pass of its own at every barrier: 7 fewer passes a frame,
+# GPU -1.5 / -2.5 ms in two alternating off/on pairs (2026-12-11). 0 turns it off.
+export SILICA_METAL_BARRIER_GROUPS=${SILICA_METAL_BARRIER_GROUPS:-1}
+# Shaders converted without bounds checks, sample NaN fix-up and loop yield (after macncheese):
+# GPU 49.2/51.0 -> 45.7/47.4 ms in two alternating off/on pairs, no GPU errors (2026-12-11).
+# Changing it rebuilds the shaders once. 0 turns it off.
+export SILICA_METAL_FAST_IR=${SILICA_METAL_FAST_IR:-1}
+# Render-pass and shader work of 2026-12-11/12 (docs/metal/SHADER_COST.md), all in the run the user
+# played at 23:48 (water fine, no GPU errors, felt fewer hitches): anisotropic filtering at most 8x,
+# passes on the same targets kept as one, buffer copies inside compute encoders, clears sharing passes,
+# hand-overs across wave halves sharing barriers. Each 0 turns it off.
+export SILICA_METAL_MAX_ANISO=${SILICA_METAL_MAX_ANISO:-8}
+export SILICA_METAL_PASS_MERGE=${SILICA_METAL_PASS_MERGE:-1}
+export SILICA_METAL_COMPUTE_COPY=${SILICA_METAL_COMPUTE_COPY:-1}
+export SILICA_METAL_CLEAR_BATCH=${SILICA_METAL_CLEAR_BATCH:-1}
+export SILICA_HALVES_COALESCE=${SILICA_HALVES_COALESCE:-1}
+# Background workers (DirectStorage reads, pipeline making) kept on the efficiency cores, so the frame threads
+# keep the super cores. 2 (14 Dec): macOS refuses QoS on Wine threads, so the bridge puts them in the Darwin
+# background band (disk I/O not throttled). =1 never took effect (and until 14 Dec promoted them instead).
+# Driving A/B 14 Dec (=1 vs =2): 20.9 -> 22.3 fps, frame 49.1 -> 45.1 ms, no visible pop-in. 0 turns it off.
+# TEST 23 Dec: 0 for one run, to see whether the ~1 s hangs while streaming go; back to 2 afterwards.
+export SILICA_BACKGROUND_ECORES=${SILICA_BACKGROUND_ECORES:-0}
+# Our own pipeline archive and IR cache on disk (14 Dec): Apple's per-app Metal cache for the Wine loader
+# (~2.4 GB) evicts, so every start recompiled ~2000 pipelines for ~30 s. Empty (SILICA_METAL_CACHE=) turns it off.
+export SILICA_METAL_CACHE=${SILICA_METAL_CACHE-$metal_cache_default}
+# Audio threads promoted; the APU mixer and caller get macOS's time-constraint policy (14 Dec). Without it the sound
+# crackled under load. Driving A/B: mixer gaps >10 ms 35 -> 18 per 2.5 s, worst gap 58 -> 28 ms, fps the same.
+# 0 turns it off.
+export SILICA_AUDIO_PRIORITY=${SILICA_AUDIO_PRIORITY:-1}
+# The audio decoding workers (apu-worker, dsp-worker, xma-decoder) on the efficiency cores, so the frame threads keep
+# the super cores (after bobaknabe's note that audio took up the performance cores); the mixer stays promoted above.
+# 19 Dec, one pair on ARM64 Wine (runs 2132 off / 2137 on, uncapped, FG off, 170 s each): mean 22.8 -> 23.2 fps
+# (noise), minimum 18.9 -> 21.9 fps, hitches 9 -> 2, sound clear. Default in the code too. `all` also moves the
+# mixer (not measured); 0 turns it off.
+export SILICA_AUDIO_ECORES=${SILICA_AUDIO_ECORES:-1}
+# Replacement shaders of your own (shaders/replace/README.md): their hashes, separated by commas. None are shipped.
+export SILICA_SHADER_REPLACE=${SILICA_SHADER_REPLACE-}
+# The console's 16-bit float math as native half operations where it rounds to nearest even (after VIctory Bogdy
+# PR #154). 12 Dec: GPU 47.6 -> 45.4 ms, 19.6 -> 21.5 fps in free play, picture checked by eye. 0 turns it off.
+export SILICA_NATIVE_F16=${SILICA_NATIVE_F16:-1}
+# macOS full screen with the drawable at the game's 1920x1080 output: the window server hands the layer straight to
+# the display (its own GPU work 54 -> 1 ms/s) and the present pass no longer scales. 12 Dec, 60 Hz: 22.6 fps,
+# GPU 42.8 ms. 0 turns full screen off; SILICA_METAL_DRAWABLE= (empty) brings back the window-sized drawable.
+export SILICA_METAL_FULLSCREEN=${SILICA_METAL_FULLSCREEN:-1}
+# 20 Dec: the drawable at the display's own 2560x1440 and the game's 1920x1080 scaled to it by MetalFX spatial (as a
+# player on an M5 MacBook Pro does), not by the display. Runs 1754 / 1801 (1080p quality, no FG, Metal 4): picture
+# sharper by the user's eye, 23.6 -> 22.3 fps, GPU 38.3 -> 39.5 ms. SILICA_METAL_DRAWABLE=1920x1080 and
+# SILICA_METAL_PRESENT_FILTER=nearest go back. The F10 menu's "Window scaling" wins over the filter when set.
+export SILICA_METAL_DRAWABLE=${SILICA_METAL_DRAWABLE-2560x1440}
+export SILICA_METAL_PRESENT_FILTER=${SILICA_METAL_PRESENT_FILTER:-metalfx}
+# Part of the 13 Dec package with SERIAL_COMPUTE=direct (see there): render passes overlap the pass before up to its
+# fragment stage (TBDR), texture barriers by texture (TEXTURE_BARRIERS), and every mesh/pixel pair linked (outputs the
+# pixel shader never reads left out, exact; LINK_MESH_OVER=0 instead of only pairs over 24 KiB). Each 0 (or unset
+# LINK_MESH_OVER) goes back. (11 Dec: TBDR with IMMUTABLE_ARGS and FUSE_BARRIERS had given ~8 fps runs; not seen with
+# these four.)
+export SILICA_METAL_TBDR=${SILICA_METAL_TBDR:-1}
+export SILICA_METAL_TEXTURE_BARRIERS=${SILICA_METAL_TEXTURE_BARRIERS:-1}
+export SILICA_LINK_MESH_OVER=${SILICA_LINK_MESH_OVER-0}
+# From the original project (13 Dec), four switches measured together, one pair standing at the spawn (runs 2039 off,
+# 2046 on): 22.8 -> 23.9 fps, GPU 42.0 -> 40.5 ms, 0 GPU errors. One pair only, within noise; not yet tried driving.
+# SHADOW_REFRESH=shown: only the typed-view copies a heap slot still shows are read again before each submit
+# (3673 -> 1). Flickering or stale textures would be this: `spans` goes back.
+export SILICA_METAL_SHADOW_REFRESH=${SILICA_METAL_SHADOW_REFRESH:-shown}
+# Buffer view entries kept per recording thread while no wrap moves (~51,000 slots a frame). 0 turns it off.
+export SILICA_METAL_BUFFER_CACHE=${SILICA_METAL_BUFFER_CACHE:-1}
+# Streamed mip levels kept for the next look: 320 MiB in place of 128 (less texture pop-in, up to 192 MB more memory).
+export SILICA_KEPT_MIPS_MB=${SILICA_KEPT_MIPS_MB:-160}
+# World detail drawn to 0.7 of the title's distance: far things appear later. Wins over "Object detail distance" in
+# the F10 menu; empty (SILICA_DRAW_SCALE=) leaves it to the menu.
+# 17 Dec: briefly off for compute rays, back to 0.7 with the stand-in lighting.
+# 22 Dec: colour targets without pixel-format views, so the M5 compresses them losslessly (picture unchanged). It learns
+# which targets the title views in another format: the first run of 5 minutes or more only watches, later ones save.
+# In-game gain not measured yet, so off; the launcher app has a switch for it. 1 turns it on.
+export SILICA_METAL_TEX_COMPRESS=${SILICA_METAL_TEX_COMPRESS:-0}
+export SILICA_DRAW_SCALE=${SILICA_DRAW_SCALE-0.7}
+# A submission that has been encoded for 2 ms is committed up to the next pass or barrier and goes on in a new command
+# buffer, so the GPU starts while the rest is encoded (13 Dec Metal System Trace: ~2/3 of the GPU's idle time was
+# waiting for the encoding of the big submissions). One off/on pair standing (runs 2123, 2129): 23.3 -> 24.3 fps,
+# frame 42.9 -> 41.1 ms, 0 GPU errors; set on the user's word, picture not checked yet. 0 turns it off.
+export SILICA_METAL_EARLY_COMMIT=${SILICA_METAL_EARLY_COMMIT:-2}
+# The Metal submit thread kept on the performance cores (thread precedence 31; macOS refuses the QoS class for a Wine
+# thread). While driving its Metal calls took 2-3x as long as standing; with it they cost as standing does. Driving runs
+# 2240 / 2253 (13 Dec, not the same route): encode 2361 -> 647 ms per 5 s, 16.9 -> 19.0 fps. 0 turns it off.
+export SILICA_METAL_SUBMIT_QOS=${SILICA_METAL_SUBMIT_QOS:-1}
+# Test 13 Dec: the upload thread and the hsync-ahead thread promoted the same way. Driving runs 2313 -> 2320 -> 2327
+# (not the same route): upload_wait 11.8 -> 5.8 ms, exec_sync 4.6 -> 3.5 ms, 19.1 -> 20.9 fps. A/B pending. 0 turns off.
+export SILICA_METAL_UPLOAD_QOS=${SILICA_METAL_UPLOAD_QOS:-1}
+# Four promoted threads of the upload's own for a frame's textures, in place of rayon's plain ones. Run 1840 (23 Dec, 28
+# min, by turns): upload wait 2.7 -> 1.35 ms a frame, lower in 159 of 163 pairs; fps the same. 0 turns it off.
+export SILICA_METAL_UPLOAD_POOL=${SILICA_METAL_UPLOAD_POOL:-1}
+export SILICA_METAL_HSYNC_QOS=${SILICA_METAL_HSYNC_QOS:-1}
+# 23 Dec, not measured yet: the same for the completion thread (it tells the title that the GPU is done, about once a frame)
+# and for the three workers a large heap sync waits for. 0 turns either off.
+export SILICA_METAL_COMPLETION_QOS=${SILICA_METAL_COMPLETION_QOS:-1}
+export SILICA_HEAP_SYNC_QOS=${SILICA_HEAP_SYNC_QOS:-1}
+# Diagnosis 23 Dec: which places hold the memory guards' locks and for how long (29 of 125 hitches in run 1840 waited for
+# them). Lines "guard holds" and "metal hitch ... guards=". 0 turns it off.
+export SILICA_GUARD_HOLDS=${SILICA_GUARD_HOLDS:-1}
+# Not set: IMMUTABLE_ARGS and FUSE_BARRIERS (11 Dec: noise / no gain).
+# From vodka (Silica 2026-12-11, all on in the build, no switch needed here): faster XMA
+# decoder, libopus, libdeflate, 256 MB of empty streaming memory kept (SILICA_ARENA_KEEP=0
+# off), title fence waits answered without an event (SILICA_FENCE_WAIT=0 off), thin LTO.
+# Crowd and traffic density live in the F10 menu, or e.g. SILICA_TRAFFIC_DENSITY=50%.
+# TEMPORARY diagnosis (14 Dec): log every UI movie request and dump the movies, to find where Xbox prompts remain.
+export SILICA_PROMPTS_TRACE=${SILICA_PROMPTS_TRACE-$SILICA/target/prompts-trace}
+if [ -z "${SILICA_GAME_EXE:-}" ]; then
+    SILICA_GAME_EXE="Z:$(print -rn -- "$HOME/Games/GTA6/game_scarlett_master.exe" | tr / '\\')"
+fi
+export SILICA_GAME_EXE
+
+# Metal leaves several ~400 MB gpuarchiver folders per run in the user cache and never removes them (17 Dec: 787
+# folders, 24 GB; 20 Dec: 230 folders, 40 GB in a few hours under the arm64 loader's com.metalsharp.wine). Those older than
+# 30 minutes go (never reused); our own pipeline cache is SILICA_METAL_CACHE. SILICA_KEEP_GPUARCHIVER=1 keeps them.
+if [ "${SILICA_KEEP_GPUARCHIVER:-0}" != 1 ]; then
+  for app in dev.silica.game com.metalsharp.wine; do
+    ga="$(getconf DARWIN_USER_CACHE_DIR)$app/com.apple.gpuarchiver"
+    [ -d "$ga" ] && find "$ga" -mindepth 1 -maxdepth 1 -type d -name 'gpuarchiver-*' -mmin +30 -exec rm -rf {} + 2>/dev/null
+  done
+fi
+
+cd "$SILICA" || exit 1
+tag="play-$(date +%Y-%m-%d-%H%M)"
+if [ "$SILICA_WINE_ARM64" = 1 ]; then host="ARM64 + CrossArchitecture"; else host="Rosetta"; fi
+echo "Silica startet ($host, Ausgabe $SILICA_OUTPUT, Upscaler $SILICA_UPSCALER_MODE, FSR 4 ${SILICA_FSR4}, Frame Generation ${SILICA_METALFX_FG}, Metal 4 ${SILICA_METAL4_CMD}). Log: $SILICA/bench-logs/$tag.log"
+# Read by the Silica Launcher app (tools/macos/game-launcher) to offer the run's log.
+echo "LOG: $SILICA/bench-logs/$tag.log"
+bash tools/macos/play-logged.sh "$tag"
