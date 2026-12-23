@@ -8,6 +8,10 @@
 import AppKit
 import SwiftUI
 
+/// SwiftUI's State by its type. `@State` itself is a macro in the macOS 27 SDK, and its plugin comes with Xcode only: this
+/// way the launcher also builds with just the command line tools.
+typealias Local = SwiftUI.State
+
 // MARK: - Paths
 
 /// Repository root: SILICA_ROOT in the environment, else the checkout build.sh made the app from, else ~/Developer/Silica.
@@ -196,12 +200,21 @@ final class LauncherSettings: ObservableObject {
         chosenFolder = folder
     }
 
+    /// FSR 4 is an extra of its own (tools/macos/fsr4/install.sh); without it MetalFX upscales.
+    var hasFSR4: Bool {
+        FileManager.default.fileExists(atPath: repoRoot.appendingPathComponent("target/metal-arm64-fsr4/aarch64-unix/silica_metal.so").path)
+    }
+    var upscaler: String {
+        get { hasFSR4 ? fsr4 : "0" }
+        set { fsr4 = newValue }
+    }
+
     /// The choices as the start script's variables.
     var environment: [String: String] {
         var env = [
             "SILICA_GAME_EXE": GameFolder.winePath(gameFolder),
             "SILICA_LANG": language.rawValue,
-            "SILICA_FSR4": fsr4,
+            "SILICA_FSR4": upscaler,
             "SILICA_UPSCALER_MODE": mode,
             "SILICA_OUTPUT": output,
             "SILICA_METALFX_FG": frameGen ? "1" : "0",
@@ -380,7 +393,7 @@ struct BarItem: View {
     let note: String
     var active = false
     let action: () -> Void
-    @State private var hover = false
+    @Local private var hover = false
 
     var body: some View {
         Button(action: action) {
@@ -427,7 +440,7 @@ struct OptionItem: View {
     let name: String
     let options: [Option]
     @Binding var value: String
-    @State private var open = false
+    @Local private var open = false
 
     var body: some View {
         let now = options.first { $0.id == value }
@@ -464,7 +477,7 @@ struct StartButton: View {
     let running: Bool
     let hasGame: Bool
     let action: () -> Void
-    @State private var hover = false
+    @Local private var hover = false
 
     var body: some View {
         Button(action: action) {
@@ -511,16 +524,23 @@ struct ProgressRow: View {
 struct ControlBar: View {
     @ObservedObject var settings: LauncherSettings
     @ObservedObject var runner: GameRunner
+    @ObservedObject var setup: SetupRunner
     @Binding var workshop: Bool
+    @Binding var setupShown: Bool
 
     private var building: PrebuildProgress? {
         guard runner.running, let p = runner.prebuild, !p.done else { return nil }
         return p
     }
 
+    /// The setup page is open and something on it is still missing.
+    private var setupBlocked: Bool { setupShown && !setup.state.ready && !setup.state.canRun }
+
     private var startTitle: String {
         if building != nil { return tr("Startet", "Starting", "Démarre") }
         if runner.running { return tr("Läuft", "Running", "En cours") }
+        if setup.running { return tr("Baut …", "Building …", "En cours…") }
+        if !setup.state.ready { return tr("Einrichten", "Set up", "Installer") }
         return settings.gameFolder.isEmpty ? tr("Ordner wählen", "Choose folder", "Choisir dossier") : tr("Spielen", "Play", "Jouer")
     }
 
@@ -528,6 +548,8 @@ struct ControlBar: View {
         if building != nil { return tr("Das Spiel startet danach von selbst.", "The game starts by itself afterwards.", "Le jeu démarre ensuite tout seul.") }
         if let problem = settings.folderProblem { return problem.text }
         if let message = runner.message { return message.text }
+        if setup.running { return tr("Silica wird eingerichtet.", "Silica is being set up.", "Installation de Silica en cours.") }
+        if !setup.state.ready { return tr("Silica ist noch nicht eingerichtet.", "Silica is not set up yet.", "Silica n’est pas encore installé.") }
         return settings.gameFolder.isEmpty ? tr("Zeig Silica den Ordner mit deinem Spiel.", "Show Silica the folder with your game.", "Indiquez à Silica le dossier de votre jeu.") : tr("Bereit", "Ready", "Prêt")
     }
 
@@ -545,7 +567,7 @@ struct ControlBar: View {
                     ProgressRow(progress: p, language: settings.language)
                 } else {
                     HStack(spacing: 14) {
-                        OptionItem(name: "Upscaler", options: upscalerOptions, value: $settings.fsr4)
+                        OptionItem(name: "Upscaler", options: settings.hasFSR4 ? upscalerOptions : [upscalerOptions[1]], value: $settings.upscaler)
                         OptionItem(name: tr("Modus", "Mode", "Mode"), options: modeOptions, value: $settings.mode)
                         OptionItem(name: tr("Ausgabe", "Output", "Sortie"), options: outputOptions, value: $settings.output)
                         BarItem(name: "Frame Generation", value: settings.frameGen ? tr("An", "On", "Activé") : tr("Aus", "Off", "Désactivé"),
@@ -556,9 +578,14 @@ struct ControlBar: View {
                 }
                 Spacer(minLength: 8)
                 BarItem(name: tr("Technik", "Advanced", "Avancé"), value: settings.metal4 ? "Metal 4" : "Metal 3",
-                        note: settings.gpuTimes ? tr("Messlauf an", "measuring run on", "mesure activée") : tr("Schalter und Läufe", "switches and runs", "options et parties"), active: workshop) { workshop.toggle() }
+                        note: settings.gpuTimes ? tr("Messlauf an", "measuring run on", "mesure activée") : tr("Schalter und Läufe", "switches and runs", "options et parties"), active: workshop) { setupShown = false; workshop.toggle() }
                     .padding(.trailing, 14)
-                StartButton(title: startTitle, running: runner.running, hasGame: !settings.gameFolder.isEmpty) {
+                StartButton(title: startTitle, running: runner.running || setup.running || setupBlocked, hasGame: !settings.gameFolder.isEmpty || !setup.state.ready) {
+                    guard setup.state.ready else {
+                        workshop = false
+                        if setupShown { setup.start() } else { setupShown = true }
+                        return
+                    }
                     guard !settings.gameFolder.isEmpty else { return settings.chooseFolder() }
                     workshop = false
                     runner.start(settings)
@@ -610,7 +637,7 @@ struct SwitchRow: View {
 struct LinkButton: View {
     let title: String
     let action: () -> Void
-    @State private var hover = false
+    @Local private var hover = false
 
     var body: some View {
         Button(action: action) {
@@ -628,7 +655,8 @@ struct Workshop: View {
     @ObservedObject var settings: LauncherSettings
     @ObservedObject var runner: GameRunner
     @Binding var shown: Bool
-    @State private var logs: [URL] = []
+    let openSetup: () -> Void
+    @Local private var logs: [URL] = []
 
     var body: some View {
         HStack(alignment: .top, spacing: 56) {
@@ -646,6 +674,7 @@ struct Workshop: View {
                 }
                 .disabled(runner.running)
                 HStack(spacing: 22) {
+                    LinkButton(title: tr("Einrichtung", "Setup", "Installation"), action: openSetup)
                     LinkButton(title: tr("Silica-Ordner zeigen", "Show Silica folder", "Afficher le dossier Silica")) { NSWorkspace.shared.activateFileViewerSelecting([repoRoot]) }
                     LinkButton(title: tr("Startskript zeigen", "Show start script", "Afficher le script")) { NSWorkspace.shared.activateFileViewerSelecting([startScript]) }
                 }
@@ -746,12 +775,17 @@ struct ArtView: View {
 struct LauncherView: View {
     @StateObject private var settings = LauncherSettings()
     @StateObject private var runner: GameRunner
-    @State private var workshop: Bool
+    @StateObject private var setup: SetupRunner
+    @Local private var workshop: Bool
+    @Local private var setupShown: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(runner: GameRunner? = nil, workshop: Bool = false) {
+    init(runner: GameRunner? = nil, setup: SetupRunner? = nil, workshop: Bool = false) {
+        let setup = setup ?? SetupRunner()
+        _setup = StateObject(wrappedValue: setup)
+        _setupShown = Local(initialValue: !setup.state.ready && !workshop)
         _runner = StateObject(wrappedValue: runner ?? GameRunner())
-        _workshop = State(initialValue: workshop)
+        _workshop = Local(initialValue: workshop)
     }
 
     var body: some View {
@@ -762,21 +796,27 @@ struct LauncherView: View {
                     LanguagePicker(language: $settings.language).padding(.top, 36).padding(.trailing, 28)
                 }
             if workshop {
-                Workshop(settings: settings, runner: runner, shown: $workshop)
+                Workshop(settings: settings, runner: runner, shown: $workshop) { workshop = false; setupShown = true }
                     .transition(reduceMotion ? .opacity : .move(edge: .bottom))
             }
-            ControlBar(settings: settings, runner: runner, workshop: $workshop)
+            if setupShown {
+                SetupPage(settings: settings, setup: setup, shown: $setupShown)
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom))
+            }
+            ControlBar(settings: settings, runner: runner, setup: setup, workshop: $workshop, setupShown: $setupShown)
                 .frame(maxHeight: .infinity, alignment: .bottom)
         }
         .animation(.easeOut(duration: 0.28), value: workshop)
+        .animation(.easeOut(duration: 0.28), value: setupShown)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in setup.stop() }
         .ignoresSafeArea()
         .frame(width: Theme.width, height: Theme.height)
         .preferredColorScheme(.dark)
     }
 }
 
-#Preview {
-    LauncherView()
+struct LauncherPreview: PreviewProvider {
+    static var previews: some View { LauncherView() }
 }
 
 #if !SNAPSHOT

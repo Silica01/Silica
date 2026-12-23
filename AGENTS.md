@@ -57,10 +57,13 @@ The launchers press Enter on the first screens by themselves (20, 30 and 40 s af
 Silica Launcher is a window with the main settings and a button to choose the game folder. It starts the **native
 ARM64** setup, not the one `./setup.sh` makes, so it needs its own setup (about 20 GB free):
 
-1. The user downloads and installs Apple's Metal Shader Converter, and leaves the Game Porting Toolkit 4.0 beta 4 (or
-   newer) `.dmg` in `~/Downloads`; both need their Apple sign-in ([docs/macos-arm64.md](docs/macos-arm64.md)).
-2. `tools/macos/setup-arm64.sh`: safe to run again; it stops with instructions when something is missing.
-3. `tools/macos/game-launcher/build.sh` puts `Silica Launcher.app` on the Desktop.
+1. `./install.sh` (or the `curl` line in the README, which also downloads the repository to `~/Silica`) builds the app
+   into `~/Applications` and opens it.
+2. Its setup page lists what is missing. The user downloads Apple's Metal Shader Converter and installs it, and leaves
+   the Game Porting Toolkit 4.0 beta 4 (or newer) `.dmg` in `~/Downloads`; both need their Apple sign-in
+   ([docs/macos-arm64.md](docs/macos-arm64.md)).
+3. "Set up" in the app runs `tools/macos/setup-arm64.sh`, which you can also run yourself: safe to run again, and it
+   stops with instructions when something is missing. The app's log of it is `target/setup.log`.
 
 `tools/macos/start-game.zsh` holds the launcher's defaults. They were measured on an M5 with 16 GB. On a 16 GB Mac
 it raises the GPU memory limit (`iogpu.wired_limit_mb`) to 13312 MiB until the next restart; macOS asks the user for the

@@ -27,6 +27,20 @@ Silica builds on the GPL-3.0-or-later projects WinMac and Victory; [NOTICE](NOTI
 
 ---
 
+## Install with the launcher (macOS 27)
+
+Open the Terminal, paste this line and press Return:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Silica01/Silica/main/install.sh | zsh
+```
+
+It downloads Silica to `~/Silica`, builds the launcher into `~/Applications` and opens it. The launcher's setup page shows what is still missing (two free downloads from Apple need your own sign-in), builds everything with one click and lets you choose your game folder. It needs about 20 GB of free space, and building takes a while. The same line brings Silica up to date later.
+
+On macOS 15 or 26, or without the launcher, use the steps below.
+
+---
+
 ## Requirements
 
 - Apple Silicon Mac (M1 or newer), macOS 15 or newer. Measured mostly on a Mac mini M5 Pro with 24 GB.
@@ -62,7 +76,7 @@ Using an AI agent? Point it at [AGENTS.md](AGENTS.md): it has the setup, the run
 
 ## New in Silica
 
-- A launcher app for macOS in English, German and French, where you pick your own game folder and the main settings: `tools/macos/game-launcher/build.sh` builds it onto your Desktop. It needs macOS 27 and the native ARM64 setup (`tools/macos/setup-arm64.sh`), and its defaults were measured on an M5 with 16 GB; [AGENTS.md](AGENTS.md) has the steps.
+- A launcher app for macOS in English, German and French, where you pick your own game folder and the main settings: It sets Silica up by itself (macOS 27); its defaults were measured on an M5 with 16 GB.
 - PlayStation pads over HID with the title's PS5 trigger effects and PlayStation button prompts (the native Bluetooth path for the DualSense comes from WinMac).
 - Fewer hitches: priorities for the submit, upload and audio threads, and faster streaming.
 
