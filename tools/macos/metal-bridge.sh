@@ -226,6 +226,15 @@ static void archive_add_result(BOOL ok, NSError *err)
     if (atomic_fetch_add(&archive_add_errors, 1) < 5)
         fprintf(stderr, "winmac_metal: binary archive refused a pipeline: %s\n", err.localizedDescription.UTF8String ?: "?");
 }
+// A pipeline with no colour target: Metal drops a fragment program that writes nothing, and the archive then fails
+// to serialize at all ("expecting 'fragment' stage in pipeline no. N", seen 23 Dec with WINMAC_METAL_ARCHIVE_PROBE:
+// the pipeline named was a depth-only one), so none of the run's adds are kept. Such pipelines are not added.
+static int archive_keeps_fragment(MTLRenderPipelineColorAttachmentDescriptorArray *colors)
+{
+    for (int c = 0; c < 8; c++)
+        if (colors[c].pixelFormat != MTLPixelFormatInvalid) return 1;
+    return 0;
+}
 // WINMAC_METAL_ARCHIVE_PROBE=1 (log only): right after a pipeline is added to the archive, the same descriptor is looked
 // up in it again (MTLPipelineOptionFailOnBinaryArchiveMiss), per kind. Found again: the add works, and a miss at the
 // next start means what the descriptor names changed between runs. Not found again: the archive does not keep this
@@ -242,7 +251,7 @@ static __thread char probe_key_prev[64], probe_key_last[64];
 // describes it, without addresses, to compare two starts.
 static void probe_note_miss(const char *kind, id desc, int two)
 {
-    if (!archive_probe_on() || atomic_fetch_add(&probe_noted, 1) >= 12) return;
+    if (!archive_probe_on() || (getenv("WINMAC_METAL_ARCHIVE_PROBE")[0] != '2' && atomic_fetch_add(&probe_noted, 1) >= 12)) return;
     NSString *text = [[desc description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
     NSRegularExpression *hex = [NSRegularExpression regularExpressionWithPattern:@"0x[0-9a-fA-F]+" options:0 error:nil];
     text = [hex stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0, text.length) withTemplate:@"0x"];
@@ -4989,7 +4998,7 @@ static NTSTATUS make_graphics(void *p)
                             pthread_rwlock_wrlock(&archive_lock);
                             // A pipeline with no fragment stage breaks the whole archive's serialization ("expecting 'fragment'
                             // stage", 13 Dec): such pipelines are not kept.
-                            if (d.fragmentFunction) {
+                            if (d.fragmentFunction && archive_keeps_fragment(d.colorAttachments)) {
                                 NSError *ae = nil; archive_add_result([archive_for(1) addRenderPipelineFunctionsWithDescriptor:d error:&ae], ae);
                                 if (archive_probe_on()) {
                                     if (!probe_render_adds) probe_render_adds = [NSMutableArray new];
@@ -4997,6 +5006,7 @@ static NTSTATUS make_graphics(void *p)
                                     for (int c = 0; c < 8; c++) if (d.colorAttachments[c].pixelFormat) [what appendFormat:@" %d:%lu/w%lu", c, (unsigned long)d.colorAttachments[c].pixelFormat, (unsigned long)d.colorAttachments[c].writeMask];
                                     [what appendFormat:@" depth %lu stencil %lu raster %d samples %lu", (unsigned long)d.depthAttachmentPixelFormat, (unsigned long)d.stencilAttachmentPixelFormat, d.rasterizationEnabled, (unsigned long)d.rasterSampleCount];
                                     [probe_render_adds addObject:what];
+                                    if (getenv("WINMAC_METAL_ARCHIVE_PROBE")[0] == '2') fprintf(stderr, "winmac_metal: archive probe add render %s\n", what.UTF8String);
                                 }
                                 ARCHIVE_PROBE(1, d, [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil]);
                             }
@@ -5040,7 +5050,7 @@ static NTSTATUS make_graphics(void *p)
                             pthread_rwlock_wrlock(&archive_lock);
                             // A pipeline with no fragment stage breaks the whole archive's serialization ("expecting 'fragment'
                             // stage", 13 Dec): such pipelines are not kept.
-                            if (d.fragmentFunction) {
+                            if (d.fragmentFunction && archive_keeps_fragment(d.colorAttachments)) {
                                 NSError *ae = nil; archive_add_result([archive_for(2) addMeshRenderPipelineFunctionsWithDescriptor:d error:&ae], ae);
                                 ARCHIVE_PROBE(2, d, [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil]);
                             }
@@ -5088,7 +5098,7 @@ static NTSTATUS make_graphics(void *p)
                             pthread_rwlock_wrlock(&archive_lock);
                             // A pipeline with no fragment stage breaks the whole archive's serialization ("expecting 'fragment'
                             // stage", 13 Dec): such pipelines are not kept.
-                            if (d.fragmentFunction) {
+                            if (d.fragmentFunction && archive_keeps_fragment(d.colorAttachments)) {
                                 NSError *ae = nil; archive_add_result([archive_for(3) addMeshRenderPipelineFunctionsWithDescriptor:d error:&ae], ae);
                                 ARCHIVE_PROBE(3, d, [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil]);
                             }
