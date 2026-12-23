@@ -1,7 +1,7 @@
 # Shader pipeline
 
 ## Today
-`winmac-shader`: gfx10 decode → `ir` (SSA) → `structure` (EXEC removed, per-lane booleans) → `range` → `resource` (descriptors traced to root parameters) → `emit::lower` (IR to `dx.op` LLVM 3.7 bitcode) → `emit::shader`/`container` (DXIL SM 6.6, `ResourceDescriptorHeap[]`, static samplers). D3DMetal compiles the DXIL. Wave64 programs run in two 32-lane halves (`host_wave32`, `halves_*`).
+`silica-shader`: gfx10 decode → `ir` (SSA) → `structure` (EXEC removed, per-lane booleans) → `range` → `resource` (descriptors traced to root parameters) → `emit::lower` (IR to `dx.op` LLVM 3.7 bitcode) → `emit::shader`/`container` (DXIL SM 6.6, `ResourceDescriptorHeap[]`, static samplers). D3DMetal compiles the DXIL. Wave64 programs run in two 32-lane halves (`host_wave32`, `halves_*`).
 
 Reusable for Metal as is: gfx10, ir, structure, range, resource, native, io, and the `HostShader` binding contract (`emit/mod.rs`). DXIL-specific (about 16k lines): `emit/lower.rs`, `bitcode.rs`, `shader.rs`, `container.rs`, `validator.rs`.
 
@@ -11,7 +11,7 @@ Our DXIL into MSC (`libmetalirconverter`, metallib). No new emitter. What is kno
 - Unverified for us: whether MSC accepts our hand-written bitcode, mesh shaders and 64-bit heap atomics. Needs a probe (MSC must be installed: developer.apple.com/metal/shader-converter).
 
 ### Measured (28 Nov 2026, MSC 4.0.3 = 4.0 beta 3)
-**Input:** the cache `wineprefix-play/.../winmac/cache/shaders/8d6494359482a4da` holds 51,970 entries: 51,540 DXIL (30,725 unique) and 430 untranslated.
+**Input:** the cache `wineprefix-play/.../silica/cache/shaders/8d6494359482a4da` holds 51,970 entries: 51,540 DXIL (30,725 unique) and 430 untranslated.
 
 **Default target:** 29,535 accepted, 1,190 refused. All refusals are `dx.op.textureLoad.i32` with globally coherent textures: our locked 64-bit image atomics, marked with 0x4000 in `emit/lower.rs:9377`.
 

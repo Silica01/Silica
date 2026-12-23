@@ -1,11 +1,11 @@
 #!/bin/zsh
-# One-step setup of WinMac for macOS on an Apple Silicon Mac.
+# One-step setup of Silica for macOS on an Apple Silicon Mac.
 #
 #   ./setup.sh
 #
 # It installs the tools it needs with Homebrew, builds an x86_64 Wine from
 # CodeWeavers' CrossOver source, adds Apple's D3DMetal from the Game Porting
-# Toolkit in your Downloads folder, and builds WinMac. Run it again at any
+# Toolkit in your Downloads folder, and builds Silica. Run it again at any
 # time: finished steps are skipped. The first run takes about an hour.
 set -eu
 ROOT="${0:A:h}"
@@ -43,7 +43,7 @@ if (( ${#missing} )); then
 fi
 export PATH="$BREW/opt/rustup/bin:$PATH"
 
-# 3. Rust with the Windows target WinMac is built for on a Mac.
+# 3. Rust with the Windows target Silica is built for on a Mac.
 say "setting up Rust"
 rustup show active-toolchain > /dev/null 2>&1 || rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
 rustup target add x86_64-pc-windows-gnullvm > /dev/null
@@ -51,9 +51,9 @@ rustup target add x86_64-pc-windows-gnullvm > /dev/null
 # Wine's build breaks on paths with spaces, so the large build folders live
 # under a space-free link in the cache folder. There is one link for every
 # checkout, so it names whichever checkout ran setup last: the build goes
-# through it, and tools/macos/winmac.sh and
+# through it, and tools/macos/silica.sh and
 # test-wine.sh take this checkout's own target/wine-cx first.
-ALIAS="$HOME/Library/Caches/winmac-macos"
+ALIAS="$HOME/Library/Caches/silica-macos"
 mkdir -p "$ALIAS" "$ROOT/target"
 ln -sfn "$ROOT/target" "$ALIAS/target"
 WINE_DIR="$ALIAS/target/wine-cx"
@@ -64,7 +64,7 @@ tools/macos/build-deps.sh "$ALIAS/target/deps-x86"
 
 # 5. CrossOver Wine with the patches in tools/macos/patches and SDL2 for
 # controllers. Older installs get their server, ntdll and HID bus rebuilt.
-if [[ -x $WINE_DIR/bin/wine && "$(cat "$WINE_DIR/.winmac-patches" 2> /dev/null)" == "$(tools/macos/build-crossover-wine.sh --stamp)" ]]; then
+if [[ -x $WINE_DIR/bin/wine && "$(cat "$WINE_DIR/.silica-patches" 2> /dev/null)" == "$(tools/macos/build-crossover-wine.sh --stamp)" ]]; then
   say "Wine already built"
 elif [[ -x $WINE_DIR/bin/wine ]]; then
   say "rebuilding Wine's server, ntdll and HID bus (a few minutes)"
@@ -124,24 +124,24 @@ else
   trap - EXIT
 fi
 
-# 7. WinMac itself.
-say "building WinMac"
-[[ -f winmac.toml ]] || cp winmac.example.toml winmac.toml
-# winmac.sh owns the single release build: it sets WINMAC_HELPER_DXC when
+# 7. Silica itself.
+say "building Silica"
+[[ -f silica.toml ]] || cp silica.example.toml silica.toml
+# silica.sh owns the single release build: it sets SILICA_HELPER_DXC when
 # D3DMetal's DXC is there, and a separate build here without it would make
-# winmac-gpu's build.rs see the variable appear and rebuild and relink
-# winmac a second time. --version starts WinMac under Wine without reading
-# winmac.toml, whose example game_dir does not exist yet, so a fresh setup
+# silica-gpu's build.rs see the variable appear and rebuild and relink
+# silica a second time. --version starts Silica under Wine without reading
+# silica.toml, whose example game_dir does not exist yet, so a fresh setup
 # does not fail here. Stderr stays visible, and captured stdout is printed on
 # failure so diagnostics from either Cargo or a custom Wine wrapper are kept.
-version_out=$(tools/macos/winmac.sh --version) || {
+version_out=$(tools/macos/silica.sh --version) || {
   [[ -n "$version_out" ]] && print -r -- "$version_out" >&2
-  die "WinMac failed to build or start under Wine. Run tools/macos/winmac.sh --version to see why"
+  die "Silica failed to build or start under Wine. Run tools/macos/silica.sh --version to see why"
 }
 
 # 8. The bridge to Metal for the native backend (tools/macos/repro-native.sh). Built
 # again when tools/macos/metal-bridge.sh is newer than the stub it made.
-bridge=target/metal/x86_64-windows/winmac_metal.dll
+bridge=target/metal/x86_64-windows/silica_metal.dll
 if [[ ! -f $bridge || tools/macos/metal-bridge.sh -nt $bridge ]]; then
   say "building the Metal bridge"
   mingw_cc="$BREW/bin/x86_64-w64-mingw32-gcc"
@@ -151,9 +151,9 @@ fi
 
 print
 print -P "%F{green}Setup finished.%f"
-print "Put your own copy of the game in a folder outside this repository, set game_dir in winmac.toml,"
+print "Put your own copy of the game in a folder outside this repository, set game_dir in silica.toml,"
 print "check it with"
-print "  tools/macos/winmac.sh config"
+print "  tools/macos/silica.sh config"
 print "and start it on the native Metal backend with:"
 print "  tools/macos/repro-native.sh \"/path/to/<the game's executable>.exe\""
 print "The first start translates every shader (10 minutes or more, slow, some things missing such as water)."

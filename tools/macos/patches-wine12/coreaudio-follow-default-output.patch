@@ -20,7 +20,7 @@ index a6c946a..c283f26 100644
 -static AudioComponentInstance get_audiounit(EDataFlow dataflow, AudioDeviceID adevid)
 +static BOOL follow_default_output(void)
 +{
-+    const char *env = getenv("WINMAC_AUDIO_FOLLOW_DEFAULT");
++    const char *env = getenv("SILICA_AUDIO_FOLLOW_DEFAULT");
 +    return !env || strcmp(env, "0") != 0;
 +}
 +

@@ -110,7 +110,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "Mock DualSense guard restored on EOF\n");
             return 0;
         }
-        char temp[] = "/private/tmp/WinMac-volume.XXXXXXXX";
+        char temp[] = "/private/tmp/Silica-volume.XXXXXXXX";
         assert(mkdtemp(temp) && !setenv("WINEPREFIX", temp, 1));
         NSString *root = volume_root();
         NSString *path = volume_record_path(root, identity);

@@ -21,8 +21,8 @@ dependencies = [
 name = "msc-smoke"
 version = "0.0.0"
 dependencies = [
- "winmac-metal-proto",
- "winmac-shader",
+ "silica-metal-proto",
+ "silica-shader",
  "windows-sys",
 ]
 
@@ -82,14 +82,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
-name = "winmac-metal-proto"
+name = "silica-metal-proto"
 version = "0.1.0"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
-name = "winmac-shader"
+name = "silica-shader"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide",

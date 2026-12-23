@@ -8,7 +8,7 @@ translated programs: in run 0245 compute was 29.4 ms per frame across 503 progra
 
 ## What the counter trace showed
 
-The trace is `Metal System Trace` with the `winmac` template (Performance Limiters), 5 s in free play.
+The trace is `Metal System Trace` with the `silica` template (Performance Limiters), 5 s in free play.
 
 | Counter | Mean | Reading |
 |---|---|---|
@@ -41,13 +41,13 @@ These are hypotheses that phase 0 has to confirm or reject.
 
 ## Phase 0: measure before changing anything (1–2 sessions)
 
-1. **Per-program cost list.** Take the top 30 programs by GPU time from a `WINMAC_METAL_GPU_TIMES=2` run
+1. **Per-program cost list.** Take the top 30 programs by GPU time from a `SILICA_METAL_GPU_TIMES=2` run
    (`shprof.py`). Check them against the Instruments shader timeline. The timeline can overstate cost that
    overlaps with other work, as `ambient_gather` showed.
 2. **Static census per program**, a new tool modelled on `sp3dump`, over the DXIL the translator emits. Count
    integer ops, float ops, branches, phis, typed dynamic-format loads, descriptor loads and wave-emulation ops,
    and the peak number of live values (an estimate of register pressure).
-3. **Apple's view of the top programs.** Add `WINMAC_METAL_CAPTURE=<frame>`, which writes one frame through
+3. **Apple's view of the top programs.** Add `SILICA_METAL_CAPTURE=<frame>`, which writes one frame through
    `MTLCaptureManager` to a `.gputrace`. Xcode's GPU debugger shows per pipeline the registers, spills,
    occupancy and instruction mix. This is the only way to see spills per shader.
 4. **Output:** a table in `SHADER_COST.md` with columns program | ms | int % | spills | cause (1–5). It decides the
@@ -55,7 +55,7 @@ These are hypotheses that phase 0 has to confirm or reject.
 
 ## Phase 0 results (12 Dec, runs 1418 and 1423)
 
-**Ranking** (`WINMAC_METAL_GPU_TIMES=2`, run 1418, 12 windows): compute is 26.3 ms per frame across 488
+**Ranking** (`SILICA_METAL_GPU_TIMES=2`, run 1418, 12 windows): compute is 26.3 ms per frame across 488
 programs. The top 10 take 7.6 ms and the top 30 take 12.6 ms. Order: 34fb51b8 (1.88 ms), 8bbcbda6 (1.32),
 776d835d (1.10), 922e1d0e (0.94), be6ce5d8 (0.54), 915ed81e (0.47), and then programs under 0.4 ms each.
 Translations of all 10,062 programs are in `target/shader-analysis/p0/`. The top 30 are disassembled there as
@@ -94,7 +94,7 @@ Translations of all 10,062 programs are in `target/shader-analysis/p0/`. The top
 | saturate | 3 % |
 | abs | 2 % |
 
-## Phase 1, first step: `WINMAC_HOST_FLUSH` (new, from phase 0)
+## Phase 1, first step: `SILICA_HOST_FLUSH` (new, from phase 0)
 
 Mark as flushed (`note_flushed`) the result of every operation that the M5 flushes. Then `Lower::ftz` drops its
 five ops there:
@@ -112,7 +112,7 @@ every operation on the list.
 Expected: about 60–70 % of the flushes fall away. That is roughly 40 % of the integer ops and about 15 % of the
 instructions in the top programs. How much GPU time that saves only an A/B will show.
 
-**Still open from phase 0:** spills per shader. That needs a Xcode GPU capture (`WINMAC_METAL_CAPTURE`, not
+**Still open from phase 0:** spills per shader. That needs a Xcode GPU capture (`SILICA_METAL_CAPTURE`, not
 built yet) and a look at Xcode's pipeline statistics.
 
 ## Steps 1–4 after the GPU capture (12 Dec, run 1651's counters)
@@ -120,10 +120,10 @@ built yet) and a look at Xcode's pipeline statistics.
 The capture of submits 5–6 named the costs: 34fb51b8 20 % of the ALU work (occupancy 24 %), be6ce5d8 15 % (252
 registers, the only spiller, stack traffic 101 GB/s), the integer share 62 % (be6ce5d8 73 %, f0c91b4d 76 %,
 bad01f53 86 %), the launch limiter at 59–92 %. Four steps were checked, offline with
-`crates/winmac-shader/examples/translate.rs` (the game's options, byte-identical to its translations) and Apple's
+`crates/silica-shader/examples/translate.rs` (the game's options, byte-identical to its translations) and Apple's
 converter (AIR counts):
 
-- **Lane booleans made once: `WINMAC_BOOL_HOIST` (steps 1 and 3).** Apple's AIR of be6ce5d8 held ~15.8k i1
+- **Lane booleans made once: `SILICA_BOOL_HOIST` (steps 1 and 3).** Apple's AIR of be6ce5d8 held ~15.8k i1
   instructions of 46.5k. Guards are few (958 of 11,622 instructions); the i1 code is the structurisation's
   decision-diagram nodes, which `Lower::boolean` built again in every block that read them (the cache was per
   block). With the switch a node is built once at the end of the block that defines its last atom
@@ -165,14 +165,14 @@ converter (AIR counts):
 ## Phase 3: launch limiter and small dispatches (last, highest risk)
 
 - Run consecutive dispatches of the same pipeline with no dependency between them concurrently or merged.
-  `WINMAC_METAL_CONCURRENT_PIPES` already exists as a test switch.
+  `SILICA_METAL_CONCURRENT_PIPES` already exists as a test switch.
 - Do not enlarge threadgroups: that changes the meaning of threadgroup memory, barriers and group IDs.
 
 ## Rules for every change
 
-- Put each change behind its own `WINMAC_*` switch (`mac_switches.rs`), with a salt in the shader cache key
+- Put each change behind its own `SILICA_*` switch (`mac_switches.rs`), with a salt in the shader cache key
   (`shader_cache.rs`). It stays off until its A/B is done.
-- Add a test in `crates/winmac-shader` next to the existing `*_tests.rs`. A change must not change what a
+- Add a test in `crates/silica-shader` next to the existing `*_tests.rs`. A change must not change what a
   program computes, only how.
 - Measure with alternating A/B runs, 2× on and 2× off, 150 s each at the spawn (`abrun.sh`). The user then checks
   the picture by eye.
@@ -184,17 +184,17 @@ Unknown until phase 0 is done. For a sense of scale: the top 10 programs took 9.
 phases 1–2 make them 20–30 % cheaper, that is about 2–3 ms. The integer and spill share suggests more is
 possible in single programs. Phase 0 also says where nothing can be gained.
 
-## `WINMAC_HANDLE_LOCAL` (13 Dec): built, slower, off
+## `SILICA_HANDLE_LOCAL` (13 Dec): built, slower, off
 
 Root-addressed descriptors made in each block that reads them (index from the entry block's root dword, add and
 shift per block) instead of once in the entry block (`Lower::handle`, `local_handles`, `local_index`). Offline:
 textual peak of live AIR values be6ce5d8 237 -> 195, 8bbcbda6 228 -> 197 (the 25/15 texture descriptors held
-through the program are gone), AIR +7 %. `bool_hoist_tests.rs` with `WINMAC_CHECK_OPTION=handle_local`: 629
+through the program are gone), AIR +7 %. `bool_hoist_tests.rs` with `SILICA_CHECK_OPTION=handle_local`: 629
 programs, same effects. In game, one pair measured after `pipelines_waiting` reached 0 (runs 0214/0221): on
 36.2 ms GPU / 26.7 fps, off 34.5 ms / 27.9 fps. Slower; off. Fewer live descriptors did not pay for the extra
 loads, so register pressure from descriptors is not the lever.
 
-## `WINMAC_LOOSE_MATH` (13 Dec): launcher default
+## `SILICA_LOOSE_MATH` (13 Dec): launcher default
 
 Per program (`shader_cache.rs` `loose_math_for`, `Options::loose_math`, `Mac::loose_math`): the legacy multiply
 as a plain multiply, `ftz` the identity, min/max without the signed-zero fix-up. Not exact. AIR: 8bbcbda6 and
@@ -231,19 +231,19 @@ halves that need it are few (console disassembly, `TRANSLATE_DUMP=1`):
 Half-local answers differ from the console's only where the two halves would decide differently (an "any lane" test
 true in one half only; the min/max ratio near its threshold).
 
-**Switch:** `WINMAC_HALVES_LOCAL_FOR=<hash,...>` (`crates/winmac-gpu/src/shader_cache.rs`, `halves_local_for`): the
+**Switch:** `SILICA_HALVES_LOCAL_FOR=<hash,...>` (`crates/silica-gpu/src/shader_cache.rs`, `halves_local_for`): the
 programs listed get `halves_local` and no exchange, walk or whole-wave code. Keyed like the global settings (the
 options are part of `translation_build`). Off unless set.
 
-**Game A/B** (13 Dec, two alternating pairs, `WINMAC_METAL_GPU_TIMES=2`, `tools/direct-p0/gputimes.py`; runs 0633/0639
+**Game A/B** (13 Dec, two alternating pairs, `SILICA_METAL_GPU_TIMES=2`, `tools/direct-p0/gputimes.py`; runs 0633/0639
 and 0646/0651): be6ce5d8 615 → 254 and 594 → 107 µs a dispatch, 922e1d0e 977 → 269 and 941 → 390 µs. At the spawn
 (night) the two ran in only 2–3 of ~24 five-second windows, so the frame's GPU time did not move (54.7 / 54.7 ms in the
 second pair). No GPU errors; the user found the picture normal (night). Desktop launcher default since 13 Dec
-(`WINMAC_HALVES_LOCAL_FOR=be6ce5d8,922e1d0e`); a daytime check is still to do.
+(`SILICA_HALVES_LOCAL_FOR=be6ce5d8,922e1d0e`); a daytime check is still to do.
 
 **More wave64 programs (13 Dec).** Of the top 40 compute programs (run 0646), ten wave64 ones translate smaller
 without the walk offline (`translate` with `game`). But the game leaves out the walk's LDS part except for the programs
-`WINMAC_HALVES_WHOLE_WAVE_LDS` lists, so fd465200, a25ed0e3 and bdf438d5 are already without it there: the switch
+`SILICA_HALVES_WHOLE_WAVE_LDS` lists, so fd465200, a25ed0e3 and bdf438d5 are already without it there: the switch
 left their containers unchanged (same FNV). Game pair 1502/1506 with d3e5b737, fd465200, a25ed0e3, bdf438d5 and
 2561af95 added: 2561af95 4.4 → 2.2 µs a dispatch, but d3e5b737's pipeline (made, no error) was then never dispatched
 (~87 dispatches a window before): most likely 2561af95's half-local counts feed d3e5b737's indirect dispatch. Not
@@ -272,18 +272,18 @@ be6ce5d8 −15 % and 922e1d0e −18 % against the converter, but that path is no
 
 ## Ports from the srt54558 MacBox GDK fork (13 Dec 2026, all off until an A/B)
 
-- **`WINMAC_PAIRED_WAVES=1`** (`emit/lower/paired.rs`, `lockstep.rs`; MacBox commits 5bc9f7e, 976a74e, a651e22, the
+- **`SILICA_PAIRED_WAVES=1`** (`emit/lower/paired.rs`, `lockstep.rs`; MacBox commits 5bc9f7e, 976a74e, a651e22, the
   VGPR cap of 06ba398, the shared uniform phis of f5a47d9, the walk-first order of ea0f700): a console wave64 runs in
   one 32-lane host wave, each host thread carrying lanes `n` and `n + 32`; exact, no barriers or hand-overs. Harness:
   be6ce5d8 and 922e1d0e paired were exact but 1.8–2× slower than walked (two lanes a thread, twice the registers), as
   MacBox found too: there it is now only the fallback where the walk cannot lower a program, and programs of more than
-  64 VGPRs (`WINMAC_PAIRED_MAX_VGPRS`) are not paired. Same here. With the switch off every translation is
+  64 VGPRs (`SILICA_PAIRED_MAX_VGPRS`) are not paired. Same here. With the switch off every translation is
   byte-identical to before (checked on five programs); 400 tests pass. Not taken: MacBox's synthetic-site check (no
   `sites` module here) and its phi CSE in the clean-up's REUSE (that runs only with `shader_clean`).
-- **`WINMAC_METAL_REQ_TPG=1`, `WINMAC_METAL_FWD_PROGRESS=weak|simd`, `WINMAC_METAL_CONTENTION_RELIEF=none`**
+- **`SILICA_METAL_REQ_TPG=1`, `SILICA_METAL_FWD_PROGRESS=weak|simd`, `SILICA_METAL_CONTENTION_RELIEF=none`**
   (`metal-bridge.sh`): compute pipelines made with `requiredThreadsPerThreadgroup` (the reflection's thread group),
   mesh pipelines with `requiredThreadsPerMeshThreadgroup`, and the macOS 27 compute hints.
-- **`WINMAC_METAL_DIRECT_INDIRECT_COMPUTE=3`**: like `2`, but the encoder is ended only after a barrier the title
+- **`SILICA_METAL_DIRECT_INDIRECT_COMPUTE=3`**: like `2`, but the encoder is ended only after a barrier the title
   asked for, not at pipeline changes (`2` was 11 ms slower a frame with `SERIAL_COMPUTE=direct`, runs 1710/1717).
 - **Not ported:** `WAVE_PLAN` (per-resource compute barrier planner: needs every dispatch's read/write set, which
   heap-indexed programs, the rule in this title, leave unknown) and `MTL4_COMPILER` (Metal 4 compiler and archive: a
@@ -296,12 +296,12 @@ GPU errors, no hangs, picture normal. Not made defaults: all stay off.
 
 ## M5 package (13 Dec 2026): desktop launcher defaults
 
-`WINMAC_METAL_SERIAL_COMPUTE=direct`, `WINMAC_METAL_TBDR=1`, `WINMAC_METAL_TEXTURE_BARRIERS=1`, `WINMAC_LINK_MESH_OVER=0`
+`SILICA_METAL_SERIAL_COMPUTE=direct`, `SILICA_METAL_TBDR=1`, `SILICA_METAL_TEXTURE_BARRIERS=1`, `SILICA_LINK_MESH_OVER=0`
 (every mesh/pixel pair linked, outputs the pixel shader never reads left out), measured together: two alternating pairs
 without GPU_TIMES (runs 1607-1628), GPU 43.0 / 43.0 -> 42.2 / 41.7 ms, fps 21.2 / 22.0 -> 22.7 / 22.7, no GPU errors,
 picture checked by the user. `DIRECT_INDIRECT_COMPUTE=2` on top was 11 ms slower (runs 1710/1717).
 
-Findings behind the next steps: `WINMAC_METAL_GPU_TIMES=2` per-program times include waiting (3811b073: 30 µs alone in
+Findings behind the next steps: `SILICA_METAL_GPU_TIMES=2` per-program times include waiting (3811b073: 30 µs alone in
 the harness, 870 µs a dispatch in the log); `LOOSE_MATH` on the next seven top programs gave 0-5.5 % offline, so shader
 ALU work is not the M5's limit here; the `GPU_TIMES=4` timeline (run 1635) shows submissions where most encoders are
 indirect dispatches that run no groups (446 of 578), with gaps of ~1.8 ms around them.

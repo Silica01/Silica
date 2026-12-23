@@ -4,7 +4,7 @@
 # `cargo build --target arm64ec-pc-windows-msvc` can link with `lld-link`.
 set -eu
 
-SDK_DIR="${WINMAC_ARM64EC_SDK:-$HOME/Library/Caches/winmac-macos-arm64/arm64ec-sdk}"
+SDK_DIR="${SILICA_ARM64EC_SDK:-$HOME/Library/Caches/silica-macos-arm64/arm64ec-sdk}"
 MSIEXTRACT="${MSIEXTRACT:-$(command -v msiextract || echo /opt/homebrew/bin/msiextract)}"
 MSIINFO="${MSIINFO:-$(command -v msiinfo || echo /opt/homebrew/bin/msiinfo)}"
 
@@ -18,7 +18,7 @@ if [[ -f "$SDK_DIR/crt/lib/arm64ec/msvcrt.lib" && -f "$SDK_DIR/sdk/lib/ucrt/arm6
     exit 0
 fi
 
-WORK="$(mktemp -d /tmp/winmac-arm64ec-sdk.XXXXXX)"
+WORK="$(mktemp -d /tmp/silica-arm64ec-sdk.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
 
 python3 - "$SDK_DIR" "$WORK" "$MSIEXTRACT" "$MSIINFO" <<'PY'

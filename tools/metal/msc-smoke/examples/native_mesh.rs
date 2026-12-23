@@ -1,5 +1,5 @@
 //! End-to-end test of a native mesh draw of real DXIL under Wine (the native
-//! draw lists' mesh dispatch, `winmac_metal_proto::native::Geometry::Mesh`):
+//! draw lists' mesh dispatch, `silica_metal_proto::native::Geometry::Mesh`):
 //! a mesh stage and a pixel stage compiled by DXC (D3DMetal's), converted by
 //! Metal Shader Converter on the Mac side (`Cmd::MakeComputeDxil`, the mesh
 //! stage's threadgroup size from its reflection), a mesh render pipeline
@@ -9,9 +9,9 @@
 //!   native_mesh.exe <ms.dxil> <ps.dxil> [<emitted_ms.dxil> <ps_flat.dxil>]   (Windows paths)
 //! Built and run by tools/metal/msc-smoke/run-mesh.sh, which has
 //! tools/metal/msc-probes' `ms_tri.hlsl` and `ps_color.hlsl` compiled by DXC
-//! and winmac-shader's own one-triangle mesh program emitted
+//! and silica-shader's own one-triangle mesh program emitted
 //! (`emit::msc_tests`) with the pixel stage of `ps_flat.hlsl`. It lives with
-//! the Mac-side tool, not in winmac-metal-proto's examples, and uses only
+//! the Mac-side tool, not in silica-metal-proto's examples, and uses only
 //! that crate's public API.
 //!
 //! The DXC mesh stage has 64 threads in a group. Group 0 draws the lower left
@@ -32,8 +32,8 @@ fn main() {
 #[cfg(windows)]
 mod win {
     use std::time::{Duration, Instant};
-    use winmac_metal_proto::native::{Draw, Env, Geometry, Heaps, ListOp, Scratch, records, scratch_needed};
-    use winmac_metal_proto::{Client, Raster, Record, RenderDesc, RenderState, STAGE_MESH};
+    use silica_metal_proto::native::{Draw, Env, Geometry, Heaps, ListOp, Scratch, records, scratch_needed};
+    use silica_metal_proto::{Client, Raster, Record, RenderDesc, RenderState, STAGE_MESH};
     use windows_sys::Win32::System::Memory::*;
 
     const T: Duration = Duration::from_secs(20);

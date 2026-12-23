@@ -3,9 +3,9 @@
 # Usage: tools/metal/msc-probes/run.sh [typed] [fold] [mesh] [stages] [samplers]   (default: all)
 # The converter: MSC_LIB, else the one D3DMetal ships (next to WINE's), else
 # /usr/local/lib/libmetalirconverter.dylib. typed, stages, samplers and mesh compile their HLSL
-# with D3DMetal's DXC: they need WINE (CrossOver's wine) or DXC_LIB, and WINMAC_HELPER_DXC
+# with D3DMetal's DXC: they need WINE (CrossOver's wine) or DXC_LIB, and SILICA_HELPER_DXC
 # (dxc-d3dmetal; tools/macos/dxc-d3dmetal.sh builds it). fold needs neither: its DXIL is
-# winmac-shader's own (tools/metal/msc-smoke, `typed`), so it needs cargo.
+# silica-shader's own (tools/metal/msc-smoke, `typed`), so it needs cargo.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
@@ -24,7 +24,7 @@ HLSL=0
 for p in "${PROBES[@]}"; do [ "$p" = fold ] || HLSL=1; done
 if [ $HLSL = 1 ]; then
     export DXC_LIB="${DXC_LIB:-$RES/libdxcompiler.dylib}"
-    DXC="${WINMAC_HELPER_DXC:?set WINMAC_HELPER_DXC to the dxc-d3dmetal helper}"
+    DXC="${SILICA_HELPER_DXC:?set SILICA_HELPER_DXC to the dxc-d3dmetal helper}"
     for f in "$HERE"/hlsl/*.hlsl; do
         n=$(basename "$f" .hlsl)
         case $n in vs_*) p=vs_6_6;; ps_*) p=ps_6_6;; ms_*) p=ms_6_5;; as_*) p=as_6_5;; *) p=cs_6_6;; esac

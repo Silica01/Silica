@@ -1,14 +1,14 @@
 #!/bin/sh
-# Sets up the optional FSR 4 upscaler for WinMac (tools/macos/fsr4/README.md):
+# Sets up the optional FSR 4 upscaler for Silica (tools/macos/fsr4/README.md):
 #   sh tools/macos/fsr4/install.sh
 # It downloads the community Metal port's v4.7 release, which carries the FSR 4 model data, into
-# ~/Library/Application Support/WinMac/fsr4-native-macos-v4.7 (WINMAC_FSR4_ROOT names another folder), compiles the
-# graphs every WINMAC_FSR4_MODE needs with the port's own tools, checks each on the GPU and builds the bridge in
+# ~/Library/Application Support/Silica/fsr4-native-macos-v4.7 (SILICA_FSR4_ROOT names another folder), compiles the
+# graphs every SILICA_FSR4_MODE needs with the port's own tools, checks each on the GPU and builds the bridge in
 # target/metal-fsr4, which notes the folder in target/metal-fsr4/fsr4-root for the launchers.
 # An install of the v3.2 release from before (in ~/Library/Application Support/fsr4-native-macos, where the port's
-# own app keeps its files too, or in WinMac/fsr4-native-macos-v3.2) keeps working as it is, with the modes it had.
+# own app keeps its files too, or in Silica/fsr4-native-macos-v3.2) keeps working as it is, with the modes it had.
 # This script moves it to v4.7 when it is run again, and changes nothing until every step before the bridge is
-# done. WINMAC_FSR4_PORT=3.2 keeps (or installs) the v3.2 release instead.
+# done. SILICA_FSR4_PORT=3.2 keeps (or installs) the v3.2 release instead.
 # Safe to run again: a folder that is there already is kept, and only what is missing is made.
 # Needs macOS 26 or newer, Xcode's Metal toolchain (xcodebuild -downloadComponent MetalToolchain), Python 3, Rosetta
 # and the Windows compiler setup.sh installs. Nothing here is from the game. The model data is AMD's, as that
@@ -18,29 +18,29 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
 [ -f "$repo/tools/macos/host-banner.sh" ] && sh "$repo/tools/macos/host-banner.sh" "$repo" >&2 || true
 legacy="$HOME/Library/Application Support/fsr4-native-macos"
-port="${WINMAC_FSR4_PORT:-4.7}"
+port="${SILICA_FSR4_PORT:-4.7}"
 case "$port" in
     4.7) sha=089e0ca4e0d5045406e2b8fe5a0c47d2b0fdce89beb9abbf58168b2d3b904e7c; size=31 ;;
     3.2) sha=fe224feb7a7a716ff54ff728292a48991d2c0f9edca345e0f89acd07468d44a3; size=30 ;;
-    *) echo "fsr4: WINMAC_FSR4_PORT is 4.7 or 3.2" >&2; exit 1 ;;
+    *) echo "fsr4: SILICA_FSR4_PORT is 4.7 or 3.2" >&2; exit 1 ;;
 esac
-own="$HOME/Library/Application Support/WinMac/fsr4-native-macos-v$port"
+own="$HOME/Library/Application Support/Silica/fsr4-native-macos-v$port"
 url=https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/download/crossover-v$port/fsr4-mac-v$port-crossover.zip
 supported() { sh "$here/build.sh" --check "$1" >/dev/null 2>&1; }
-if [ -n "${WINMAC_FSR4_ROOT:-}" ]; then
-    root=$WINMAC_FSR4_ROOT
+if [ -n "${SILICA_FSR4_ROOT:-}" ]; then
+    root=$SILICA_FSR4_ROOT
 elif [ "$port" = 3.2 ] && supported "$legacy" && [ -f "$legacy/src/fsr411_runtime.h" ]; then
     root=$legacy
 else
     root=$own
 fi
 cc="${WINDOWS_CC:-$(brew --prefix 2>/dev/null)/bin/x86_64-w64-mingw32-gcc}"
-arm64_cc="${WINMAC_METAL_CC:-}"
+arm64_cc="${SILICA_METAL_CC:-}"
 if [ -z "$arm64_cc" ]; then
     for cand in \
-        "${WINMAC_LLVM_MINGW:-}/bin/arm64ec-w64-mingw32-clang" \
+        "${SILICA_LLVM_MINGW:-}/bin/arm64ec-w64-mingw32-clang" \
         "$repo/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang" \
-        "$HOME/Library/Caches/winmac-macos-arm64/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang"; do
+        "$HOME/Library/Caches/silica-macos-arm64/target/llvm-mingw/bin/arm64ec-w64-mingw32-clang"; do
         [ -x "$cand" ] && { arm64_cc="$cand"; break; }
     done
 fi
@@ -50,17 +50,17 @@ if [ ! -x "$cc" ] && [ ! -x "$arm64_cc" ]; then
     echo "fsr4: no Windows compiler at $cc: run ./setup.sh or tools/macos/setup-arm64.sh first (or set WINDOWS_CC)" >&2
     exit 1
 fi
-if pgrep -f 'winmac[.]exe run' >/dev/null; then echo "fsr4: quit the game first" >&2; exit 1; fi
+if pgrep -f 'silica[.]exe run' >/dev/null; then echo "fsr4: quit the game first" >&2; exit 1; fi
 
-case "$root" in /*) ;; *) echo "fsr4: WINMAC_FSR4_ROOT must be an absolute path" >&2; exit 1;; esac
+case "$root" in /*) ;; *) echo "fsr4: SILICA_FSR4_ROOT must be an absolute path" >&2; exit 1;; esac
 if [ -d "$root/src" ]; then
     # Said here, before a minute of compiling inside a folder that is not this script's to change.
     if ! supported "$root"; then
         sh "$here/build.sh" --check "$root" || true
         if [ "$root" = "$own" ]; then
-            echo "fsr4: WinMac's copy of the port is damaged: delete $root and run this again" >&2
+            echo "fsr4: Silica's copy of the port is damaged: delete $root and run this again" >&2
         else
-            echo "fsr4: run this again without WINMAC_FSR4_ROOT to download the v$port release into WinMac's own folder" >&2
+            echo "fsr4: run this again without SILICA_FSR4_ROOT to download the v$port release into Silica's own folder" >&2
         fi
         exit 1
     fi
@@ -130,7 +130,7 @@ passed=0
 smoke_arch=x86_64
 if [ ! -x "$cc" ] && [ -x "$arm64_cc" ]; then smoke_arch=arm64; fi
 for mode in $modes; do
-    if WINMAC_BRIDGE_ARCH="$smoke_arch" WINMAC_FSR4_ROOT="$root" WINMAC_FSR4=1 WINMAC_FSR4_MODE="$mode" sh "$here/smoke.sh" >/dev/null 2>"$repo/target/fsr4-smoke.log"; then
+    if SILICA_BRIDGE_ARCH="$smoke_arch" SILICA_FSR4_ROOT="$root" SILICA_FSR4=1 SILICA_FSR4_MODE="$mode" sh "$here/smoke.sh" >/dev/null 2>"$repo/target/fsr4-smoke.log"; then
         echo "fsr4: $mode runs on this GPU"
         passed=$((passed + 1))
     else
@@ -144,16 +144,16 @@ if [ "$passed" = 0 ]; then
     exit 1
 fi
 if [ -x "$cc" ]; then
-    WINMAC_FSR4_ROOT="$root" WINMAC_BUILD_FSR4=1 sh "$repo/tools/macos/metal-bridge.sh" "$repo/target/metal-fsr4" "$cc"
+    SILICA_FSR4_ROOT="$root" SILICA_BUILD_FSR4=1 sh "$repo/tools/macos/metal-bridge.sh" "$repo/target/metal-fsr4" "$cc"
     # The bridge reads this folder at run time: the launchers and the updater take it from here.
     printf '%s\n' "$root" > "$repo/target/metal-fsr4/fsr4-root"
 fi
-if [ -x "$arm64_cc" ] && { [ -d "$repo/target/metal-arm64" ] || [ -x "$repo/target/wine-arm64/bin/wine" ] || [ -x "$HOME/Library/Caches/winmac-macos-arm64/target/wine-arm64/bin/wine" ]; }; then
-    WINMAC_BRIDGE_ARCH=arm64 WINMAC_FSR4_ROOT="$root" WINMAC_BUILD_FSR4=1 sh "$repo/tools/macos/metal-bridge.sh" "$repo/target/metal-arm64-fsr4" "$arm64_cc"
+if [ -x "$arm64_cc" ] && { [ -d "$repo/target/metal-arm64" ] || [ -x "$repo/target/wine-arm64/bin/wine" ] || [ -x "$HOME/Library/Caches/silica-macos-arm64/target/wine-arm64/bin/wine" ]; }; then
+    SILICA_BRIDGE_ARCH=arm64 SILICA_FSR4_ROOT="$root" SILICA_BUILD_FSR4=1 sh "$repo/tools/macos/metal-bridge.sh" "$repo/target/metal-arm64-fsr4" "$arm64_cc"
     printf '%s\n' "$root" > "$repo/target/metal-arm64-fsr4/fsr4-root"
 fi
 case " $modes " in *" lite-rg "*) ;; *) echo "fsr4: this is the port's v3.2 release, without the reduced-grid modes (lite-rg, full-rg) of v4.7" ;; esac
 # A copy from before stays where it is: the other folder may be the port's own app's.
-old="$HOME/Library/Application Support/WinMac/fsr4-native-macos-v3.2"
+old="$HOME/Library/Application Support/Silica/fsr4-native-macos-v3.2"
 if [ "$root" != "$old" ] && [ -d "$old" ]; then echo "fsr4: the v3.2 copy in $old is not used any more and can be deleted (about 120 MB)"; fi
-echo "fsr4: ready. WinMac.app uses it by default (on M1 to M4 it costs more GPU time than on M5; Graphics, Upscaler has MetalFX temporal). On the command line put WINMAC_FSR4=1 in front of a launcher."
+echo "fsr4: ready. Silica.app uses it by default (on M1 to M4 it costs more GPU time than on M5; Graphics, Upscaler has MetalFX temporal). On the command line put SILICA_FSR4=1 in front of a launcher."

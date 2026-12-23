@@ -3,7 +3,7 @@
 # on the same synthetic inputs and compares outputs and GPU time:
 #   - "conv":   its container (with the root signature the Metal backend gives it, `translate`'s
 #               TRANSLATE_HOST=1 output) through D3DMetal's libmetalirconverter, configured as the bridge
-#               configures it (metal-bridge.sh `configure`, launcher defaults: WINMAC_METAL_FAST_IR=1);
+#               configures it (metal-bridge.sh `configure`, launcher defaults: SILICA_METAL_FAST_IR=1);
 #   - "direct": the MSL that tools/direct-p0/ll2msl.py made from the same module.
 # Both bind the same way (the converter's ABI: heap at buffer 0, top-level arguments at buffer 2), so
 # only the code differs.
@@ -67,7 +67,7 @@ static NSData *convert(NSData *dxil, const char *lib)
     void (*detect)(IRCompiler *, bool) = S("_Z31IRCompilerEnableShaderDetectionP10IRCompilerb");
 #undef S
     IRCompiler *c = create();
-    // metal-bridge.sh `configure` and `ir_compat_flags` with WINMAC_METAL_FAST_IR=1 (launcher default).
+    // metal-bridge.sh `configure` and `ir_compat_flags` with SILICA_METAL_FAST_IR=1 (launcher default).
     uint64_t f = 1 | 2 | 4 | 16 | 0x80 | 0x600;
     if (family < 1010) f |= 8 | 32;
     f &= ~(uint64_t)(1 | 32);
@@ -173,7 +173,7 @@ int main(int argc, char **argv)
         printf("device %s, family %d\n", dev.name.UTF8String, family);
         if (!msc) {
             static char p[1024];
-            snprintf(p, sizeof p, "%s/Developer/WinMac/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib", getenv("HOME"));
+            snprintf(p, sizeof p, "%s/Developer/Silica/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib", getenv("HOME"));
             msc = p;
         }
 

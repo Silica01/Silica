@@ -3,7 +3,7 @@ ntdll: run each Wine process from a game app bundle, so that macOS turns Game Mo
 macOS gives Game Mode only to a bundled app whose Info.plist names it a game.
 CrossOver runs every process as a hard link to the loader in a winetemp
 directory; the link now sits in <exe>.app/Contents/MacOS with such an
-Info.plist (WINMAC_GAME_MODE=0: the plain link). The Dock then shows an app,
+Info.plist (SILICA_GAME_MODE=0: the plain link). The Dock then shows an app,
 and Game Mode keeps the GPU at its highest performance state.
 
 --- a/dlls/ntdll/unix/loader.c
@@ -13,15 +13,15 @@ and Game Mode keeps the GPU at its highest performance state.
  }
  
 +
-+/* WinMac: the link is made as <exe>.app/Contents/MacOS/<exe>, beside an Info.plist that names the
++/* Silica: the link is made as <exe>.app/Contents/MacOS/<exe>, beside an Info.plist that names the
 + * app a game: macOS turns Game Mode on only for a bundled app it knows as a game, and every Wine
 + * process runs as such a link. The loader finds ntdll.so beside itself, so a link to it goes into
-+ * Contents/MacOS too. WINMAC_GAME_MODE=0 makes the plain link again. */
++ * Contents/MacOS too. SILICA_GAME_MODE=0 makes the plain link again. */
 +static void make_game_bundle(char *linkpath, const char *wineloader_path, const char *exe_name)
 +{
 +    char *dir, *str, *ntdll, *p;
 +    FILE *f;
-+    const char *env = getenv("WINMAC_GAME_MODE");
++    const char *env = getenv("SILICA_GAME_MODE");
  
 +    if (env && !strcmp(env, "0")) return;
 +    if (asprintf(&dir, "%s%s.app", linkpath, exe_name) < 0) return;
@@ -35,8 +35,8 @@ and Game Mode keeps the GPU at its highest performance state.
 +                   "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
 +                   "<plist version=\"1.0\"><dict>\n"
 +                   "<key>CFBundleExecutable</key><string>%s</string>\n"
-+                   "<key>CFBundleIdentifier</key><string>dev.winmac.game</string>\n"
-+                   "<key>CFBundleName</key><string>WinMac</string>\n"
++                   "<key>CFBundleIdentifier</key><string>dev.silica.game</string>\n"
++                   "<key>CFBundleName</key><string>Silica</string>\n"
 +                   "<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>\n"
 +                   "<key>CFBundlePackageType</key><string>APPL</string>\n"
 +                   "<key>CFBundleShortVersionString</key><string>1.0</string>\n"

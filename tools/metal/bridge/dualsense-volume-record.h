@@ -15,5 +15,5 @@ static inline NSString *volume_record_path(NSString *root, NSString *uid)
     CC_SHA256(bytes.bytes, (CC_LONG)bytes.length, hash);
     NSMutableString *name = [NSMutableString stringWithString:@"v1-"];
     for (size_t i = 0; i < sizeof(hash); i++) [name appendFormat:@"%02x", hash[i]];
-    return [[root stringByAppendingPathComponent:@".winmac-dualsense"] stringByAppendingPathComponent:name];
+    return [[root stringByAppendingPathComponent:@".silica-dualsense"] stringByAppendingPathComponent:name];
 }

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds and runs the M0 probe under WinMac's Wine with our Metal dylib injected.
+# Builds and runs the M0 probe under Silica's Wine with our Metal dylib injected.
 set -eu
 cd "$(dirname "$0")"
 OUT=${M0_OUT:-$PWD/out}; mkdir -p "$OUT"
@@ -11,5 +11,5 @@ export WINEPREFIX=${WINEPREFIX:-$ROOT/target/wineprefix-play}
 export WINEDEBUG=-all
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d"
 BOX="$OUT/box.txt"; rm -f "$BOX" "$BOX.claimed"
-export WINMAC_M0_BOX="$BOX"
+export SILICA_M0_BOX="$BOX"
 DYLD_INSERT_LIBRARIES="$OUT/m0metal.dylib" "$WINE" "$OUT/m0probe.exe" "Z:${BOX//\//\\}"

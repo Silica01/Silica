@@ -5,14 +5,14 @@
 # public Developer ID signed and notarized Wine release (see NOTICE): only the loader's six files are read
 # out of the release archive by HTTP range requests, not the 1.6 GB around them.
 #   tools/macos/fetch-arm64-loader.sh [destination folder]
-# The destination (default ~/Library/Caches/winmac-macos-arm64/loader) gets wine.app; its path is printed on
+# The destination (default ~/Library/Caches/silica-macos-arm64/loader) gets wine.app; its path is printed on
 # the last line. Each file is checked against the checksums below, then the bundle against its signature and
 # signing team. Nothing in it is run here.
 # That loader is linked against the macOS 12 SDK and keeps the first 4 GB reserved; the Wine this checkout
 # builds allows for both (patches-wine12/wine-ntdll-macos-arm64-x18-legacy.patch).
 # Measured on Apple family 10 only (24 GB M5 Pro, macOS 27.2.1, 19 Dec 2026).
 set -eu
-URL="${WINMAC_ARM64_LOADER_URL:-https://github.com/metalsharp/MetalSharp-Wine/releases/download/v16.0/MetalSharp-Wine-16.0-arm64.zip}"
+URL="${SILICA_ARM64_LOADER_URL:-https://github.com/metalsharp/MetalSharp-Wine/releases/download/v16.0/MetalSharp-Wine-16.0-arm64.zip}"
 INSIDE="MetalSharp-Wine.app/Contents/lib/wine/aarch64-unix/wine.app/"
 TEAM="TQK8H7V7RP"
 SUMS="c704ccf29a81dce8a3e4cc061868a4e35d3610969d69c1a283abf62b50eaef0c  Contents/_CodeSignature/CodeResources
@@ -22,7 +22,7 @@ SUMS="c704ccf29a81dce8a3e4cc061868a4e35d3610969d69c1a283abf62b50eaef0c  Contents
 73de7669edbb7a26c54e6cec477d9d662976f3d9536437fc694b71095197e385  Contents/Resources/Assets.car
 4dd2c490c2208c80fafe1143f62042e96794cbae3296ca44adb378999ad1861f  Contents/Resources/MetalSharp-Wine.icns"
 
-dest="${1:-$HOME/Library/Caches/winmac-macos-arm64/loader}"
+dest="${1:-$HOME/Library/Caches/silica-macos-arm64/loader}"
 app="$dest/wine.app"
 
 verify() {
@@ -38,7 +38,7 @@ if verify "$app"; then
     exit 0
 fi
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/winmac-loader.XXXXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/silica-loader.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 echo "fetching the signed ARM64 Wine loader (about 4 MB of a larger archive)" >&2
 python3 -I - "$URL" "$INSIDE" "$work/wine.app" <<'PY'

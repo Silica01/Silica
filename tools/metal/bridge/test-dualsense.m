@@ -361,7 +361,7 @@ static void print_buttons(uint64_t buttons)
     putchar('\n');
 }
 
-// Match NOTCH_STRENGTH in apps/winmac/src/vehicle_notch.rs.
+// Match NOTCH_STRENGTH in apps/silica/src/vehicle_notch.rs.
 static const uint16_t vehicle_strength = UINT16_MAX / 5;
 
 static void tune(uint64_t slot, uint64_t value)

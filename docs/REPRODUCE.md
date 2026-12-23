@@ -12,9 +12,9 @@ your own copy of the title; the replacement shaders are in `shaders/replace/` (s
 | Wine | CrossOver Wine built by `tools/macos/build-crossover-wine.sh` (x86-64 through Rosetta 2), with Apple's D3DMetal from the Game Porting Toolkit |
 | Rust | 1.98.1 (`rust-toolchain.toml`) |
 | Windows side of the bridge | llvm-mingw 20261117 (`x86_64-w64-mingw32-clang`) |
-| Profile | Series S (`--console series-s`), 1280x720, native Metal (`WINMAC_GPU=metal`) |
+| Profile | Series S (`--console series-s`), 1280x720, native Metal (`SILICA_GPU=metal`) |
 
-Other memory sizes work but were not measured: results will differ. 16 GB Macs need `WINMAC_SET=16gb`.
+Other memory sizes work but were not measured: results will differ. 16 GB Macs need `SILICA_SET=16gb`.
 
 ## Steps
 
@@ -27,7 +27,7 @@ Other memory sizes work but were not measured: results will differ. 16 GB Macs n
 3. Build the executable once, so a run does not spend its time compiling:
    ```bash
    export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
-   cargo build --release -p winmac --target x86_64-pc-windows-gnullvm
+   cargo build --release -p silica --target x86_64-pc-windows-gnullvm
    ```
 4. **Throw-away warm-up run.** The first start after a build compiles every shader; it runs at 2 to 5 fps for minutes and its
    numbers mean nothing. Start it once, wait until the world is up, close it.

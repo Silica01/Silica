@@ -9,7 +9,7 @@ index c283f26..3387ddb 100644
  
  #include "unixlib.h"
  
-+#define WINMAC_AUDIO_CUSHION_DEFAULT_MS 0
++#define SILICA_AUDIO_CUSHION_DEFAULT_MS 0
 +
  #if !defined(MAC_OS_VERSION_12_0) || MAC_OS_X_VERSION_MAX_ALLOWED < MAC_OS_VERSION_12_0
  #define kAudioObjectPropertyElementMain kAudioObjectPropertyElementMaster
@@ -32,24 +32,24 @@ index c283f26..3387ddb 100644
 + * With a cushion, playback of such a stream waits at its start, and again after the buffer ran dry, until
 + * this many milliseconds are held beyond what one callback takes (or that long has passed), and the
 + * buffer is that much longer than the size the client is told, so a full period still fits on top.
-+ * WINMAC_AUDIO_CUSHION_MS sets it, 0 to 100; 0 is Wine's own behaviour. */
++ * SILICA_AUDIO_CUSHION_MS sets it, 0 to 100; 0 is Wine's own behaviour. */
 +static UINT32 cushion_ms(void)
 +{
-+    const char *env = getenv("WINMAC_AUDIO_CUSHION_MS");
++    const char *env = getenv("SILICA_AUDIO_CUSHION_MS");
 +    char *end;
 +    long ms;
-+    if(!env || !env[0]) return WINMAC_AUDIO_CUSHION_DEFAULT_MS;
++    if(!env || !env[0]) return SILICA_AUDIO_CUSHION_DEFAULT_MS;
 +    ms = strtol(env, &end, 10);
-+    if(*end || ms < 0) return WINMAC_AUDIO_CUSHION_DEFAULT_MS;
++    if(*end || ms < 0) return SILICA_AUDIO_CUSHION_DEFAULT_MS;
 +    return ms > 100 ? 100 : ms;
 +}
 +
-+/* WINMAC_AUDIO_DIAG=1: every 5 s of audio a render stream that ran dry says how often. */
++/* SILICA_AUDIO_DIAG=1: every 5 s of audio a render stream that ran dry says how often. */
 +static BOOL audio_diag(void)
 +{
 +    static int on = -1;
 +    if(on < 0){
-+        const char *env = getenv("WINMAC_AUDIO_DIAG");
++        const char *env = getenv("SILICA_AUDIO_DIAG");
 +        on = env && !strcmp(env, "1");
 +    }
 +    return on;
@@ -126,7 +126,7 @@ index c283f26..3387ddb 100644
  
 +        if(audio_diag() && stream->written_frames >= stream->report_at_frames){
 +            if(stream->underruns != stream->reported_underruns)
-+                fprintf(stderr, "winmac_coreaudio: stream %p ran dry %u times in the last 5 s (%u in all, %u frames of silence), "
++                fprintf(stderr, "silica_coreaudio: stream %p ran dry %u times in the last 5 s (%u in all, %u frames of silence), "
 +                        "held %u, callback %u, period %u, cushion %u, waits %u, event-driven %d\n",
 +                        stream, stream->underruns - stream->reported_underruns, stream->underruns,
 +                        stream->underrun_frames, stream->held_frames, stream->cb_frames, stream->period_frames,

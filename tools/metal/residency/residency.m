@@ -11,7 +11,7 @@
 // the branch's "one canonical buffer per physical section" rule says.
 //
 // Build: clang -O2 -fobjc-arc -framework Metal -framework Foundation residency.m -o residency
-//   (add -arch x86_64 for the Rosetta form winmac.exe's dylib runs as)
+//   (add -arch x86_64 for the Rosetta form silica.exe's dylib runs as)
 // Run:   ./residency [--kind shared|private] [--sections 0.71,0.185,6.09]
 //                    [--ballast GB] [--residency none|use|set] [--passes N]
 #import <Metal/Metal.h>
@@ -87,7 +87,7 @@ static NSString *const KERNEL =
 static void *make(const char *kind, size_t len) {
     void *p;
     if (!strcmp(kind, "shared")) {
-        char path[] = "/tmp/winmac-residency-XXXXXX";
+        char path[] = "/tmp/silica-residency-XXXXXX";
         int fd = mkstemp(path);
         if (fd < 0) { perror("mkstemp"); exit(1); }
         unlink(path);

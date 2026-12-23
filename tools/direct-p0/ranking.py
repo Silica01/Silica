@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""All compute programs of a run log with WINMAC_METAL_GPU_TIMES=2 ranked by GPU time: ms per 5 s window over all
+"""All compute programs of a run log with SILICA_METAL_GPU_TIMES=2 ranked by GPU time: ms per 5 s window over all
 windows of the log's second half, and µs per dispatch.  ranking.py <log> [top=40]"""
 import re
 import sys

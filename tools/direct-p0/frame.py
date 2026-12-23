@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Frame-level numbers of run logs: median gpu_ms and fps of the last N frame summaries with no pipelines waiting,
-and (with WINMAC_METAL_GPU_TIMES) the median 5 s totals of compute and of render passes at the render size.
+and (with SILICA_METAL_GPU_TIMES) the median 5 s totals of compute and of render passes at the render size.
     frame.py <log> [<log> ...]"""
 import re
 import statistics

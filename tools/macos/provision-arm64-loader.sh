@@ -8,10 +8,10 @@
 # throwaway Xcode project in a temporary folder and lets xcodebuild register
 # this Mac, the App ID with Cross-Architecture Support and the profile
 # (-allowProvisioningUpdates -allowProvisioningDeviceRegistration). The
-# profile is copied to ~/.config/winmac-macos/, where setup-arm64.sh looks
+# profile is copied to ~/.config/silica-macos/, where setup-arm64.sh looks
 # first.
 #
-# The App ID is com.winmac.wine.<team id>: a team ID is unique to its team, so
+# The App ID is com.silica.wine.<team id>: a team ID is unique to its team, so
 # no two users ask for the same App ID, and the same account always gets the
 # same one, so a second run reuses what the first registered.
 #   WINE_TEAM_ID    the team to use when several qualify
@@ -70,7 +70,7 @@ else
   done
   [[ -n $team ]] || fail "no Apple Development certificate for a paid team (${(j:, :)paid}); make one in Xcode -> Settings -> Accounts -> Manage Certificates"
 fi
-bundle=${WINE_BUNDLE_ID:-com.winmac.wine.${(L)team}}
+bundle=${WINE_BUNDLE_ID:-com.silica.wine.${(L)team}}
 say "registering App ID $bundle and this Mac with team $team"
 
 # 3. A throwaway project: one empty app target, signed automatically, that asks
@@ -129,7 +129,7 @@ embedded="$work/build/Debug/WineLoader.app/Contents/embedded.provisionprofile"
 [[ -f $embedded ]] || fail "xcodebuild signed the project but embedded no provisioning profile"
 security cms -D -i "$embedded" 2> /dev/null | grep -q "com.apple.developer.cross-architecture-support" \
   || fail "the profile Apple made for $bundle lacks Cross-Architecture Support"
-dest="$HOME/.config/winmac-macos/$bundle.provisionprofile"
+dest="$HOME/.config/silica-macos/$bundle.provisionprofile"
 mkdir -p "${dest:h}"
 cp "$embedded" "$dest"
 say "provisioning profile saved: $dest"

@@ -14,7 +14,7 @@ Success is measured only by in-game GPU ms, with A/B runs (rules below), and by 
 
 ```
 console GFX10 code (in the DXBC container's DXIL part)
-  -> crates/winmac-shader: gfx10 decode -> ir -> structure -> emit/lower.rs (console semantics)
+  -> crates/silica-shader: gfx10 decode -> ir -> structure -> emit/lower.rs (console semantics)
   -> our own DXIL module (emit/shader.rs, emit/bitcode.rs, opt in emit/bitcode/opt)
   -> tools/macos/metal-bridge.sh: Apple's libmetalirconverter (DXIL -> AIR, `convert_as`)
   -> MTLLibrary -> pipeline (Apple's backend compiler, MTLCompilerService)
@@ -39,12 +39,12 @@ What has been tried and is not the lever. Details are in `docs/metal/SHADER_COST
 `docs/metal/TRANSLATOR_PLAN.md`.
 
 - Built and off, no gain:
-  - `WINMAC_BOOL_HOIST`;
-  - `WINMAC_HANDLE_LOCAL` (fewer live descriptors, but slower);
+  - `SILICA_BOOL_HOIST`;
+  - `SILICA_HANDLE_LOCAL` (fewer live descriptors, but slower);
   - half rate.
 - Graphics settings set to low: no gain.
 - Thread-group merging: microbenchmark max 1–4 %.
-- `WINMAC_LOOSE_MATH=<hash,...>` (inexact float rules in listed programs): −1.1 ms in one pair. Its picture
+- `SILICA_LOOSE_MATH=<hash,...>` (inexact float rules in listed programs): −1.1 ms in one pair. Its picture
   check was pending at the time of writing.
 
 ## The approach: a second backend from our own module, per program
@@ -78,8 +78,8 @@ Why MSL text and not AIR bitcode:
 - Compile time is higher, but pipelines are cached (see the cache section).
 - AIR can come later, if MSL works.
 
-**Per program, opt-in:** `WINMAC_DIRECT=<hash>[,<hash>...]`, like `WINMAC_LOOSE_MATH`
-(`crates/winmac-gpu/src/shader_cache.rs`, `loose_math_for`). Every other program stays on the DXIL path. The
+**Per program, opt-in:** `SILICA_DIRECT=<hash>[,<hash>...]`, like `SILICA_LOOSE_MATH`
+(`crates/silica-gpu/src/shader_cache.rs`, `loose_math_for`). Every other program stays on the DXIL path. The
 top ~10 compute programs are about a third of the compute time, so the backend never has to cover all ~10,000
 programs.
 
@@ -117,13 +117,13 @@ receives:
 - **Thread group size, LDS, and the wave64 halves exchange memory.** These are already threadgroup memory in
   the module.
 - **Gate:** a hand-written MSL compute kernel bound by the *unchanged* host reads a real heap texture and a
-  root constant correctly in the game. Prove this with the `WINMAC_SHADER_REPLACE` mechanism
-  (`crates/winmac-gpu/src/shader_replace.rs`). Note that this mechanism takes HLSL→DXIL today, so a small
+  root constant correctly in the game. Prove this with the `SILICA_SHADER_REPLACE` mechanism
+  (`crates/silica-gpu/src/shader_replace.rs`). Note that this mechanism takes HLSL→DXIL today, so a small
   extension is needed to load a `.metal` instead.
 
 ### Phase 2: the MSL emitter for compute (2–4 weeks)
 
-- **New module:** `crates/winmac-shader/src/emit/msl.rs` (or `crates/winmac-msl`). Input is our module as it
+- **New module:** `crates/silica-shader/src/emit/msl.rs` (or `crates/silica-msl`). Input is our module as it
   stands after `bitcode/opt`. Output is MSL text plus a small reflection: thread group size and the bindings
   used.
 - **Cover what the top programs use, nothing more.**
@@ -144,7 +144,7 @@ receives:
   path on the M5. Run both on recorded or synthetic inputs in a harness; bit-exact except where documented.
   - Reuse the interpreter checker idea (`emit/bitcode/opt/check.rs`, `bool_hoist_tests.rs`) for the module
     side.
-- **Gate 2b (game):** an A/B with `WINMAC_DIRECT=` the top 5 against off. It must show a gain beyond noise,
+- **Gate 2b (game):** an A/B with `SILICA_DIRECT=` the top 5 against off. It must show a gain beyond noise,
   have no GPU errors, and the user must accept the picture.
 
 ### Phase 3: make the gain bigger (where phase 2 shows the cost)
@@ -166,41 +166,41 @@ receives:
 ## How to measure (rules that cost a day to learn)
 
 **Never run** the game while the other session's mtl4/`victory.exe` runs: check with
-`pgrep -fl 'victory|winmac.exe run'`. Stop only processes you started.
+`pgrep -fl 'victory|silica.exe run'`. Stop only processes you started.
 
 **A/B runs:** `tools/macos/ab-run.sh warm VAR=val ...`.
-- It starts the launcher unattended (`WINMAC_KEYS=menu:Enter`).
+- It starts the launcher unattended (`SILICA_KEYS=menu:Enter`).
 - It waits until `pipelines_waiting` < 5, then measures 150 s and closes the game.
 - Evaluate the last 24 frame summaries with no pipelines waiting (median `gpu_ms`).
 - Alternate on and off. Single pairs have ±1–2 ms noise, so use two pairs for a decision.
 
 **Shader rebuilds:**
-- Any change to `crates/winmac-shader` changes `winmac_shader::SOURCE_HASH`, so every program is translated
+- Any change to `crates/silica-shader` changes `silica_shader::SOURCE_HASH`, so every program is translated
   again.
 - Apple's per-app pipeline cache for CrossOver (`<DARWIN_USER_CACHE_DIR>com.codeweavers.CrossOver.wineloader/com.apple.metal`)
   holds only ~2 GB, about one full pipeline set. Alternating variants evicts each other, and every start then
   recompiles for minutes.
 - Measure only after `pipelines_waiting` is 0.
-- The bridge's own archive (`WINMAC_METAL_CACHE=<folder>`) caches the IR. The single `pipelines.metallib` found
+- The bridge's own archive (`SILICA_METAL_CACHE=<folder>`) caches the IR. The single `pipelines.metallib` found
   almost no compute pipelines: its first save at loading failed every run and lost everything added before it
-  (19 Dec, `WINMAC_METAL_ARCHIVE_PROBE`). It is now one archive per kind (`WINMAC_METAL_ARCHIVE_SPLIT`, see
+  (19 Dec, `SILICA_METAL_ARCHIVE_PROBE`). It is now one archive per kind (`SILICA_METAL_ARCHIVE_SPLIT`, see
   tuning.md). Per-kind counters are logged at each save ("binary archive by kind").
 
 **GPU capture:**
 - Start the game with
-  `WINMAC_METAL_CAPTURE_AT=999999999 WINMAC_METAL_CAPTURE_TRIGGER=<file>`.
+  `SILICA_METAL_CAPTURE_AT=999999999 SILICA_METAL_CAPTURE_TRIGGER=<file>`.
 - Writing `list` to the file logs the GPU ms of each submit. Writing `a-b` captures submits a..b to
   `~/Desktop/submits-a-b.gputrace` (~7 GB).
 - In Xcode, profile the trace and export the counters CSV.
 - Encoder labels carry pipeline handles; the run log maps handles to program hashes ("pipeline made").
 
 **Builds:**
-- `cargo build --release -p winmac --target x86_64-pc-windows-gnullvm` (game).
+- `cargo build --release -p silica --target x86_64-pc-windows-gnullvm` (game).
 - `tools/macos/metal-bridge.sh target/metal x86_64-w64-mingw32-clang` (bridge).
-- `cargo test -p winmac-shader --release --lib` (398 tests).
+- `cargo test -p silica-shader --release --lib` (398 tests).
 
 **Rules for every change:**
-- Put it behind its own `WINMAC_*` switch, salted in the shader cache key.
+- Put it behind its own `SILICA_*` switch, salted in the shader cache key.
 - Keep it off until its A/B is done.
 - Code, comments and docs in English.
 - Do not commit without the user's OK.
@@ -236,9 +236,9 @@ receives:
 - `slots.py`, `fields.py`: the heap slots the program reads, and which raw-buffer dwords it uses as
   integers (for synthetic inputs).
 - `harness.sh`: a standalone x86_64 harness (D3DMetal's converter is x86_64 only) that converts the
-  container as the bridge does (launcher defaults, `WINMAC_METAL_FAST_IR=1`) and runs both on the same
+  container as the bridge does (launcher defaults, `SILICA_METAL_FAST_IR=1`) and runs both on the same
   synthetic inputs: output comparison texel by texel, GPU time with alternating command buffers.
-- `crates/winmac-shader/examples/translate.rs`: `TRANSLATE_HOST=1` also writes the container with the
+- `crates/silica-shader/examples/translate.rs`: `TRANSLATE_HOST=1` also writes the container with the
   root signature the Metal backend gives it, and the host's bindings as text.
 
 **Program:** 8bbcbda6008eaa37 translated with the game's options and `loose_math` (its launcher default).
@@ -287,21 +287,21 @@ Next, if the direct backend is to be tried again: a program whose converter outp
 
 ## Phase 1 and a first game A/B (13 Dec 2026)
 
-**Host:** `WINMAC_DIRECT_MSL=<folder>` in `metal-bridge.sh` (`direct_msl`), off unless set. A compute program
-whose converter input has the FNV-1a hash h (the hash `WINMAC_METAL_GPU_TIMES` logs per pipeline) runs
+**Host:** `SILICA_DIRECT_MSL=<folder>` in `metal-bridge.sh` (`direct_msl`), off unless set. A compute program
+whose converter input has the FNV-1a hash h (the hash `SILICA_METAL_GPU_TIMES` logs per pipeline) runs
 `<folder>/<h>.metal` (entry `main0`) in place of the converter's function; the converter still runs for the
 reflection. Nothing else changes: the MSL binds as the converter's output. A changed container has another
 hash, so a stale file is never used; a file that does not compile is logged and skipped.
 
 **Gate 1 (unchanged host binds a hand-made program in the game): met.** The containers `translate`
-(`TRANSLATE_HOST=1`) makes offline are byte-equal to the game's (`WINMAC_METAL_DUMP_COMPUTE`), for all five
+(`TRANSLATE_HOST=1`) makes offline are byte-equal to the game's (`SILICA_METAL_DUMP_COMPUTE`), for all five
 loose-math programs. The three MSL programs loaded (0.6–1.2 s compile each) and ran without GPU errors.
 
 **Translator:** `ll2msl.py` now also covers the wave64 programs be6ce5d8 and 922e1d0e (threadgroup arrays,
 barriers, ballots, wave min/max, typed-buffer stores, structured buffers, f16 conversion). They compile
 (6 and 9 s) but are not checked: with synthetic inputs they write almost nothing.
 
-**Game A/B** (one pair, spawn, `ab-run.sh warm`, `WINMAC_METAL_GPU_TIMES=2`; `tools/direct-p0/gputimes.py`
+**Game A/B** (one pair, spawn, `ab-run.sh warm`, `SILICA_METAL_GPU_TIMES=2`; `tools/direct-p0/gputimes.py`
 over the last 24 five-second windows; runs 0606 off, 0613 on):
 
 | Program | Converter, µs per dispatch | MSL | Change |

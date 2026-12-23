@@ -1,6 +1,6 @@
 # Notes for AI agents
 
-You are helping someone set up and run WinMac, a compatibility layer that runs an Xbox Series title they own on
+You are helping someone set up and run Silica, a compatibility layer that runs an Xbox Series title they own on
 an Apple Silicon Mac (CrossOver Wine + Rosetta + a native Metal backend). This file is what you need to do that
 well. The README and `docs/tuning.md` have the details.
 
@@ -24,17 +24,17 @@ memory or more (24 GB is the measured size).
 ```
 
 One command, safe to run again (finished steps are skipped). It installs Homebrew tools and Rust, builds Wine from
-CodeWeavers' CrossOver source (the long part, about an hour), adds D3DMetal from the `.dmg`, builds WinMac and
+CodeWeavers' CrossOver source (the long part, about an hour), adds D3DMetal from the `.dmg`, builds Silica and
 builds the Metal bridge. Run it in the background and tell the user it takes about an hour the first time.
 
 If mounting the `.dmg` fails inside your sandbox, setup says so: ask the user to run `./setup.sh` once from their
 own Terminal, then carry on.
 
-Then point WinMac at the game: `setup.sh` copies `winmac.example.toml` to `winmac.toml`; set `game_dir` to the
+Then point Silica at the game: `setup.sh` copies `silica.example.toml` to `silica.toml`; set `game_dir` to the
 user's game folder and check it:
 
 ```bash
-tools/macos/winmac.sh config
+tools/macos/silica.sh config
 ```
 
 ## Run
@@ -47,7 +47,7 @@ That is the recommended launcher (native Metal backend, the measured defaults). 
 both work. To keep a log of the session in `bench-logs/<name>.log`:
 
 ```bash
-WINMAC_GAME_EXE="/path/to/<the game's executable>.exe" tools/macos/play-logged.sh <name>
+SILICA_GAME_EXE="/path/to/<the game's executable>.exe" tools/macos/play-logged.sh <name>
 ```
 
 The launchers press Enter on the first screens by themselves (20, 30 and 40 s after start).
@@ -72,32 +72,32 @@ To quit: the game's own menu, or close the window. If it hangs:
 
 | What | Default |
 |---|---|
-| Backend | Native Metal (`WINMAC_GPU=metal`), Series S console profile |
+| Backend | Native Metal (`SILICA_GPU=metal`), Series S console profile |
 | Output size | 1280x720 with `repro-native.sh`, 1920x1080 with `play-logged.sh`; the window fits the screen |
 | Render size | The game's own (quality, 0.667 of the output a side), scaled up by MetalFX temporal |
 | Frame generation | On (macOS 26 or newer): MetalFX makes a frame between every two, with motion clean-up |
 | Frame-rate cap | The game's own (30) |
-| Lighting | Ray-traced lighting off (it needs replacement shaders, which WinMac does not ship): the game's translated shaders with the stand-in lighting |
+| Lighting | Ray-traced lighting off (it needs replacement shaders, which Silica does not ship): the game's translated shaders with the stand-in lighting |
 | Quality levels | The game's own for every setting |
 | Frame-rate counter | On |
-| Controls | PC keyboard and mouse; click the window to capture the mouse, F8 or Option+Esc releases it; Force Touch trackpad pressure is throttle and brake while driving; game pads work; a DualSense paired over Bluetooth is read natively (`WINMAC_DUALSENSE=1`: PlayStation symbols, adaptive triggers, light bar, touchpad on the map, F10 → DualSense) |
-| Memory | On Macs with 32 GB or less, Metal may hold 45 % of memory; use `WINMAC_SET=16gb` on a 16 GB Mac, which also gives unused textures up near the device's working set (`WINMAC_METAL_GOVERNOR=1`) |
+| Controls | PC keyboard and mouse; click the window to capture the mouse, F8 or Option+Esc releases it; Force Touch trackpad pressure is throttle and brake while driving; game pads work; a DualSense paired over Bluetooth is read natively (`SILICA_DUALSENSE=1`: PlayStation symbols, adaptive triggers, light bar, touchpad on the map, F10 → DualSense) |
+| Memory | On Macs with 32 GB or less, Metal may hold 45 % of memory; use `SILICA_SET=16gb` on a 16 GB Mac, which also gives unused textures up near the device's working set (`SILICA_METAL_GOVERNOR=1`) |
 
 ## Tuning
 
 - **F10** (fn+F10) opens the settings menu over the game. Every change is saved at once to `settings.ini`, inside
-  the Wine prefix: `target/wineprefix-play/drive_c/users/crossover/AppData/Local/winmac/data/<title id>/settings.ini`.
+  the Wine prefix: `target/wineprefix-play/drive_c/users/crossover/AppData/Local/silica/data/<title id>/settings.ini`.
   You can also edit that file before a start; `docs/tuning.md` lists every key.
-- Any `WINMAC_*` variable put in front of a launcher wins over the launcher's default and over `settings.ini`.
-- More frames: `WINMAC_UPSCALER_MODE=performance`, or a lower resolution in F10 (takes effect at the next start).
-- Crashes are noted in `.../winmac/data/<title id>/crashes.log`; a `play-logged.sh` log has the rest.
+- Any `SILICA_*` variable put in front of a launcher wins over the launcher's default and over `settings.ini`.
+- More frames: `SILICA_UPSCALER_MODE=performance`, or a lower resolution in F10 (takes effect at the next start).
+- Crashes are noted in `.../silica/data/<title id>/crashes.log`; a `play-logged.sh` log has the rest.
 
 ## If you change the code
 
-- Build: `tools/macos/winmac.sh --version` (it sets the compiler variables the build needs). After any change to
+- Build: `tools/macos/silica.sh --version` (it sets the compiler variables the build needs). After any change to
   `tools/macos/metal-bridge.sh`, build the bridge again:
   `sh tools/macos/metal-bridge.sh target/metal "$(brew --prefix)/bin/x86_64-w64-mingw32-gcc"`.
 - Do not run `cargo fmt` on whole crates: the tree is not rustfmt-clean and it would rewrite hundreds of files.
   Format only the lines you touch.
 - Nothing from the game is ever committed: no executables, shaders, textures, saves or logs. `cargo xtask policy`
-  checks the tree; `bench-logs/` and `winmac.toml` are git-ignored.
+  checks the tree; `bench-logs/` and `silica.toml` are git-ignored.

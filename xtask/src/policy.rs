@@ -17,14 +17,14 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
     // Measuring scripts (tools/macos).
     "py",
-    // Source patches applied to the Wine WinMac runs on (tools/macos/patches).
+    // Source patches applied to the Wine Silica runs on (tools/macos/patches).
     "patch",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
     ".gitattributes",
     ".editorconfig",
-    ".winmac-root",
+    ".silica-root",
     "pre-commit",
     "LICENSE",
     "NOTICE",
@@ -34,7 +34,7 @@ const ALLOWED_NAMES: &[&str] = &[
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
 const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/winmac-formats/src/bcpack-tables.bin",
+    "crates/silica-formats/src/bcpack-tables.bin",
     "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (docs/asset-policy.md)",
 )];
 
@@ -170,7 +170,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     // Our own C, Objective-C and Metal sources of the native Metal bridge's
     // probes and tests (docs/metal), and only in the two folders they live in.
     let metal_source = (path.starts_with("tools/metal/")
-        || path.starts_with("crates/winmac-metal-proto/tests/metal/"))
+        || path.starts_with("crates/silica-metal-proto/tests/metal/"))
         && matches!(ext.as_deref(), Some("m" | "c" | "h" | "metal"));
     let allowed = readme_art
         || metal_source
@@ -333,7 +333,7 @@ mod tests {
         assert!(check("tools/metal/m0/m0metal.m", b"int main() {}\n").is_empty());
         assert!(
             check(
-                "crates/winmac-metal-proto/tests/metal/bridge.metal",
+                "crates/silica-metal-proto/tests/metal/bridge.metal",
                 b"kernel void k() {}\n"
             )
             .is_empty()

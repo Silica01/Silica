@@ -1,20 +1,20 @@
 // Inline Metal 4 FX: `MTL4FXTemporalScaler` and `MTL4FXSpatialScaler` encoded into the Metal 4 command buffer
-// itself (WINMAC_MTL4_FX, on unless 0), in place of a hop to a Metal 3 command buffer synced by shared events.
+// itself (SILICA_MTL4_FX, on unless 0), in place of a hop to a Metal 3 command buffer synced by shared events.
 //
-// From sahib453/WinMac's mtl4-fx.h (9f4adbb), cut for this fork: upstream's frame interpolator on Metal 4 and its
+// From the original project's mtl4-fx.h (9f4adbb), cut for this fork: upstream's frame interpolator on Metal 4 and its
 // native Metal 4 presentation (present_mtl4_body, with its frame generation projection and frame pacing) are not
 // taken; this fork presents and generates frames on Metal 3 as before. The temporal scaler's descriptor is this
 // bridge's own (temporal_descriptor).
 //
 // Included by tools/macos/metal-bridge.sh between mtl4-cmd-state.h and mtl4-cmd-submit.h.
 
-#if WINMAC_HAVE_MTL4 && __has_include(<MetalFX/MTL4FXTemporalScaler.h>) && __has_include(<MetalFX/MTL4FXFrameInterpolator.h>)
-#define WINMAC_HAVE_MTL4FX 1
+#if SILICA_HAVE_MTL4 && __has_include(<MetalFX/MTL4FXTemporalScaler.h>) && __has_include(<MetalFX/MTL4FXFrameInterpolator.h>)
+#define SILICA_HAVE_MTL4FX 1
 #else
-#define WINMAC_HAVE_MTL4FX 0
+#define SILICA_HAVE_MTL4FX 0
 #endif
 
-#if WINMAC_HAVE_MTL4FX
+#if SILICA_HAVE_MTL4FX
 #ifndef GT_MFX_TEMPORAL
 #define GT_MFX_TEMPORAL 0x4F7000ull
 #define GT_MFX_SPATIAL  0x4F7100ull
@@ -42,7 +42,7 @@ static int mtl4_fx_enabled(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("WINMAC_MTL4_FX");
+        const char *e = getenv("SILICA_MTL4_FX");
         on = (e && !strcmp(e, "0")) ? 0 : 1;
     }
     return on && mtl4_fx_is_ready;
@@ -51,14 +51,14 @@ static int mtl4_fx_enabled(void)
 static void mtl4_fx_init(void)
 {
     if (!device) return;
-    const char *e = getenv("WINMAC_MTL4_FX");
+    const char *e = getenv("SILICA_MTL4_FX");
     if (e && !strcmp(e, "0")) return;
     if (@available(macOS 26.0, *)) {
         NSError *err = nil;
         MTL4CompilerDescriptor *cd = [MTL4CompilerDescriptor new];
         id<MTL4Compiler> comp = [device newCompilerWithDescriptor:cd error:&err];
         if (!comp) {
-            fprintf(stderr, "winmac_metal: mtl4 fx compiler creation failed: %s\n",
+            fprintf(stderr, "silica_metal: mtl4 fx compiler creation failed: %s\n",
                     err.localizedDescription.UTF8String ?: "?");
             return;
         }
@@ -87,13 +87,13 @@ static id mtl4_get_temporal_scaler(
         mfx4_temporal = s4;
         mfx4_temporal_k = want;
         if (just_created) *just_created = 1;
-        fprintf(stderr, "winmac_metal: MetalFX 4 temporal scaler created %lux%lu -> %lux%lu (cfmt=%lu dfmt=%lu mfmt=%lu rfmt=%lu)\n",
+        fprintf(stderr, "silica_metal: MetalFX 4 temporal scaler created %lux%lu -> %lux%lu (cfmt=%lu dfmt=%lu mfmt=%lu rfmt=%lu)\n",
                 (unsigned long)want.in_w, (unsigned long)want.in_h,
                 (unsigned long)want.out_w, (unsigned long)want.out_h,
                 (unsigned long)want.color_fmt, (unsigned long)want.depth_fmt,
                 (unsigned long)want.motion_fmt, (unsigned long)want.reactive_fmt);
     } else {
-        fprintf(stderr, "winmac_metal: MetalFX 4 temporal scaler unsupported for %lux%lu -> %lux%lu; falling back\n",
+        fprintf(stderr, "silica_metal: MetalFX 4 temporal scaler unsupported for %lux%lu -> %lux%lu; falling back\n",
                 (unsigned long)want.in_w, (unsigned long)want.in_h,
                 (unsigned long)want.out_w, (unsigned long)want.out_h);
     }
@@ -123,7 +123,7 @@ static id mtl4_get_spatial_scaler(
     if (s4) {
         mfx4_spatial = s4;
         mfx4_spatial_k = want;
-        fprintf(stderr, "winmac_metal: MetalFX 4 spatial scaler created %lux%lu -> %lux%lu\n",
+        fprintf(stderr, "silica_metal: MetalFX 4 spatial scaler created %lux%lu -> %lux%lu\n",
                 (unsigned long)want.in_w, (unsigned long)want.in_h,
                 (unsigned long)want.out_w, (unsigned long)want.out_h);
     }

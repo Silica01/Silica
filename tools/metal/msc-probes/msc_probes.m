@@ -1,7 +1,7 @@
 // Probes 2 and 6 of docs/metal/BINDING_SYNC.md §4, through Metal Shader
 // Converter in this process (the libmetalirconverter.dylib D3DMetal ships, the
-// one the bridge dlopens; same settings as crates/winmac-metal-host/src/msc.rs:
-// Apple9, macOS 26, explicit root signature, entry winmac_main).
+// one the bridge dlopens; same settings as crates/silica-metal-host/src/msc.rs:
+// Apple9, macOS 26, explicit root signature, entry silica_main).
 //
 //   typed  probe 2: typed buffers (Buffer<float4>, Buffer<float>, RWBuffer<uint>)
 //          through the directly indexed heap, the heap entry being a
@@ -12,8 +12,8 @@
 //          buffer, and a draw showing each stage reads its own. Static samplers:
 //          where the converter puts them.
 //
-//   fold   probe 2b: the emitter's own typed-gap DXIL (winmac-shader's
-//          Options::typed_gap, WINMAC_METAL_TYPED_FOLD=1, made by
+//   fold   probe 2b: the emitter's own typed-gap DXIL (silica-shader's
+//          Options::typed_gap, SILICA_METAL_TYPED_FOLD=1, made by
 //          `msc-smoke typed`) on texture buffer views folded the way the
 //          Mac host folds them (the view starts at the aligned offset below
 //          the title's view, its width is the gap plus the elements, the
@@ -179,7 +179,7 @@ static NSData *convert(NSData *dxil, uint32_t stage, P root, BOOL show_reflectio
     if (root) msc.set_root_signature(c, root);
     msc.set_gpu_family(c, 1009);
     msc.set_deployment(c, 0, "26.0.0");
-    msc.set_entry(c, "winmac_main");
+    msc.set_entry(c, "silica_main");
     if (getenv("MSC_COMPAT")) msc.set_compat(c, strtoull(getenv("MSC_COMPAT"), NULL, 0));
     P err = NULL;
     P out = msc.compile(c, NULL, input, &err);
@@ -244,7 +244,7 @@ static id<MTLFunction> function(NSData *metallib) {
     dispatch_data_t dd = dispatch_data_create(metallib.bytes, metallib.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     id<MTLLibrary> lib = [dev newLibraryWithData:dd error:&e];
     if (!lib) { printf("   metallib refused: %s\n", e.localizedDescription.UTF8String); return nil; }
-    return [lib newFunctionWithName:@"winmac_main"];
+    return [lib newFunctionWithName:@"silica_main"];
 }
 
 // IRDescriptorTableEntry
@@ -418,7 +418,7 @@ static void fold_expect(FoldKind k, uint32_t i, uint32_t out[4]) {
     }
 }
 
-// The view-stride table's word of a typed view (winmac-shader's emit::VIEW_*): the stride in
+// The view-stride table's word of a typed view (silica-shader's emit::VIEW_*): the stride in
 // bytes, the gap in elements above bit 22, VIEW_INTEGER (bit 31) for integer formats.
 static uint32_t stride_word(const FoldFormat *f, uint32_t gap) {
     return f->bpe | (gap & 0xff) << 22 | (f->integer ? 1u << 31 : 0);
@@ -516,7 +516,7 @@ static void probe_fold(const char *dxil_dir) {
     // Element offsets of the title's view from the 4 KiB mark: with 16-byte alignment they give
     // every gap an element size has (0 to 3 in 4-byte elements, to 15 in 1-byte ones).
     const uint32_t offsets[] = {0, 1, 2, 3, 5, 7, 13, 15, 17, 33};
-    // 0: the shader adds the gap (what WINMAC_METAL_TYPED_FOLD=1 does); 1: the stride table
+    // 0: the shader adds the gap (what SILICA_METAL_TYPED_FOLD=1 does); 1: the stride table
     // says gap 0 but the entry's metadata has the misalignment (does the converter honour it?).
     const char *modes[] = {"gap in the shader", "gap only in the entry's metadata (shader adds 0)"};
     int wrong_total = 0;

@@ -1,5 +1,5 @@
 // M0: our own Metal code inside the Wine process. Loaded with DYLD_INSERT_LIBRARIES.
-// Active only when WINMAC_M0_BOX names a file; the PE side writes "<addr> <token>" there.
+// Active only when SILICA_M0_BOX names a file; the PE side writes "<addr> <token>" there.
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #include <mach/mach.h>
@@ -108,7 +108,7 @@ static void *watch(void *path) {
 }
 
 __attribute__((constructor)) static void start(void) {
-    const char *path = getenv("WINMAC_M0_BOX");
+    const char *path = getenv("SILICA_M0_BOX");
     const char *prog = getprogname();
     if (!path || (prog && strstr(prog, "wineserver"))) return;
     pthread_t t;

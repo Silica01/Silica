@@ -52,7 +52,7 @@ index 3387ddb..f535531 100644
 +    AudioUnitUninitialize(stream->unit);
 +    sc = AudioUnitInitialize(stream->unit);
 +    if (sc == noErr) sc = AudioOutputUnitStart(stream->unit);
-+    fprintf(stderr, "winmac_coreaudio: the default output changed to %u: stream %p started again (%d)\n",
++    fprintf(stderr, "silica_coreaudio: the default output changed to %u: stream %p started again (%d)\n",
 +            (unsigned int)default_output_dev_id(), stream, (int)sc);
 +    return noErr;
 +}

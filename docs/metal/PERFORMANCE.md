@@ -12,7 +12,7 @@ Results go to `bench/results.tsv`, `pacing.tsv` and `opening.tsv`. Metal System 
 | Path | Frame | GPU | Notes |
 |---|---:|---:|---|
 | D3DMetal path, defaults | 163–164 ms (6.1 fps) | 45 ms | 12 s freeze in the opening |
-| D3DMetal path with `WINMAC_ALIAS_BUFFERS=1` and `WINMAC_FLIGHTS_WITH=alias,writes` | 175 ms | 37 ms | More correct; worst opening frame about 4 s |
+| D3DMetal path with `SILICA_ALIAS_BUFFERS=1` and `SILICA_FLIGHTS_WITH=alias,writes` | 175 ms | 37 ms | More correct; worst opening frame about 4 s |
 
 Where a frame goes:
 - The GPU is busy about 25 %.
@@ -53,10 +53,10 @@ Getting to 30 fps needs B plus GPU work (resolution, passes) and textures off th
 ### The registry in the game (28 Nov 2026, `bench-revisions.sh`)
 | Run | Frame | fps | GPU | Pacing p50/p95/p99 | Shaders translated live |
 |---|---:|---:|---:|---|---:|
-| N1, `WINMAC_METAL=1`: bridge plus canonical buffers over 710 MB, 185 MB and 6.09 GB | 183 ms | 5.46 | 36 ms | 178/238/251 | 3,265 |
+| N1, `SILICA_METAL=1`: bridge plus canonical buffers over 710 MB, 185 MB and 6.09 GB | 183 ms | 5.46 | 36 ms | 178/238/251 | 3,265 |
 | N0, same build, off | 193 ms | 5.19 | 49 ms | 189/202/207 | 22 |
 
-No measurable cost. Unlike the `WINMAC_PHYSICAL_TILES` D3DMetal heaps, the canonical buffers do not wire 7 GB.
+No measurable cost. Unlike the `SILICA_PHYSICAL_TILES` D3DMetal heaps, the canonical buffers do not wire 7 GB.
 
 ### Descriptor census (N4, 28 Nov 2026)
 | Kind of slot made | Slots | Share |

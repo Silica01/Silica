@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Measures how D3DMetal converts f32 to f16 (`dx.op.legacyF32ToF16`) and so
-# whether WINMAC_F16_HOST=1 (winmac-shader `lower::host16`) gives the exact
+# whether SILICA_F16_HOST=1 (silica-shader `lower::host16`) gives the exact
 # forms' results on this Mac: the GPU test
 # emit::f16_host_tests::gpu::host_f16_forms_on_this_gpu, run under Wine. It
 # needs no game and no game data, and opens no window.
@@ -23,7 +23,7 @@ fi
 # Homebrew's rustup is keg-only (see test-wine.sh).
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 if [[ -z "${WINE:-}" ]]; then
-    for wine in "$TOP/shared/wine-cx/bin/wine" "$HOME/Library/Caches/winmac-macos/target/wine-cx/bin/wine"; do
+    for wine in "$TOP/shared/wine-cx/bin/wine" "$HOME/Library/Caches/silica-macos/target/wine-cx/bin/wine"; do
         [[ -x "$wine" ]] && { WINE="$wine"; break; }
     done
 fi
@@ -33,18 +33,18 @@ OUT="$ROOT/target/f16-host-probe"
 mkdir -p "$OUT"
 # The test binary, from the line cargo prints for it (relative to the
 # checkout, or absolute under CARGO_TARGET_DIR).
-EXE="$(nice -n 10 cargo test -j 4 --no-run -p winmac-shader --lib --target "$TARGET" 2>&1 |
+EXE="$(nice -n 10 cargo test -j 4 --no-run -p silica-shader --lib --target "$TARGET" 2>&1 |
     sed -n 's/^ *Executable unittests src\/lib.rs (\(.*\))$/\1/p')"
 [[ "$EXE" == /* ]] || EXE="$ROOT/$EXE"
-[[ -f "$EXE" ]] || { echo "the test binary did not build: cargo test --no-run -p winmac-shader --lib --target $TARGET" >&2; exit 1; }
+[[ -f "$EXE" ]] || { echo "the test binary did not build: cargo test --no-run -p silica-shader --lib --target $TARGET" >&2; exit 1; }
 export WINEPREFIX="${WINEPREFIX:-$ROOT/target/wineprefix-probe}"
 export WINEDEBUG="${WINEDEBUG:--all}"
 # No Mono or Gecko install prompts and no crash dialog (as test-wine.sh),
-# and D3DMetal's D3D12 (as winmac.sh).
+# and D3DMetal's D3D12 (as silica.sh).
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 # Not the launchers' defaults (as test-wine.sh), nor a switch the test sets
 # itself per translation.
-unset WINMAC_NULL_PAGE WINMAC_POINTER_PAGES WINMAC_F16_HOST
+unset SILICA_NULL_PAGE SILICA_POINTER_PAGES SILICA_F16_HOST
 LOCK="$TOP/shared/game.lock"
 zmodload zsh/system
 if [[ -f "$LOCK" ]]; then

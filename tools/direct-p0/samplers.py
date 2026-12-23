@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A program's static samplers (translate's `TRANSLATE_HOST=1` .host.txt) as the Metal sampler states
-the host makes of them (crates/winmac-gpu/src/descriptor/metal.rs `sampler_args`), one JSON line each:
+the host makes of them (crates/silica-gpu/src/descriptor/metal.rs `sampler_args`), one JSON line each:
 {"min", "mag", "mip", "s", "t", "r", "compare", "aniso", "lod_min", "lod_max", "border"} in MTLSampler*
 values, for the phase 0 harness (docs/metal/DIRECT_BACKEND_PLAN.md)."""
 import json

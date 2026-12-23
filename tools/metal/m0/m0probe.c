@@ -1,6 +1,6 @@
 /* M0 probe, PE side. Runs under Wine with m0metal.dylib injected; see run.sh.
  *   m0probe.exe <box file, Windows path>
- * Tests newBufferWithBytesNoCopy over Wine memory the way WinMac maps title memory:
+ * Tests newBufferWithBytesNoCopy over Wine memory the way Silica maps title memory:
  * MEM_PRIVATE (VirtualAlloc) and MEM_MAPPED (section views over placeholders, two views
  * of one section). Checks CPU->GPU and GPU->CPU coherence and measures costs. */
 #include <windows.h>
@@ -93,14 +93,14 @@ int main(int argc, char **argv) {
     VirtualAlloc2_t VA2 = (VirtualAlloc2_t)GetProcAddress(kb, "VirtualAlloc2");
     MapViewOfFile3_t MV3 = (MapViewOfFile3_t)GetProcAddress(kb, "MapViewOfFile3");
 
-    /* 2. MEM_PRIVATE, as WinMac's private title memory. */
+    /* 2. MEM_PRIVATE, as Silica's private title memory. */
     size_t big = 256u << 20;
     char *priv = VirtualAlloc(NULL, big, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     size_t sizes[] = { 64u << 10, 1u << 20, 16u << 20, 64u << 20, 256u << 20 };
     for (int i = 0; i < 5; i++) case_("private (VirtualAlloc)", priv, NULL, sizes[i]);
     case_("private, 4 KiB-aligned subrange", priv + 4096, NULL, 64u << 10);
     case_("private, 16 KiB-aligned subrange", priv + 16384, NULL, 64u << 10);
-    /* Guard pages: WinMac write-protects title memory to see CPU writes. */
+    /* Guard pages: Silica write-protects title memory to see CPU writes. */
     {
         box->addr = (uint64_t)priv; box->len = 1u << 20;
         if (call(M0_MAKE) == 0) {

@@ -36,7 +36,7 @@ With 6 GB of ballast (fits in RAM):
 
 ## What this means for the plan
 
-1. **The NoCopy buffers are wired once the GPU has used them, or once a residency set asks for them:** +7.0–7.3 GB for 6.99 GB. "Not wired" holds only between `newBufferWithBytesNoCopy` and the first command buffer. The difference from the `WINMAC_PHYSICAL_TILES` heaps is that this wiring is the GPU driver's, and the kernel can take it back (point 2). Those heaps kept their 7.5 GB wired for good.
+1. **The NoCopy buffers are wired once the GPU has used them, or once a residency set asks for them:** +7.0–7.3 GB for 6.99 GB. "Not wired" holds only between `newBufferWithBytesNoCopy` and the first command buffer. The difference from the `SILICA_PHYSICAL_TILES` heaps is that this wiring is the GPU driver's, and the kernel can take it back (point 2). Those heaps kept their 7.5 GB wired for good.
 2. **Without a residency set, the kernel unwires idle buffers under pressure, and the next use wires them again: ~100–140 ms for 7 GB.** In the title that would be a one-frame hitch each time memory gets tight, as when the player character walks from an indoor scene into the open world. It did not happen in every run (the arm64 run kept them wired), so it depends on what else is in memory.
 3. **A residency set removes both costs.** First use goes from 1 s to 5 ms, and there is no re-wiring under pressure. The price: the 7 GB stays wired, other programs pay (the ballast took 2.07 s instead of 1.37 s to write), and on 16 GB only about 9 GB is left for everything else.
 4. **Under these tests nothing swapped out of the title buffers themselves.** Shared-file sections were written back to their file instead of to swap, and swap stayed at +0.00–0.01 GB.

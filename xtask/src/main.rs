@@ -27,10 +27,10 @@ enum Cmd {
     },
     /// Point git at .githooks/ so every commit runs the policy check.
     InstallHooks,
-    /// List the title's 256-bit stores for `WINMAC_PATCH_WIDE` (macOS):
+    /// List the title's 256-bit stores for `SILICA_PATCH_WIDE` (macOS):
     /// `cargo xtask wide-stores <cached title image> > wide-sites.txt`.
     WideStores {
-        /// The mapped title image in WinMac's cache (`images/winmac-image-<hash>.dll`).
+        /// The mapped title image in Silica's cache (`images/silica-image-<hash>.dll`).
         image: PathBuf,
     },
 }

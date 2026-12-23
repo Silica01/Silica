@@ -2,7 +2,7 @@
 # Exercise the bridge's private output range checks without a game or Metal device.
 set -eu
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/winmac-rt-overlap.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/silica-rt-overlap.XXXXXX")"
 trap 'rm -f "$tmp/check.c" "$tmp/check"; rmdir "$tmp"' EXIT
 {
     printf '%s\n' '#include <assert.h>' '#include <stdint.h>' 'typedef uint64_t u64;'

@@ -398,7 +398,7 @@ static void usb_update(uint64_t connection, unsigned mode, unsigned gain, double
     bool responsive = stream.callback_at > 0 && now - stream.callback_at < 0.5;
     os_unfair_lock_unlock(&stream_lock);
     if (log && stats.blocks) {
-        fprintf(stderr, "winmac_metal: DualSense PadHaptics time=%lld blocks=%u active=%u peak=%.5f rms=%.5f "
+        fprintf(stderr, "silica_metal: DualSense PadHaptics time=%lld blocks=%u active=%u peak=%.5f rms=%.5f "
                 "rendered=%u dropped=%u clipped=%u stale=%u mode=%s gain=%u detail=%u open=%d "
                 "rms_lr=%.6f,%.6f rises_lr=%u,%u queue_max_ms=%.2f usb_peak=%.6f usb_rms=%.6f "
                 "waiting_blocks=%u waiting_active_blocks=%u\n",
@@ -423,7 +423,7 @@ static void usb_update(uint64_t connection, unsigned mode, unsigned gain, double
     if (usb_blocked) {
         release_volume();
         if (usb_io) {
-            fprintf(stderr, "winmac_metal: USB mode unavailable, returning to ordinary vibration until route changes\n");
+            fprintf(stderr, "silica_metal: USB mode unavailable, returning to ordinary vibration until route changes\n");
             usb_close();
         }
         return;
@@ -474,5 +474,5 @@ static void usb_update(uint64_t connection, unsigned mode, unsigned gain, double
     usb_opened_at = now;
     usb_owns_grips = true;
 #endif
-    fprintf(stderr, "winmac_metal: DualSense USB actuator stream started (48 kHz)\n");
+    fprintf(stderr, "silica_metal: DualSense USB actuator stream started (48 kHz)\n");
 }

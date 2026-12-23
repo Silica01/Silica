@@ -1,23 +1,23 @@
 #!/bin/sh
-# Builds the bridge to Metal for WINMAC_GPU=metal (crates/winmac-gpu/src/metal):
+# Builds the bridge to Metal for SILICA_GPU=metal (crates/silica-gpu/src/metal):
 #   tools/macos/metal-bridge.sh OUTPUT_DIR WINDOWS_CC
-# It writes OUTPUT_DIR/x86_64-unix/winmac_metal.so, an x86_64 macOS library
-# that calls Metal, and OUTPUT_DIR/x86_64-windows/winmac_metal.dll, a PE stub
+# It writes OUTPUT_DIR/x86_64-unix/silica_metal.so, an x86_64 macOS library
+# that calls Metal, and OUTPUT_DIR/x86_64-windows/silica_metal.dll, a PE stub
 # marked as a Wine builtin DLL. Wine loads the stub with the library as its
-# unix side when OUTPUT_DIR is on WINEDLLPATH. WinMac loads the stub by its
-# full path (WINMAC_METAL_DLL) or from beside winmac.exe; Wine then loads
+# unix side when OUTPUT_DIR is on WINEDLLPATH. Silica loads the stub by its
+# full path (SILICA_METAL_DLL) or from beside silica.exe; Wine then loads
 # the WINEDLLPATH copy and binds the library to it.
 #
 # WINDOWS_CC is the llvm-mingw clang for x86_64-w64-mingw32. The sources are
 # kept here because the repository's asset policy allows shell scripts but
-# not C or Objective-C files. The library is x86_64 because winmac.exe runs
+# not C or Objective-C files. The library is x86_64 because silica.exe runs
 # under Rosetta: one process, one architecture. macOS 15 is the floor: the
 # backend keeps all its memory resident through one MTLResidencySet.
 set -e
 out="$1"
 cc="$2"
 [ -n "$out" ] && [ -n "$cc" ] || { echo "usage: $0 OUTPUT_DIR WINDOWS_CC" >&2; exit 2; }
-# Native DualSense (WINMAC_DUALSENSE=1, from sahib453/WinMac v0.1.8 and after): one DualSense read through
+# Native DualSense (SILICA_DUALSENSE=1, from the original project v0.1.8 and after): one DualSense read through
 # Apple's GameController, entry 27 (tools/metal/bridge/dualsense.m). Bluetooth feedback only: the wired pad's
 # USB haptics, speaker and volume guard of upstream are not built (WM_USB_AUDIO_TRIAL unset).
 bridge="$(dirname "$0")/../metal/bridge"
@@ -28,42 +28,42 @@ if [ "${3:-}" = --test-dualsense ]; then
     [ "$out" = target/metal-dualsense-test ] || exit 2
     controller="$bridge/test-dualsense-wine.m"
 fi
-# WINMAC_BRIDGE_ARCH=arm64 (tools/macos/repro-native.sh under native ARM64 Wine, from sahib453/WinMac 38b4462):
+# SILICA_BRIDGE_ARCH=arm64 (tools/macos/repro-native.sh under native ARM64 Wine, from the original project 38b4462):
 # an arm64 library in aarch64-unix and, with an arm64ec WINDOWS_CC, the PE stub in aarch64-windows.
-bridge_arch="${WINMAC_BRIDGE_ARCH:-x86_64}"
+bridge_arch="${SILICA_BRIDGE_ARCH:-x86_64}"
 case "$bridge_arch" in
     arm64|aarch64) clang_arch=arm64; unix_dir=aarch64-unix; win_dir=aarch64-windows ;;
     x86_64) clang_arch=x86_64; unix_dir=x86_64-unix; win_dir=x86_64-windows ;;
-    *) echo "unsupported WINMAC_BRIDGE_ARCH: $bridge_arch (expected x86_64 or arm64)" >&2; exit 2 ;;
+    *) echo "unsupported SILICA_BRIDGE_ARCH: $bridge_arch (expected x86_64 or arm64)" >&2; exit 2 ;;
 esac
 mkdir -p "$out/$unix_dir" "$out/$win_dir"
-so="$out/$unix_dir/winmac_metal.so"
-dll="$out/$win_dir/winmac_metal.dll"
+so="$out/$unix_dir/silica_metal.so"
+dll="$out/$win_dir/silica_metal.dll"
 # No USB volume guard beside a Bluetooth-only bridge.
 rm -f "$out/$unix_dir/dualsense-volume"
 
 # The source goes to a file: it is built twice, as this library and into the
-# native host (WINMAC_METAL_HOST=1, below).
+# native host (SILICA_METAL_HOST=1, below).
 src_dir="$out/src"
 mkdir -p "$src_dir"
-src="$src_dir/winmac_metal.m"
+src="$src_dir/silica_metal.m"
 
-# The optional native FSR 4 adapter (WINMAC_BUILD_FSR4=1, tools/macos/fsr4, from sahib453/WinMac) targets macOS 26. The
+# The optional native FSR 4 adapter (SILICA_BUILD_FSR4=1, tools/macos/fsr4, from the original project) targets macOS 26. The
 # standard build does not require that SDK, a model or the C++ runtime.
 set -- -mmacosx-version-min=15.0
-if [ "${WINMAC_BUILD_FSR4:-0}" = 1 ]; then
+if [ "${SILICA_BUILD_FSR4:-0}" = 1 ]; then
     fsr_src="$(cd "$(dirname "$0")" && pwd)/fsr4"
     fsr_dir="$out/fsr4"
     mkdir -p "$fsr_dir"
-    WINMAC_BRIDGE_ARCH="$clang_arch" sh "$fsr_src/build.sh" "${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}" "$fsr_dir/winmac_fsr4.o"
-    set -- -mmacosx-version-min=26.0 -DWINMAC_HAVE_FSR4=1 -I"$fsr_dir" -x none "$fsr_dir/winmac_fsr4.o" -lc++
+    SILICA_BRIDGE_ARCH="$clang_arch" sh "$fsr_src/build.sh" "${SILICA_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}" "$fsr_dir/silica_fsr4.o"
+    set -- -mmacosx-version-min=26.0 -DSILICA_HAVE_FSR4=1 -I"$fsr_dir" -x none "$fsr_dir/silica_fsr4.o" -lc++
 fi
 cat > "$src" <<'OBJC'
-// The unix side of WinMac's Metal backend. Wine calls these entries from
-// winmac.exe through ntdll's __wine_unix_call with one argument pointer, on
+// The unix side of Silica's Metal backend. Wine calls these entries from
+// silica.exe through ntdll's __wine_unix_call with one argument pointer, on
 // the calling thread's unix stack (1 MiB). Every argument struct holds only
 // 64-bit words and byte arrays, so Win64 and SysV lay it out alike; the Rust
-// side (crates/winmac-gpu/src/metal/bridge.rs) declares the same structs.
+// side (crates/silica-gpu/src/metal/bridge.rs) declares the same structs.
 //
 // Objects are handed to the PE side as handles: a retained pointer as a
 // 64-bit word, released by the release entry. Both halves share one address
@@ -73,21 +73,21 @@ cat > "$src" <<'OBJC'
 #include "dualsense.h"
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
-#ifdef WINMAC_HAVE_FSR4
-#include "winmac_fsr4.h"
+#ifdef SILICA_HAVE_FSR4
+#include "silica_fsr4.h"
 #endif
 #if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
-#define WINMAC_HAVE_MFX_FG 1
+#define SILICA_HAVE_MFX_FG 1
 #else
-#define WINMAC_HAVE_MFX_FG 0
+#define SILICA_HAVE_MFX_FG 0
 #endif
-// WINMAC_METAL4_CMD (sahib453/WinMac a81b4f5 and after, tools/metal/bridge/mtl4-*.h): the Metal 4 command path,
+// SILICA_METAL4_CMD (the original project a81b4f5 and after, tools/metal/bridge/mtl4-*.h): the Metal 4 command path,
 // where the SDK has it; not in the native host.
-#ifndef WINMAC_HAVE_MTL4
-#if __has_include(<Metal/MTL4Compiler.h>) && !defined(WINMAC_HOST_BUILD)
-#define WINMAC_HAVE_MTL4 1
+#ifndef SILICA_HAVE_MTL4
+#if __has_include(<Metal/MTL4Compiler.h>) && !defined(SILICA_HOST_BUILD)
+#define SILICA_HAVE_MTL4 1
 #else
-#define WINMAC_HAVE_MTL4 0
+#define SILICA_HAVE_MTL4 0
 #endif
 #endif
 #import <objc/message.h>
@@ -107,7 +107,7 @@ cat > "$src" <<'OBJC'
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
-static void mtl4_cmd_init(void); // WINMAC_METAL4_CMD (mtl4-cmd-state.h)
+static void mtl4_cmd_init(void); // SILICA_METAL4_CMD (mtl4-cmd-state.h)
 #include <errno.h>
 #include <os/os_sync_wait_on_address.h>
 #include <servers/bootstrap.h>
@@ -118,7 +118,7 @@ static void mtl4_cmd_init(void); // WINMAC_METAL4_CMD (mtl4-cmd-state.h)
 
 typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
-// #452: a present-side command buffer done more than WINMAC_MTL4_SLOW_MS after its commit is named (mtl4-cmd-state.h).
+// #452: a present-side command buffer done more than SILICA_MTL4_SLOW_MS after its commit is named (mtl4-cmd-state.h).
 static void mtl4_slow_note(const char *where, u64 commit_ns, double ks, double ke, double gs, double ge);
 
 // Raised whenever an entry, an argument struct or a stream command changes.
@@ -131,18 +131,18 @@ static id<MTLSharedEvent> event;
 // encoder waits for this fence when it starts and updates it when it ends,
 // which keeps all work on the queue in order (to be relaxed later).
 static id<MTLFence> fence;
-// WINMAC_METAL_TBDR=1 (after macncheese's TBDR pipelining): a render pass updates this fence in
+// SILICA_METAL_TBDR=1 (after macncheese's TBDR pipelining): a render pass updates this fence in
 // place of `fence`, and the next render pass, with no barrier of the title's between them, waits
 // for it only before its fragment stage, so its vertex work overlaps the pass before. Any other
 // encoder waits for it fully, and a submission folds it back into `fence` before it ends.
 static id<MTLFence> rfence;
-// WINMAC_METAL_PRESENT_DETACH=1 (off unless set): what draws into a drawable (the present and the frame made in
+// SILICA_METAL_PRESENT_DETACH=1 (off unless set): what draws into a drawable (the present and the frame made in
 // between) updates `pfence`, not `fence`, so the next frame's work does not wait for it, and through it for the
 // display to give the drawable back. What those passes read of the title's (its output plane, the UI overlay) is
 // copied first into textures of the bridge's own, which the next copy overwrites only after `pfence`.
 static id<MTLFence> pfence;
 static id<MTLTexture> pd_overlay, pd_plane;
-// WINMAC_METAL_PRESENT_QUEUE=1 (with PRESENT_DETACH): the drawable passes go on a queue of their own, so a
+// SILICA_METAL_PRESENT_QUEUE=1 (with PRESENT_DETACH): the drawable passes go on a queue of their own, so a
 // command buffer that waits there for the display does not hold up the next frame's on `queue`. `pevent` says
 // the copies for them are done (on `queue`), `pdone` that they read them (on `pqueue`).
 static id<MTLCommandQueue> pqueue;
@@ -152,9 +152,9 @@ static int present_queue_on(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("WINMAC_METAL_PRESENT_QUEUE");
+        const char *e = getenv("SILICA_METAL_PRESENT_QUEUE");
         on = e && strcmp(e, "0") != 0;
-        if (on) fprintf(stderr, "winmac_metal: WINMAC_METAL_PRESENT_QUEUE=1: drawable passes on a queue of their own\n");
+        if (on) fprintf(stderr, "silica_metal: SILICA_METAL_PRESENT_QUEUE=1: drawable passes on a queue of their own\n");
     }
     return on;
 }
@@ -162,16 +162,16 @@ static int present_detach(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("WINMAC_METAL_PRESENT_DETACH");
+        const char *e = getenv("SILICA_METAL_PRESENT_DETACH");
         on = e && strcmp(e, "0") != 0;
-        if (on) fprintf(stderr, "winmac_metal: WINMAC_METAL_PRESENT_DETACH=1: the next frame does not wait for the drawable passes\n");
+        if (on) fprintf(stderr, "silica_metal: SILICA_METAL_PRESENT_DETACH=1: the next frame does not wait for the drawable passes\n");
     }
     return on;
 }
-// WINMAC_METALFX_FG: MetalFX frame interpolation is on and this Mac has it.
+// SILICA_METALFX_FG: MetalFX frame interpolation is on and this Mac has it.
 static int mfx_fg_enabled;
-#ifdef WINMAC_HAVE_FSR4
-// WINMAC_FSR4=1 or 412 (in a bridge built with WINMAC_BUILD_FSR4=1, sahib453/WinMac): FSR 4.1.2 INT8 Lite upscales in
+#ifdef SILICA_HAVE_FSR4
+// SILICA_FSR4=1 or 412 (in a bridge built with SILICA_BUILD_FSR4=1, the original project): FSR 4.1.2 INT8 Lite upscales in
 // MetalFX temporal's place, from the same color, depth, motion and jitter (tools/macos/fsr4/README.md). A frame the
 // adapter refuses goes to MetalFX temporal as before.
 static _Atomic int fsr4_failed;
@@ -181,7 +181,7 @@ static int fsr4_requested(void)
     static dispatch_once_t once;
     static int wanted;
     dispatch_once(&once, ^{
-        const char *e = getenv("WINMAC_FSR4");
+        const char *e = getenv("SILICA_FSR4");
         wanted = e && (!strcmp(e, "1") || !strcmp(e, "412"));
     });
     return wanted;
@@ -196,10 +196,10 @@ static NSString *archive_path;
 static NSMutableDictionary<NSString *, NSArray *> *ir_cache;
 static os_unfair_lock ir_cache_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLBinaryArchive> binary_archive;
-// WINMAC_METAL_ARCHIVE_SPLIT (on unless 0): one archive per pipeline kind (compute, render, mesh, mesh2), each in a
+// SILICA_METAL_ARCHIVE_SPLIT (on unless 0): one archive per pipeline kind (compute, render, mesh, mesh2), each in a
 // file of its own. The single archive's first save at loading failed in every run ("expecting 'fragment' stage in
 // pipeline no. N") and every pipeline added before it was gone from the archive after it: the next start found
-// none of the 1,468 compute pipelines and recompiled about 4,500 pipelines (19 Dec; WINMAC_METAL_ARCHIVE_PROBE).
+// none of the 1,468 compute pipelines and recompiled about 4,500 pipelines (19 Dec; SILICA_METAL_ARCHIVE_PROBE).
 // Split, a kind whose save fails loses only its own. `binary_archive` is then the compute kind's.
 static id<MTLBinaryArchive> kind_archives[4];
 static NSString *kind_paths[4];
@@ -207,7 +207,7 @@ static const char *const kind_archive_names[4] = { "compute", "render", "mesh", 
 static int archive_split_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("WINMAC_METAL_ARCHIVE_SPLIT"); on = !(e && strcmp(e, "0") == 0); }
+    if (on < 0) { const char *e = getenv("SILICA_METAL_ARCHIVE_SPLIT"); on = !(e && strcmp(e, "0") == 0); }
     return on;
 }
 // The archive pipelines of kind `k` (0 compute, 1 render, 2 mesh, 3 mesh2) are looked up in and added to.
@@ -215,11 +215,11 @@ static id<MTLBinaryArchive> archive_for(int k)
 {
     return archive_split_on() && kind_archives[k] ? kind_archives[k] : binary_archive;
 }
-// Shards (23 Dec, as sahib453/WinMac's): an archive made from a file and saved again keeps only the pipelines added
-// in this process, so every run's save wiped what earlier runs (and the WINMAC_PREWARM pre-build) had kept: mesh
+// Shards (23 Dec, as the original project's): an archive made from a file and saved again keeps only the pipelines added
+// in this process, so every run's save wiped what earlier runs (and the SILICA_PREWARM pre-build) had kept: mesh
 // 537 MB -> 2.8 MB, render 72 MB -> 1.1 MB after one game. Now the files of earlier runs are only read; a run adds
 // to an empty archive of its own, saved as a new file beside them, and pipelines are looked up in all of them.
-// WINMAC_METAL_ARCHIVE_SHARDS (16) files a kind keeps, the newest; older ones are deleted at loading.
+// SILICA_METAL_ARCHIVE_SHARDS (16) files a kind keeps, the newest; older ones are deleted at loading.
 static NSArray<id<MTLBinaryArchive>> *kind_lookup[4];
 static NSArray<id<MTLBinaryArchive>> *archives_for(int k)
 {
@@ -229,7 +229,7 @@ static NSArray<id<MTLBinaryArchive>> *archives_for(int k)
 static int archive_shards(void)
 {
     static int n = 0;
-    if (!n) { const char *e = getenv("WINMAC_METAL_ARCHIVE_SHARDS"); n = e && atoi(e) > 0 ? atoi(e) : 16; }
+    if (!n) { const char *e = getenv("SILICA_METAL_ARCHIVE_SHARDS"); n = e && atoi(e) > 0 ? atoi(e) : 16; }
     return n;
 }
 static pthread_rwlock_t archive_lock = PTHREAD_RWLOCK_INITIALIZER;
@@ -241,10 +241,10 @@ static void archive_add_result(BOOL ok, NSError *err)
 {
     if (ok) { atomic_fetch_add(&archive_added, 1); return; }
     if (atomic_fetch_add(&archive_add_errors, 1) < 5)
-        fprintf(stderr, "winmac_metal: binary archive refused a pipeline: %s\n", err.localizedDescription.UTF8String ?: "?");
+        fprintf(stderr, "silica_metal: binary archive refused a pipeline: %s\n", err.localizedDescription.UTF8String ?: "?");
 }
 // A pipeline with no colour target: Metal drops a fragment program that writes nothing, and the archive then fails
-// to serialize at all ("expecting 'fragment' stage in pipeline no. N", seen 23 Dec with WINMAC_METAL_ARCHIVE_PROBE:
+// to serialize at all ("expecting 'fragment' stage in pipeline no. N", seen 23 Dec with SILICA_METAL_ARCHIVE_PROBE:
 // the pipeline named was a depth-only one), so none of the run's adds are kept. Such pipelines are not added.
 static int archive_keeps_fragment(MTLRenderPipelineColorAttachmentDescriptorArray *colors)
 {
@@ -252,14 +252,14 @@ static int archive_keeps_fragment(MTLRenderPipelineColorAttachmentDescriptorArra
         if (colors[c].pixelFormat != MTLPixelFormatInvalid) return 1;
     return 0;
 }
-// WINMAC_METAL_ARCHIVE_PROBE=1 (log only): right after a pipeline is added to the archive, the same descriptor is looked
+// SILICA_METAL_ARCHIVE_PROBE=1 (log only): right after a pipeline is added to the archive, the same descriptor is looked
 // up in it again (MTLPipelineOptionFailOnBinaryArchiveMiss), per kind. Found again: the add works, and a miss at the
 // next start means what the descriptor names changed between runs. Not found again: the archive does not keep this
 // kind of pipeline at all. The save line carries the counts. Every start finds about 950 of 5,500 pipelines though
 // each run adds about 4,000 (19 Dec), and compute pipelines are almost never found (DIRECT_BACKEND_PLAN.md).
 static _Atomic u64 probe_found[4], probe_lost[4], probe_noted;
 static int archive_probe_on(void);
-// WINMAC_METAL_ARCHIVE_PROBE: what each render pipeline added this run was, in the order added, for a save that
+// SILICA_METAL_ARCHIVE_PROBE: what each render pipeline added this run was, in the order added, for a save that
 // names a pipeline by its number.
 static NSMutableArray<NSString *> *probe_render_adds;
 // The IR cache keys of the last two programs this thread converted (a render pipeline's vertex and fragment).
@@ -268,19 +268,19 @@ static __thread char probe_key_prev[64], probe_key_last[64];
 // describes it, without addresses, to compare two starts.
 static void probe_note_miss(const char *kind, id desc, int two)
 {
-    if (!archive_probe_on() || (getenv("WINMAC_METAL_ARCHIVE_PROBE")[0] != '2' && atomic_fetch_add(&probe_noted, 1) >= 12)) return;
+    if (!archive_probe_on() || (getenv("SILICA_METAL_ARCHIVE_PROBE")[0] != '2' && atomic_fetch_add(&probe_noted, 1) >= 12)) return;
     NSString *text = [[desc description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
     NSRegularExpression *hex = [NSRegularExpression regularExpressionWithPattern:@"0x[0-9a-fA-F]+" options:0 error:nil];
     text = [hex stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0, text.length) withTemplate:@"0x"];
     text = [[NSRegularExpression regularExpressionWithPattern:@"\\s+" options:0 error:nil]
         stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0, text.length) withTemplate:@" "];
-    fprintf(stderr, "winmac_metal: archive probe miss %s keys %s %s | %s\n", kind, two ? probe_key_prev : "-",
+    fprintf(stderr, "silica_metal: archive probe miss %s keys %s %s | %s\n", kind, two ? probe_key_prev : "-",
             probe_key_last, text.UTF8String);
 }
 static int archive_probe_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("WINMAC_METAL_ARCHIVE_PROBE"); on = e && strcmp(e, "0") != 0; }
+    if (on < 0) { const char *e = getenv("SILICA_METAL_ARCHIVE_PROBE"); on = e && strcmp(e, "0") != 0; }
     return on;
 }
 // Called with archive_lock held for writing, after an add: `look` is an expression that makes the pipeline from the
@@ -303,9 +303,9 @@ static void init_cache(void)
 {
     for (gpu_family = 1010; gpu_family > 1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
     ir_cache = [NSMutableDictionary new];
-    if (getenv("WINMAC_METAL_NO_CACHE")) return;
-    const char *raw = getenv("WINMAC_METAL_CACHE");
-    if (!raw || !raw[0]) raw = getenv("WINMAC_CACHE_DIR");
+    if (getenv("SILICA_METAL_NO_CACHE")) return;
+    const char *raw = getenv("SILICA_METAL_CACHE");
+    if (!raw || !raw[0]) raw = getenv("SILICA_CACHE_DIR");
     if (!raw || !raw[0]) return;
     // Convert Wine Z:\... paths to POSIX /...
     char buf[1024];
@@ -325,7 +325,7 @@ static void init_cache(void)
         archive_path = nil;
         return;
     }
-    archive_save_queue = dispatch_queue_create("winmac.metal.archive_save", DISPATCH_QUEUE_SERIAL);
+    archive_save_queue = dispatch_queue_create("silica.metal.archive_save", DISPATCH_QUEUE_SERIAL);
     if (archive_split_on()) {
         NSFileManager *fm = [NSFileManager defaultManager];
         NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:root error:nil] ?: @[];
@@ -356,18 +356,18 @@ static void init_cache(void)
                 NSError *le = nil;
                 id<MTLBinaryArchive> one = [device newBinaryArchiveWithDescriptor:kd error:&le];
                 if (one) { [loaded addObject:one]; bytes += [fm attributesOfItemAtPath:files[i] error:nil].fileSize; }
-                else fprintf(stderr, "winmac_metal: binary archive %s left out (%s)\n", files[i].lastPathComponent.UTF8String,
+                else fprintf(stderr, "silica_metal: binary archive %s left out (%s)\n", files[i].lastPathComponent.UTF8String,
                              le.localizedDescription.UTF8String ?: "?");
             }
             kind_archives[k] = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
             kind_paths[k] = [root stringByAppendingPathComponent:[NSString stringWithFormat:@"pipelines-%s-%@-%d.metallib",
                                                                    kind_archive_names[k], now, (int)getpid()]];
             kind_lookup[k] = kind_archives[k] ? [loaded arrayByAddingObject:kind_archives[k]] : loaded;
-            fprintf(stderr, "winmac_metal: binary archive %s: %lu files of earlier runs read (%.0f MB)\n", kind_archive_names[k],
+            fprintf(stderr, "silica_metal: binary archive %s: %lu files of earlier runs read (%.0f MB)\n", kind_archive_names[k],
                     (unsigned long)loaded.count, bytes / 1048576.0);
         }
         binary_archive = kind_archives[0];
-        fprintf(stderr, "winmac_metal: binary archives by kind in %s (WINMAC_METAL_ARCHIVE_SPLIT)\n", root.UTF8String);
+        fprintf(stderr, "silica_metal: binary archives by kind in %s (SILICA_METAL_ARCHIVE_SPLIT)\n", root.UTF8String);
         premake_temporal_scaler();
         return;
     }
@@ -375,9 +375,9 @@ static void init_cache(void)
     if ([[NSFileManager defaultManager] fileExistsAtPath:archive_path]) {
         bd.url = [NSURL fileURLWithPath:archive_path];
         binary_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
-        if (binary_archive) fprintf(stderr, "winmac_metal: binary archive loaded from %s\n", archive_path.UTF8String);
+        if (binary_archive) fprintf(stderr, "silica_metal: binary archive loaded from %s\n", archive_path.UTF8String);
         if (!binary_archive) {
-            fprintf(stderr, "winmac_metal: binary archive reload failed (%s), starting fresh\n",
+            fprintf(stderr, "silica_metal: binary archive reload failed (%s), starting fresh\n",
                     err.localizedDescription.UTF8String ?: "?");
             bd.url = nil;
             binary_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
@@ -391,11 +391,11 @@ static void init_cache(void)
 // The per-kind lines of an archive save.
 static void say_archive_kinds(void)
 {
-    fprintf(stderr, "winmac_metal: binary archive by kind (found/made): compute %llu/%llu, render %llu/%llu, mesh %llu/%llu, mesh2 %llu/%llu\n",
+    fprintf(stderr, "silica_metal: binary archive by kind (found/made): compute %llu/%llu, render %llu/%llu, mesh %llu/%llu, mesh2 %llu/%llu\n",
             (unsigned long long)kind_hits[0], (unsigned long long)kind_misses[0], (unsigned long long)kind_hits[1], (unsigned long long)kind_misses[1],
             (unsigned long long)kind_hits[2], (unsigned long long)kind_misses[2], (unsigned long long)kind_hits[3], (unsigned long long)kind_misses[3]);
     if (archive_probe_on())
-        fprintf(stderr, "winmac_metal: binary archive probe (found again right after the add/not): compute %llu/%llu, render %llu/%llu, mesh %llu/%llu, mesh2 %llu/%llu\n",
+        fprintf(stderr, "silica_metal: binary archive probe (found again right after the add/not): compute %llu/%llu, render %llu/%llu, mesh %llu/%llu, mesh2 %llu/%llu\n",
                 (unsigned long long)probe_found[0], (unsigned long long)probe_lost[0], (unsigned long long)probe_found[1], (unsigned long long)probe_lost[1],
                 (unsigned long long)probe_found[2], (unsigned long long)probe_lost[2], (unsigned long long)probe_found[3], (unsigned long long)probe_lost[3]);
 }
@@ -421,10 +421,10 @@ static void save_archive_now(void)
                 NSString *msg = ke.localizedDescription ?: @"";
                 NSRange r = [msg rangeOfString:@"pipeline no. '"];
                 long no = r.location != NSNotFound ? [[msg substringFromIndex:r.location + r.length] integerValue] : -1;
-                fprintf(stderr, "winmac_metal: archive probe: render save names pipeline %ld of %lu added this run: %s\n", no,
+                fprintf(stderr, "silica_metal: archive probe: render save names pipeline %ld of %lu added this run: %s\n", no,
                         (unsigned long)probe_render_adds.count, no >= 0 && no < (long)probe_render_adds.count ? probe_render_adds[no].UTF8String : "-");
                 for (long q = no - 1; q <= no + 1 && no >= 0; q++)
-                    if (q >= 0 && q < (long)probe_render_adds.count) fprintf(stderr, "winmac_metal: archive probe:   %ld: %s\n", q, probe_render_adds[q].UTF8String);
+                    if (q >= 0 && q < (long)probe_render_adds.count) fprintf(stderr, "silica_metal: archive probe:   %ld: %s\n", q, probe_render_adds[q].UTF8String);
             }
             // This run's own archive (shards): nothing added to it yet is not a failure.
             int nothing = !kok && [ke.localizedDescription containsString:@"Nothing to serialize"];
@@ -434,7 +434,7 @@ static void save_archive_now(void)
                           kok || nothing ? "" : ": ", kok || nothing ? "" : (ke.localizedDescription.UTF8String ?: "?"));
             if (n >= (int)sizeof said) n = sizeof said - 1;
         }
-        fprintf(stderr, "winmac_metal: binary archives %s (%s): %llu found in them, %llu made without them, %llu added, %llu refused\n",
+        fprintf(stderr, "silica_metal: binary archives %s (%s): %llu found in them, %llu made without them, %llu added, %llu refused\n",
                 all_ok ? "saved" : "saved in part", said, (unsigned long long)archive_hits, (unsigned long long)archive_misses,
                 (unsigned long long)archive_added, (unsigned long long)archive_add_errors);
         say_archive_kinds();
@@ -451,7 +451,7 @@ static void save_archive_now(void)
     } else {
         unlink(tmp.UTF8String);
     }
-    fprintf(stderr, "winmac_metal: binary archive %s: %llu found in it, %llu made without it, %llu added, %llu refused%s%s\n",
+    fprintf(stderr, "silica_metal: binary archive %s: %llu found in it, %llu made without it, %llu added, %llu refused%s%s\n",
             ok ? "saved" : "NOT saved", (unsigned long long)archive_hits, (unsigned long long)archive_misses,
             (unsigned long long)archive_added, (unsigned long long)archive_add_errors,
             ok ? "" : ": ", ok ? "" : (err.localizedDescription.UTF8String ?: "?"));
@@ -481,15 +481,15 @@ static u64 last_serial;
 // PE memory: the last serial the GPU finished, and how many command buffers
 // ended in an error.
 static _Atomic u64 *completion_word;
-// WINMAC_METAL_CPU_TIMES=1: GPU busy time and the idle gaps between one command buffer's end and the next one's start.
+// SILICA_METAL_CPU_TIMES=1: GPU busy time and the idle gaps between one command buffer's end and the next one's start.
 static os_unfair_lock gap_lock = OS_UNFAIR_LOCK_INIT;
 static double gap_last_end;
 static _Atomic u64 gap_busy_ns, gap_idle_ns, gap_big_ns, gap_big_n, gap_cbs;
-// Barriers the title asked for inside compute encoders: sent / left out (WINMAC_METAL_SERIAL_NO_BARRIER), and dispatches.
+// Barriers the title asked for inside compute encoders: sent / left out (SILICA_METAL_SERIAL_NO_BARRIER), and dispatches.
 static _Atomic u64 bar_sent, bar_skipped, disp_n;
-// Barriers the bridge sent of itself at a change of pipeline (WINMAC_METAL_SERIAL_COMPUTE=pipeline or direct).
+// Barriers the bridge sent of itself at a change of pipeline (SILICA_METAL_SERIAL_COMPUTE=pipeline or direct).
 static _Atomic u64 bar_auto;
-// WINMAC_METAL_CPU_TIMES (Metal 4 path): compute runs, the dispatches between two dispatch-to-dispatch barriers (or the
+// SILICA_METAL_CPU_TIMES (Metal 4 path): compute runs, the dispatches between two dispatch-to-dispatch barriers (or the
 // encoder's end), by length 1, 2, 3-4, 5-8, 9-16, 17-32, 33+; their dispatches; and what ended them: the title's barrier,
 // the bridge's own at a change of pipeline, a blit or structure build before the next dispatch, the encoder's end.
 static _Atomic u64 m4_runs[7], m4_run_disp[7], m4_run_end[4];
@@ -504,7 +504,7 @@ static inline void m4_run_flush(int why)
     atomic_fetch_add(&m4_run_end[why], 1);
     m4_run = 0;
 }
-// Indirect compute dispatches run from the title's own arguments (WINMAC_METAL_DIRECT_INDIRECT_COMPUTE), those run from
+// Indirect compute dispatches run from the title's own arguments (SILICA_METAL_DIRECT_INDIRECT_COMPUTE), those run from
 // clamped copies, the clamp dispatches made for them, and the encoders ended for a direct one (`=2`).
 static _Atomic u64 ind_direct, ind_clamped, ind_clamp_batches, ind_direct_splits;
 // Render passes that follow one another with nothing between: all / same targets / same targets and no clear (one pass would do).
@@ -513,7 +513,7 @@ static _Atomic u64 bp_pairs, bp_same, bp_merge, bp_bar, bp_passes;
 static _Atomic u64 bp_bar_same, bp_bar_merge;
 // Encoders made, and the blit-type commands behind the blit ones.
 static _Atomic u64 enc_compute, enc_blit, cmd_copy, cmd_fill, cmd_upload, cmd_copytex, cmd_download, cmd_clearuav;
-// WINMAC_METAL_TIMELINE=1: every 20 s the last 40 command buffers (commit, GPU start and end, completed handler) and the
+// SILICA_METAL_TIMELINE=1: every 20 s the last 40 command buffers (commit, GPU start and end, completed handler) and the
 // presents between them, in ms from the first commit: where a frame waits.
 // `own`: 0 for a submission of the title's; for one of the bridge's own command buffers its letter: M MetalFX
 // upscale, C the detached present's copies, I the frame made in between, P the present.
@@ -533,7 +533,7 @@ static double tl_now(void)
     return (double)mach_absolute_time() * base.numer / base.denom / 1e9;
 }
 static u64 now_ns(void);
-// WINMAC_METAL_PASS_STATS=1: what the title's render passes move through memory, summed and printed every 5 s
+// SILICA_METAL_PASS_STATS=1: what the title's render passes move through memory, summed and printed every 5 s
 // per presented frame: bytes loaded (load action Load) and stored (Store) by colour and depth/stencil attachments,
 // clears, the bytes a pass loads that the pass right before it stored with no compute or blit encoder between
 // (two passes the GPU could keep in tile memory as one), and passes with no draw. Sizes are estimated from each
@@ -541,17 +541,17 @@ static u64 now_ns(void);
 static int pa_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("WINMAC_METAL_PASS_STATS"); on = e && strcmp(e, "0") != 0; }
+    if (on < 0) { const char *e = getenv("SILICA_METAL_PASS_STATS"); on = e && strcmp(e, "0") != 0; }
     return on;
 }
-// WINMAC_METAL_DRAW_STATS=1 (off unless set): the title's draws counted by render pass size, kind (direct mesh,
+// SILICA_METAL_DRAW_STATS=1 (off unless set): the title's draws counted by render pass size, kind (direct mesh,
 // indirect mesh plain or emulated, indirect draw) and the object and mesh threadgroup sizes they launch with; the 24
 // biggest rows every 5 s, per second: draws, indirect records, direct mesh groups. For seeing whether the geometry
 // passes are made of many tiny draws.
 static int ds_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("WINMAC_METAL_DRAW_STATS"); on = e && strcmp(e, "0") != 0; }
+    if (on < 0) { const char *e = getenv("SILICA_METAL_DRAW_STATS"); on = e && strcmp(e, "0") != 0; }
     return on;
 }
 struct ds_row { uint32_t w, h, kind, ox, mx, my, mz; u64 draws, records, groups, runs; };
@@ -577,13 +577,13 @@ static void ds_note(u64 w, u64 h, int kind, u64 ox, u64 mx, u64 my, u64 mz, u64 
     if (now - ds_last >= 5000000000ull) {
         double s = (now - ds_last) / 1e9;
         static const char *const kn[] = { "?", "mesh", "ind-mesh", "ind-emul", "ind-draw" };
-        fprintf(stderr, "winmac_metal: draw stats (%.1f s, per second): pass kind object-threads mesh-threads draws records groups runs\n", s);
+        fprintf(stderr, "silica_metal: draw stats (%.1f s, per second): pass kind object-threads mesh-threads draws records groups runs\n", s);
         for (int r = 0; r < 24; r++) {
             int best = -1;
             for (int q = 0; q < ds_n; q++) if (ds_rows[q].draws && (best < 0 || ds_rows[q].draws > ds_rows[best].draws)) best = q;
             if (best < 0) break;
             struct ds_row *b = &ds_rows[best];
-            fprintf(stderr, "winmac_metal: draw stats  %ux%u %s %u %ux%ux%u %.0f %.0f %.0f %.0f\n", b->w, b->h, kn[b->kind < 5 ? b->kind : 0],
+            fprintf(stderr, "silica_metal: draw stats  %ux%u %s %u %ux%ux%u %.0f %.0f %.0f %.0f\n", b->w, b->h, kn[b->kind < 5 ? b->kind : 0],
                     b->ox, b->mx, b->my, b->mz, b->draws / s, b->records / s, b->groups / s, b->runs / s);
             b->draws = 0;
         }
@@ -613,10 +613,10 @@ static void pa_report(void)
     if (!pa_since) { pa_since = now; return; }
     if (now - pa_since < 5000000000ull) return;
     double f = pa_presents ? (double)pa_presents : 1, mb = 1048576.0;
-    fprintf(stderr, "winmac_metal: pass stats (5 s, per frame): %.0f passes (%.0f empty) | colour load %.0f MB store %.0f MB clears %.1f | depth/stencil load %.0f MB store %.0f MB clears %.1f | store->load next pass %.0f MB in %.1f pairs | frames %llu\n",
+    fprintf(stderr, "silica_metal: pass stats (5 s, per frame): %.0f passes (%.0f empty) | colour load %.0f MB store %.0f MB clears %.1f | depth/stencil load %.0f MB store %.0f MB clears %.1f | store->load next pass %.0f MB in %.1f pairs | frames %llu\n",
             pa_passes / f, pa_empty / f, pa_col_load / f / mb, pa_col_store / f / mb, pa_col_clear / f, pa_ds_load / f / mb, pa_ds_store / f / mb, pa_ds_clear / f,
             pa_roundtrip / f / mb, pa_roundtrip_n / f, pa_presents);
-    fprintf(stderr, "winmac_metal: pass stats empty (per frame): %.1f clear only, %.1f load only (%.0f MB loaded+stored), %.1f other; all empty %.0f MB\n",
+    fprintf(stderr, "silica_metal: pass stats empty (per frame): %.1f clear only, %.1f load only (%.0f MB loaded+stored), %.1f other; all empty %.0f MB\n",
             pa_empty_clear / f, pa_empty_load / f, pa_empty_load_bytes / f / mb, pa_empty_other / f, pa_empty_bytes / f / mb);
     pa_empty_clear = pa_empty_load = pa_empty_other = pa_empty_bytes = pa_empty_load_bytes = 0;
     pa_passes = pa_empty = pa_col_load = pa_col_store = pa_col_clear = pa_ds_load = pa_ds_store = pa_ds_clear = pa_roundtrip = pa_roundtrip_n = pa_presents = 0;
@@ -627,7 +627,7 @@ static void qt_note(u64 slot, double gs, double ge);
 static int tl_on(void)
 {
     static int on = -1;
-    if (on < 0) on = getenv("WINMAC_METAL_TIMELINE") != NULL;
+    if (on < 0) on = getenv("SILICA_METAL_TIMELINE") != NULL;
     return on;
 }
 static void tl_dump(void)
@@ -639,17 +639,17 @@ static void tl_dump(void)
         double prev = i ? tl_ring[(first + i - 1) % 64].commit : t0 - 1;
         for (unsigned k = 0; k < 32 && k < tl_phead; k++) {
             double pt = tl_pres[k];
-            if (pt > prev && pt <= e->commit) fprintf(stderr, "winmac_metal: timeline PRESENT +%.2f\n", (pt - t0) * 1e3);
+            if (pt > prev && pt <= e->commit) fprintf(stderr, "silica_metal: timeline PRESENT +%.2f\n", (pt - t0) * 1e3);
         }
         if (e->own)
-            fprintf(stderr, "winmac_metal: timeline own %c commit +%.2f gpu +%.2f..+%.2f (%.2f ms) handler +%.2f\n", e->own,
+            fprintf(stderr, "silica_metal: timeline own %c commit +%.2f gpu +%.2f..+%.2f (%.2f ms) handler +%.2f\n", e->own,
                     (e->commit - t0) * 1e3, (e->gs - t0) * 1e3, (e->ge - t0) * 1e3, (e->ge - e->gs) * 1e3, (e->hdl - t0) * 1e3);
         else
-        fprintf(stderr, "winmac_metal: timeline s%llu commit +%.2f gpu +%.2f..+%.2f (%.2f ms) handler +%.2f | %u compute enc %u dispatches, %u passes %u draws\n", e->serial,
+        fprintf(stderr, "silica_metal: timeline s%llu commit +%.2f gpu +%.2f..+%.2f (%.2f ms) handler +%.2f | %u compute enc %u dispatches, %u passes %u draws\n", e->serial,
                 (e->commit - t0) * 1e3, (e->gs - t0) * 1e3, (e->ge - t0) * 1e3, (e->ge - e->gs) * 1e3, (e->hdl - t0) * 1e3, e->ne_c, e->nd, e->ne_r, e->ndraw);
     }
 }
-// WINMAC_METAL_TIMELINE: one of the bridge's own command buffers on the timeline too (`own` its letter), called
+// SILICA_METAL_TIMELINE: one of the bridge's own command buffers on the timeline too (`own` its letter), called
 // just before it is committed.
 static void tl_own(id<MTLCommandBuffer> cb, char own)
 {
@@ -693,13 +693,13 @@ static u64 now_ns(void)
 }
 
 #define SAY(field, ...) snprintf(field, sizeof(field), __VA_ARGS__)
-// Handles the native host made carry HOST_TAG (WINMAC_METAL_HOST=1): the
+// Handles the native host made carry HOST_TAG (SILICA_METAL_HOST=1): the
 // library routes calls on them to the host, and a host object reaching code
 // that runs in the library reads as nil there instead of a stray pointer.
 // Bit 59: no pointer has it, and the Rust side's own tags are bits 61-63.
 #define HOST_TAG (1ull << 59)
 #define IS_HOST_HANDLE(handle) (((u64)(handle) & HOST_TAG) != 0)
-#ifdef WINMAC_HOST_BUILD
+#ifdef SILICA_HOST_BUILD
 // Here an untagged handle is the library's, so nil.
 static inline void *obj_ptr(u64 h) { return (void *)(uintptr_t)(IS_HOST_HANDLE(h) ? h & ~HOST_TAG : 0); }
 static u64 hand_out(id object)
@@ -708,7 +708,7 @@ static u64 hand_out(id object)
     return h ? h | HOST_TAG : 0;
 }
 // A forwarded call's PE range (wrap's memory, texture_region's and panel's
-// bytes, structure's descriptions), mapped here by winmac_host_run: where
+// bytes, structure's descriptions), mapped here by silica_host_run: where
 // the entry reads it instead of the PE address. An entry that keeps the
 // mapping past the call (wrap) sets host_in_kept. make_buffer leaves the
 // memory entry of its buffer in host_out for the library to map. Per lane
@@ -753,7 +753,7 @@ static double pool_gib(NSMutableArray<id<MTLHeap>> *pool, int *n, double *used)
 }
 
 // GPU memory and residency summary, reported on GPU errors and refused wraps.
-// The alias pool's placement heaps alive now and their bytes (entry 21; WINMAC_METAL_ALIAS_SHARE).
+// The alias pool's placement heaps alive now and their bytes (entry 21; SILICA_METAL_ALIAS_SHARE).
 static _Atomic long long placed_heaps, placed_heap_bytes;
 static id<MTLBuffer> rt_diag_buf;
 static void say_memory(const char *when)
@@ -766,41 +766,41 @@ static void say_memory(const char *when)
     os_unfair_lock_lock(&buf_heap_lock);
     gb = pool_gib(buf_heaps, &nb, &ub);
     os_unfair_lock_unlock(&buf_heap_lock);
-    fprintf(stderr, "winmac_metal: by kind: wraps %.2f GiB, buffers %.2f GiB, textures %.2f GiB, tex heaps %d (%.2f GiB, %.2f used), rt heaps %d (%.2f GiB, %.2f used), buf heaps %d (%.2f GiB, %.2f used)\n",
+    fprintf(stderr, "silica_metal: by kind: wraps %.2f GiB, buffers %.2f GiB, textures %.2f GiB, tex heaps %d (%.2f GiB, %.2f used), rt heaps %d (%.2f GiB, %.2f used), buf heaps %d (%.2f GiB, %.2f used)\n",
             mem_wrap / 1073741824.0, mem_buf / 1073741824.0, mem_tex / 1073741824.0, nt, gt, ut, nr, gr, ur, nb, gb, ub);
     if (atomic_load(&placed_heaps))
-        fprintf(stderr, "winmac_metal: alias pool heaps %lld (%.2f GiB)\n", atomic_load(&placed_heaps), atomic_load(&placed_heap_bytes) / 1073741824.0);
+        fprintf(stderr, "silica_metal: alias pool heaps %lld (%.2f GiB)\n", atomic_load(&placed_heaps), atomic_load(&placed_heap_bytes) / 1073741824.0);
     os_unfair_lock_lock(&residency_lock);
     u64 resident = residency.allocatedSize, count = residency.allocationCount;
     os_unfair_lock_unlock(&residency_lock);
-    fprintf(stderr, "winmac_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set; residency set %.1f GiB in %llu allocations\n",
+    fprintf(stderr, "silica_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set; residency set %.1f GiB in %llu allocations\n",
             when, device.currentAllocatedSize / 1073741824.0, device.recommendedMaxWorkingSetSize / 1073741824.0,
             resident / 1073741824.0, count);
     if (rt_diag_buf) {
         const uint32_t *rd = (const uint32_t *)rt_diag_buf.contents;
         if (rd[0] || rd[1] || rd[2] || rd[3] || rd[4] || rd[5]) {
-            fprintf(stderr, "winmac_metal: rt sanitize (total): plain16_oob=%u plain32_oob=%u bad_quant=%u packed_oob=%u bad_float3=%u bad_tri_inf_huge=%u\n",
+            fprintf(stderr, "silica_metal: rt sanitize (total): plain16_oob=%u plain32_oob=%u bad_quant=%u packed_oob=%u bad_float3=%u bad_tri_inf_huge=%u\n",
                     rd[0], rd[1], rd[2], rd[3], rd[4], rd[5]);
         }
     }
 }
 
-// WINMAC_METAL_CPU_TIMES=1: time spent waiting for the residency lock and adding in make_resident, and committing the set in submit.
+// SILICA_METAL_CPU_TIMES=1: time spent waiting for the residency lock and adding in make_resident, and committing the set in submit.
 static _Atomic u64 rs_ns[4], rs_n[4];
 static int rs_on(void)
 {
     static int on = -1;
-    if (on < 0) on = getenv("WINMAC_METAL_CPU_TIMES") != NULL;
+    if (on < 0) on = getenv("SILICA_METAL_CPU_TIMES") != NULL;
     return on;
 }
-// WINMAC_METAL_ASYNC_RESIDENCY=1: new allocations are committed to the residency set by a background thread about 2 ms after
+// SILICA_METAL_ASYNC_RESIDENCY=1: new allocations are committed to the residency set by a background thread about 2 ms after
 // they were added (several adds share one commit), so submit usually finds the set committed. A commit costs per added
 // allocation (about 0.35 ms for wrapped memory in the 160-185 s scene change of the boat run) and ran on the submit
 // thread with the residency lock held. Off by default.
-// WINMAC_METAL_RESIDENCY_QUEUE=1: threads that add or remove an allocation put it on a pending list under a lock of
+// SILICA_METAL_RESIDENCY_QUEUE=1: threads that add or remove an allocation put it on a pending list under a lock of
 // its own instead of taking the residency lock, which a commit holds for as long as it runs. In the city streaming
 // bursts of a 24 GB M5 Pro, commits held it 775 ms in 5 s and the threads mapping new title memory waited 692 ms on
-// it (46 ms in smooth windows). Whoever commits (submit, or the worker with WINMAC_METAL_ASYNC_RESIDENCY=1) moves
+// it (46 ms in smooth windows). Whoever commits (submit, or the worker with SILICA_METAL_ASYNC_RESIDENCY=1) moves
 // the pending changes into the set first, with the residency lock held, so a submission still finds every allocation
 // added before it. An allocation removed before its add was moved is simply dropped from the list. Off by default.
 static os_unfair_lock pend_lock = OS_UNFAIR_LOCK_INIT;
@@ -809,23 +809,23 @@ static NSMutableArray *pend_remove;
 static int res_queue_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("WINMAC_METAL_RESIDENCY_QUEUE"); on = e && strcmp(e, "1") == 0; }
+    if (on < 0) { const char *e = getenv("SILICA_METAL_RESIDENCY_QUEUE"); on = e && strcmp(e, "1") == 0; }
     return on;
 }
-// WINMAC_METAL_HITCH_MS set: what the commit that follows a drain takes in (allocations added, their bytes,
+// SILICA_METAL_HITCH_MS set: what the commit that follows a drain takes in (allocations added, their bytes,
 // allocations removed), for the line a commit of 20 ms or more writes (commit_took).
 static unsigned long drained_adds, drained_removes; static unsigned long long drained_bytes;
-// With WINMAC_METAL_COMMIT_LOG=1 too: the submissions the GPU has not finished, and when the last was handed over and
+// With SILICA_METAL_COMMIT_LOG=1 too: the submissions the GPU has not finished, and when the last was handed over and
 // the last finished, as a commit begins (whether the long commits are the ones that meet GPU work).
 static _Atomic int cb_inflight; static _Atomic u64 cb_last_commit_ns, cb_last_done_ns;
 static int began_inflight; static u64 began_since_commit, began_since_done;
 static int commit_lines_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("WINMAC_METAL_HITCH_MS"); on = e && atoi(e) > 0; }
+    if (on < 0) { const char *e = getenv("SILICA_METAL_HITCH_MS"); on = e && atoi(e) > 0; }
     return on;
 }
-// WINMAC_METAL_RESIDENCY_KEEP=1: the set is asked to be resident again after each commit, and with a number of
+// SILICA_METAL_RESIDENCY_KEEP=1: the set is asked to be resident again after each commit, and with a number of
 // milliseconds above 1 also by a thread of its own that often. The one request at init was made of an empty set.
 // macOS's GPU driver has a collector of wired memory (sysctl iogpu.disable_wired_collector, iogpu.wired_lwm_mb): above
 // its low water mark each submission's prepare tries to free wired memory (the kernel log's "FAILED To Free" lines,
@@ -834,17 +834,17 @@ static int commit_lines_on(void)
 static int keep_ms(void)
 {
     static int ms = -1;
-    if (ms < 0) { const char *e = getenv("WINMAC_METAL_RESIDENCY_KEEP"); ms = e ? atoi(e) : 0; if (ms < 0) ms = 0; }
+    if (ms < 0) { const char *e = getenv("SILICA_METAL_RESIDENCY_KEEP"); ms = e ? atoi(e) : 0; if (ms < 0) ms = 0; }
     return ms;
 }
-// WINMAC_METAL_RESIDENCY_DETACH=1: the set is not attached to the queue; it is asked to be resident after each of
+// SILICA_METAL_RESIDENCY_DETACH=1: the set is not attached to the queue; it is asked to be resident after each of
 // its commits instead. The driver's prepare of a submission tries to free wired memory when what is wired plus what
 // the submission requires passes its limit (17.8 GiB on a 24 GB Mac), and with the set attached every submission
 // requires all of it, wired or not: from 8.9 GiB in the set on, that is every submission. Off by default.
 static int detach_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("WINMAC_METAL_RESIDENCY_DETACH"); on = e && strcmp(e, "0") != 0; }
+    if (on < 0) { const char *e = getenv("SILICA_METAL_RESIDENCY_DETACH"); on = e && strcmp(e, "0") != 0; }
     return on;
 }
 static _Atomic u64 keep_ns, keep_n, keep_worst;
@@ -857,12 +857,12 @@ static void keep_resident(void)
     atomic_fetch_add(&keep_ns, d); atomic_fetch_add(&keep_n, 1);
     u64 w = atomic_load(&keep_worst);
     while (d > w && !atomic_compare_exchange_weak(&keep_worst, &w, d)) {}
-    if (commit_lines_on() && d >= 20000000ull) fprintf(stderr, "winmac_metal: residency request %.0f ms\n", d / 1e6);
+    if (commit_lines_on() && d >= 20000000ull) fprintf(stderr, "silica_metal: residency request %.0f ms\n", d / 1e6);
 }
 static void *keep_worker(void *arg)
 {
     (void)arg;
-    pthread_setname_np("winmac-resident");
+    pthread_setname_np("silica-resident");
     u64 said = now_ns();
     for (;;) {
         usleep((useconds_t)keep_ms() * 1000);
@@ -874,7 +874,7 @@ static void *keep_worker(void *arg)
         if (commit_lines_on() && now_ns() - said > 5000000000ull) {
             said = now_ns();
             u64 n = atomic_exchange(&keep_n, 0), ns = atomic_exchange(&keep_ns, 0), w = atomic_exchange(&keep_worst, 0);
-            fprintf(stderr, "winmac_metal: residency requests (5 s): %llu, %.1f ms in all, longest %.1f ms\n", n, ns / 1e6, w / 1e6);
+            fprintf(stderr, "silica_metal: residency requests (5 s): %llu, %.1f ms in all, longest %.1f ms\n", n, ns / 1e6, w / 1e6);
         }
     }
     return NULL;
@@ -894,15 +894,15 @@ static void commit_took(u64 began, const char *where)
 {
     if (!commit_lines_on()) return;
     u64 ns = now_ns() - began;
-    // WINMAC_METAL_COMMIT_LOG=1: every commit, in a short form (ms, added, their KiB, removed, in the set, s or b).
+    // SILICA_METAL_COMMIT_LOG=1: every commit, in a short form (ms, added, their KiB, removed, in the set, s or b).
     static int all = -1;
-    if (all < 0) all = getenv("WINMAC_METAL_COMMIT_LOG") != NULL;
+    if (all < 0) all = getenv("SILICA_METAL_COMMIT_LOG") != NULL;
     if (all)
-        fprintf(stderr, "winmac_metal: rc %.2f %lu %llu %lu %lu %c %d %.1f %.1f %d %.2f\n", ns / 1e6, drained_adds, drained_bytes >> 10, drained_removes,
+        fprintf(stderr, "silica_metal: rc %.2f %lu %llu %lu %lu %c %d %.1f %.1f %d %.2f\n", ns / 1e6, drained_adds, drained_bytes >> 10, drained_removes,
                 (unsigned long)residency.allocationCount, where[0], began_inflight, began_since_commit / 1e6, began_since_done / 1e6,
                 atomic_load(&cb_inflight), tl_now() * 1e3);
     if (ns >= 20000000ull)
-        fprintf(stderr, "winmac_metal: residency commit %.0f ms (%s): %lu added (%.1f MiB), %lu removed, %lu in the set\n", ns / 1e6, where,
+        fprintf(stderr, "silica_metal: residency commit %.0f ms (%s): %lu added (%.1f MiB), %lu removed, %lu in the set\n", ns / 1e6, where,
                 drained_adds, drained_bytes / 1048576.0, drained_removes, (unsigned long)residency.allocationCount);
     drained_adds = drained_removes = 0; drained_bytes = 0;
 }
@@ -948,7 +948,7 @@ static _Atomic int res_pending, res_ready;
 static void *res_worker(void *arg)
 {
     (void)arg;
-    pthread_setname_np("winmac-residency");
+    pthread_setname_np("silica-residency");
     for (;;) {
         dispatch_semaphore_wait(res_sem, DISPATCH_TIME_FOREVER);
         usleep(2000);
@@ -973,7 +973,7 @@ static void *res_worker(void *arg)
 static void res_kick(void)
 {
     static int async = -1;
-    if (async < 0) { const char *e = getenv("WINMAC_METAL_ASYNC_RESIDENCY"); async = e && strcmp(e, "0") != 0; }
+    if (async < 0) { const char *e = getenv("SILICA_METAL_ASYNC_RESIDENCY"); async = e && strcmp(e, "0") != 0; }
     if (!async) return;
     if (atomic_exchange(&res_pending, 1)) return;
     static _Atomic int started;
@@ -1031,27 +1031,27 @@ static NTSTATUS init(void *p)
             a->abi = ABI;
             return 0;
         }
-        // WINMAC_METAL_NO_APP_NAP=1: a process activity for the game's process (App Nap off for it alone, not a system
+        // SILICA_METAL_NO_APP_NAP=1: a process activity for the game's process (App Nap off for it alone, not a system
         // setting): macOS logs "Set AppNap state ... cpu:Y" for wine in the runs that fall into the slow state
         // (docs/SLOW-RUNS.md). The activity lives as long as the process. play-main-mac.sh sets it for the native backend.
         static id nap_activity;
-        if (!nap_activity && getenv("WINMAC_METAL_NO_APP_NAP") && strcmp(getenv("WINMAC_METAL_NO_APP_NAP"), "0")) {
-            nap_activity = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical reason:@"WinMac frame loop"];
-            fprintf(stderr, "winmac_metal: App Nap off for this process (WINMAC_METAL_NO_APP_NAP)\n");
+        if (!nap_activity && getenv("SILICA_METAL_NO_APP_NAP") && strcmp(getenv("SILICA_METAL_NO_APP_NAP"), "0")) {
+            nap_activity = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical reason:@"Silica frame loop"];
+            fprintf(stderr, "silica_metal: App Nap off for this process (SILICA_METAL_NO_APP_NAP)\n");
         }
         if (!device) {
             device = MTLCreateSystemDefaultDevice();
             // Metal's compiler service runs only a few compilations at once
             // unless asked (from the mtl4 fork / larp-macos).
-            // WINMAC_METAL_COMPILE_FEW=1 leaves it.
-            if (!getenv("WINMAC_METAL_COMPILE_FEW")) device.shouldMaximizeConcurrentCompilation = YES;
+            // SILICA_METAL_COMPILE_FEW=1 leaves it.
+            if (!getenv("SILICA_METAL_COMPILE_FEW")) device.shouldMaximizeConcurrentCompilation = YES;
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
             fence = [device newFence];
             rfence = [device newFence];
             pfence = [device newFence];
             MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
-            rd.label = @"winmac";
+            rd.label = @"silica";
             rd.initialCapacity = 4096;
             NSError *e = nil;
             residency = [device newResidencySetWithDescriptor:rd error:&e];
@@ -1122,7 +1122,7 @@ static struct macdrv_functions *macdrv;
 static CAMetalLayer *layer;
 static void *metal_view;
 
-// WINMAC_METAL_RETINA=1 (off unless set). The backing scale of the screen the layer's window
+// SILICA_METAL_RETINA=1 (off unless set). The backing scale of the screen the layer's window
 // is on (2 on Retina displays). winemac leaves the Metal layer at its default scale of 1, so on a 2x display the drawable
 // had half the window's pixels in each direction and the system scaled the presented picture up a second time, which
 // made it soft. On the main thread.
@@ -1130,7 +1130,7 @@ static CGFloat window_scale(void)
 {
     static int retina = -1;
     if (retina < 0) {
-        const char *v = getenv("WINMAC_METAL_RETINA");
+        const char *v = getenv("SILICA_METAL_RETINA");
         retina = v && *v && strcmp(v, "0");
     }
     if (!retina) return layer.contentsScale;
@@ -1141,7 +1141,7 @@ static CGFloat window_scale(void)
 }
 
 #if defined(__aarch64__)
-// Native ARM64 Wine 12 (from sahib453/WinMac 38b4462): its client surface view is made with NSViewNotSizable and
+// Native ARM64 Wine 12 (from the original project 38b4462): its client surface view is made with NSViewNotSizable and
 // macdrv_surface_flush() can hide it on GDI repaints (entering fullscreen, for one). Sized to the window's content
 // view and kept visible, with the Metal view's frame matched, so the layer's bounds follow fullscreen and resizes at
 // once. On the main thread.
@@ -1164,7 +1164,7 @@ static void sync_arm64_metal_view(void *mv_ptr)
 // it differs (the window was resized, or moved to a screen of another scale).
 static CGSize fit_layer(void)
 {
-#ifdef WINMAC_HOST_BUILD
+#ifdef SILICA_HOST_BUILD
     // The host's layer: HOST_RESIZE fits it to the library's.
     return layer.drawableSize;
 #endif
@@ -1180,10 +1180,10 @@ static CGSize fit_layer(void)
         CGFloat scale = window_scale();
         if (layer.contentsScale != scale) layer.contentsScale = scale;
         CGSize pixels = CGSizeMake(points.width * scale, points.height * scale);
-        // WINMAC_METAL_DRAWABLE=<W>x<H>: a probe that forces the drawable size (the window system scales it to the window), to
+        // SILICA_METAL_DRAWABLE=<W>x<H>: a probe that forces the drawable size (the window system scales it to the window), to
         // measure the cost of the present filters at the size of a bigger display.
         static int forced_w = -1, forced_h;
-        if (forced_w < 0) { forced_w = 0; const char *e = getenv("WINMAC_METAL_DRAWABLE"); int w, h; if (e && sscanf(e, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) { forced_w = w; forced_h = h; } }
+        if (forced_w < 0) { forced_w = 0; const char *e = getenv("SILICA_METAL_DRAWABLE"); int w, h; if (e && sscanf(e, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) { forced_w = w; forced_h = h; } }
         if (forced_w > 0) pixels = CGSizeMake(forced_w, forced_h);
         if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize))
             layer.drawableSize = pixels;
@@ -1192,16 +1192,16 @@ static CGSize fit_layer(void)
     return size;
 }
 
-// Mouse look through AppKit (`WINMAC_MOUSE_PAD`, on unless 0): clicking inside the game window hides the cursor and
+// Mouse look through AppKit (`SILICA_MOUSE_PAD`, on unless 0): clicking inside the game window hides the cursor and
 // frees it from the pointer
 // (CGAssociateMouseAndMouseCursorPosition), so event.deltaX/deltaY give relative motion with no screen edge; F8,
 // Option+Esc or the window losing the focus give it back. Plain Esc goes to the title (its pause menu). Buttons while
 // captured: bit 0 left, bit 1 right, bit 2 middle (entry 23 hands them out).
 //
-// `WINMAC_TRACKPAD_PRESSURE=1` (original Mac work): the Force Touch trackpad's click pressure as well. AppKit sends
+// `SILICA_TRACKPAD_PRESSURE=1` (original Mac work): the Force Touch trackpad's click pressure as well. AppKit sends
 // NSEventTypePressure events between a click's mouse down and up on a Force Touch trackpad, with `pressure` 0..1 and
 // `stage` (1 the click, 2 the force click); a plain mouse sends none. The monitor keeps the last pressure and stage of
-// the click held and whether this click had any. `WINMAC_TRACKPAD_BEHAVIOR` picks the views' pressure configuration:
+// the click held and whether this click had any. `SILICA_TRACKPAD_BEHAVIOR` picks the views' pressure configuration:
 // `generic` (the default: one stage, no force-click step, pressure across the whole range), `default` (the system's:
 // stage 2 at the force click, with its haptic step), `accelerator`.
 static os_unfair_lock mouse_lock = OS_UNFAIR_LOCK_INIT;
@@ -1226,7 +1226,7 @@ static int env_off(const char *name)
 static int mouse_pad_enabled(void)
 {
     static int on = -1;
-    if (on < 0) on = !env_off("WINMAC_MOUSE_PAD");
+    if (on < 0) on = !env_off("SILICA_MOUSE_PAD");
     return on;
 }
 
@@ -1234,8 +1234,8 @@ static int trackpad_pressure_enabled(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *v = getenv("WINMAC_TRACKPAD_PRESSURE");
-        on = v && *v && !env_off("WINMAC_TRACKPAD_PRESSURE");
+        const char *v = getenv("SILICA_TRACKPAD_PRESSURE");
+        on = v && *v && !env_off("SILICA_TRACKPAD_PRESSURE");
     }
     return on;
 }
@@ -1244,13 +1244,13 @@ static NSPressureConfiguration *pressure_config(void)
 {
     static NSPressureConfiguration *config;
     if (!config) {
-        const char *b = getenv("WINMAC_TRACKPAD_BEHAVIOR");
+        const char *b = getenv("SILICA_TRACKPAD_BEHAVIOR");
         NSPressureBehavior behavior = NSPressureBehaviorPrimaryGeneric;
         if (b && !strcmp(b, "default")) behavior = NSPressureBehaviorPrimaryDefault;
         else if (b && !strcmp(b, "accelerator")) behavior = NSPressureBehaviorPrimaryAccelerator;
         else if (b && !strcmp(b, "click")) behavior = NSPressureBehaviorPrimaryClick;
         config = [[NSPressureConfiguration alloc] initWithPressureBehavior:behavior];
-        fprintf(stderr, "winmac_metal: trackpad pressure on (WINMAC_TRACKPAD_PRESSURE=1), behavior %s\n", b && *b ? b : "generic");
+        fprintf(stderr, "silica_metal: trackpad pressure on (SILICA_TRACKPAD_PRESSURE=1), behavior %s\n", b && *b ? b : "generic");
     }
     return config;
 }
@@ -1309,7 +1309,7 @@ static void press_down(NSEvent *event, uint32_t bit, int pressure)
     u64 n = bit != 4u ? ++press_downs : 0;
     os_unfair_lock_unlock(&mouse_lock);
     if (pressure && n && n <= 5)
-        fprintf(stderr, "winmac_metal: click %llu (button %u): associatedEventsMask 0x%llx, pressure device %d\n",
+        fprintf(stderr, "silica_metal: click %llu (button %u): associatedEventsMask 0x%llx, pressure device %d\n",
             (unsigned long long)n, bit, (unsigned long long)event.associatedEventsMask, capable);
 }
 
@@ -1350,7 +1350,7 @@ static void install_mouse_monitor_main(void)
         | NSEventMaskScrollWheel
         | NSEventMaskKeyDown;
     if (pressure) mask |= NSEventMaskPressure;
-    fprintf(stderr, "winmac_metal: mouse look monitor on (window %s, pressure %d)\n", win ? "found" : "not yet", pressure);
+    fprintf(stderr, "silica_metal: mouse look monitor on (window %s, pressure %d)\n", win ? "found" : "not yet", pressure);
     [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
         NSWindow *gw = mouse_window;
         if (!gw && metal_view) {
@@ -1374,7 +1374,7 @@ static void install_mouse_monitor_main(void)
             }
             u64 n = ++press_events;
             os_unfair_lock_unlock(&mouse_lock);
-            if (n <= 3 || (first && mouse_captured)) fprintf(stderr, "winmac_metal: pressure event %llu: pressure %.3f stage %d captured %d held %u\n",
+            if (n <= 3 || (first && mouse_captured)) fprintf(stderr, "silica_metal: pressure event %llu: pressure %.3f stage %d captured %d held %u\n",
                 (unsigned long long)n, pr, stage, mouse_captured, mouse_held);
             return event;
         }
@@ -1453,11 +1453,11 @@ static void install_mouse_monitor_main(void)
     }];
 }
 
-// The native host (WINMAC_METAL_HOST=1, ported from the mtl4 fork's
+// The native host (SILICA_METAL_HOST=1, ported from the mtl4 fork's
 // docs/metal-host.md): an arm64 process, built beside this library as
-// arm64-host/winmac_metal_host, that runs the bridge's entries outside
+// arm64-host/silica_metal_host, that runs the bridge's entries outside
 // Rosetta, Apple's GPU driver with them. This source is built into it as
-// well (WINMAC_HOST_BUILD). host_call copies an entry's arguments into a
+// well (SILICA_HOST_BUILD). host_call copies an entry's arguments into a
 // shared call page and the host runs the same function on them; entries
 // that make objects go there, entries on an object go where it lives
 // (host_routes, HOST_TAG). The host owns a CAMetalLayer in a CAContext,
@@ -1512,18 +1512,18 @@ static u64 ring_head, host_serial;
 static pthread_mutex_t host_submit_lock = PTHREAD_MUTEX_INITIALIZER;
 static int host_call(uint32_t entry, void *p, NTSTATUS *status);
 
-// WINMAC_METAL_HOST=1 (2 too, as in the mtl4 fork): the host runs the
+// SILICA_METAL_HOST=1 (2 too, as in the mtl4 fork): the host runs the
 // Metal entries and shows the frames.
 static int host_wanted(void)
 {
-#ifdef WINMAC_HOST_BUILD
+#ifdef SILICA_HOST_BUILD
     return 0;  // the host itself forwards nothing
 #endif
-    const char *e = getenv("WINMAC_METAL_HOST");
+    const char *e = getenv("SILICA_METAL_HOST");
     return e && (strcmp(e, "1") == 0 || strcmp(e, "2") == 0);
 }
 static int host_all;  // the host is up and runs the entries (host_routes)
-#ifndef WINMAC_HOST_BUILD
+#ifndef SILICA_HOST_BUILD
 static int ir_keep_blobs;  // convert_as keeps each program's blob for the host
 #endif
 static int host_dead; // the host stopped answering
@@ -1567,18 +1567,18 @@ static int host_spawn(void)
     char *slash = strrchr(path, '/');
     if (!slash) return 0;
     *slash = 0;
-    strncat(path, "/../arm64-host/winmac_metal_host", sizeof path - strlen(path) - 1);
+    strncat(path, "/../arm64-host/silica_metal_host", sizeof path - strlen(path) - 1);
     char name[128];
-    snprintf(name, sizeof name, "org.winmac.metal-host.%d", getpid());
+    snprintf(name, sizeof name, "org.silica.metal-host.%d", getpid());
     kern_return_t kr = bootstrap_check_in(bootstrap_port, name, &host_me);
     if (kr) {
-        fprintf(stderr, "winmac_metal: host: bootstrap_check_in: %s\n", mach_error_string(kr));
+        fprintf(stderr, "silica_metal: host: bootstrap_check_in: %s\n", mach_error_string(kr));
         return 0;
     }
     host_queue_limit(host_me);
     pid_t pid;
     char *argv[] = {path, name, NULL};
-    // Only WINMAC_* (its caches, stats and sizes): an inherited DYLD_* or
+    // Only SILICA_* (its caches, stats and sizes): an inherited DYLD_* or
     // WINE* has no business there.
     // fork: the launcher sets more than 63 of them; the cap dropped the rest
     // without a word (which ones depends on the order of the environment).
@@ -1586,20 +1586,20 @@ static int host_spawn(void)
     char *envp[512];
     int envn = 0;
     for (char **v = environ; *v && envn < 511; v++)
-        if (!strncmp(*v, "WINMAC_", 8)) envp[envn++] = *v;
+        if (!strncmp(*v, "SILICA_", 8)) envp[envn++] = *v;
     envp[envn] = NULL;
     int err = posix_spawn(&pid, path, NULL, NULL, argv, envp);
     if (err) {
-        fprintf(stderr, "winmac_metal: host: cannot start %s: %s\n", path, strerror(err));
+        fprintf(stderr, "silica_metal: host: cannot start %s: %s\n", path, strerror(err));
         return 0;
     }
     struct host_rmsg r;
     if (!host_recv(&r, 10000) || r.m.op != HOST_HELLO) {
-        fprintf(stderr, "winmac_metal: host: no hello from pid %d\n", pid);
+        fprintf(stderr, "silica_metal: host: no hello from pid %d\n", pid);
         return 0;
     }
     host_port = r.m.port.name;
-    fprintf(stderr, "winmac_metal: host pid %d up\n", pid);
+    fprintf(stderr, "silica_metal: host pid %d up\n", pid);
     return 1;
 }
 
@@ -1618,7 +1618,7 @@ static int host_calls_start(void)
     struct host_rmsg r;
     if (kr || size != pages || host_send(HOST_CALLS, entry, pages, 0, 0, 0) ||
         !host_recv(&r, 10000) || r.m.op != HOST_CALLS || !r.m.a) {
-        fprintf(stderr, "winmac_metal: host: call page not shared (%s)\n", kr ? mach_error_string(kr) : "no answer");
+        fprintf(stderr, "silica_metal: host: call page not shared (%s)\n", kr ? mach_error_string(kr) : "no answer");
         munmap(page, pages);
         return 0;
     }
@@ -1627,7 +1627,7 @@ static int host_calls_start(void)
         mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &host_reply[l]);
         mach_port_insert_right(mach_task_self(), host_reply[l], host_reply[l], MACH_MSG_TYPE_MAKE_SEND);
         if (host_send(HOST_REPLY, host_reply[l], l, 0, 0, 0))
-            fprintf(stderr, "winmac_metal: host: reply port not sent\n");
+            fprintf(stderr, "silica_metal: host: reply port not sent\n");
     }
     void *range = mmap(NULL, HOST_SUBMIT_BYTES, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (range != MAP_FAILED) {
@@ -1639,7 +1639,7 @@ static int host_calls_start(void)
             host_recv(&r, 10000) && r.m.op == HOST_SUBMIT_RANGE && r.m.a)
             host_submit_range = range;
         else {
-            fprintf(stderr, "winmac_metal: host: submit range not shared; each submit shares its own\n");
+            fprintf(stderr, "silica_metal: host: submit range not shared; each submit shares its own\n");
             munmap(range, HOST_SUBMIT_BYTES);
         }
     }
@@ -1650,7 +1650,7 @@ static int host_calls_start(void)
                                    VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_VM_SHARE, &entry, MACH_PORT_NULL);
     if (kr || size != STATUS_PAGE_BYTES || host_send(HOST_STATUS, entry, STATUS_PAGE_BYTES, 0, 0, 0) ||
         !host_recv(&r, 10000) || r.m.op != HOST_STATUS || !r.m.a)
-        fprintf(stderr, "winmac_metal: host: status page not shared (%s)\n", kr ? mach_error_string(kr) : "no answer");
+        fprintf(stderr, "silica_metal: host: status page not shared (%s)\n", kr ? mach_error_string(kr) : "no answer");
     else
         status_shared = 1;
     const int n = 2000;
@@ -1658,11 +1658,11 @@ static int host_calls_start(void)
     NTSTATUS st;
     int ok = 1;
     for (int i = 0; i < n && ok; i++) ok = host_call(1, NULL, &st);
-    if (ok) fprintf(stderr, "winmac_metal: host calls: %d nops, %.1f us each\n", n, (now_ns() - t0) / 1e3 / n);
+    if (ok) fprintf(stderr, "silica_metal: host calls: %d nops, %.1f us each\n", n, (now_ns() - t0) / 1e3 / n);
     return 1;
 }
 
-// With WINMAC_METAL_HOST=1, once at init: start the host and share the call page.
+// With SILICA_METAL_HOST=1, once at init: start the host and share the call page.
 static void host_begin(void)
 {
     static int tried;
@@ -1670,10 +1670,10 @@ static void host_begin(void)
     tried = 1;
     host_up = host_spawn();
     if (host_up) host_calls_start();
-    else fprintf(stderr, "winmac_metal: host not started\n");
+    else fprintf(stderr, "silica_metal: host not started\n");
 }
 
-// WINMAC_METAL_HOST=2: the host's own init (its device, queue, residency;
+// SILICA_METAL_HOST=2: the host's own init (its device, queue, residency;
 // the status page it already has). Ours ran first and stays what the PE
 // side sees; until every entry has moved, both sides make objects.
 static void host_init(const struct init_args *ours)
@@ -1682,18 +1682,18 @@ static void host_init(const struct init_args *ours)
     struct init_args a = {.abi = ours->abi};
     NTSTATUS st;
     if (!host_call(0, &a, &st) || !a.ok) {
-        fprintf(stderr, "winmac_metal: host: init failed (%s); entries stay here\n", a.err[0] ? a.err : "no answer");
+        fprintf(stderr, "silica_metal: host: init failed (%s); entries stay here\n", a.err[0] ? a.err : "no answer");
         return;
     }
     if (!status_shared) {
-        fprintf(stderr, "winmac_metal: host: no shared status page; entries stay here\n");
+        fprintf(stderr, "silica_metal: host: no shared status page; entries stay here\n");
         return;
     }
     host_all = 1;
-#ifndef WINMAC_HOST_BUILD
+#ifndef SILICA_HOST_BUILD
     ir_keep_blobs = 1;
 #endif
-    fprintf(stderr, "winmac_metal: the native host runs the Metal entries (WINMAC_METAL_HOST=1)\n");
+    fprintf(stderr, "silica_metal: the native host runs the Metal entries (SILICA_METAL_HOST=1)\n");
 }
 
 // Attaches the host's layer to ours (a CALayerHost showing its context). 0 when it could not.
@@ -1706,7 +1706,7 @@ static int host_attach(CGSize size)
     });
     if (host_send(HOST_ATTACH, 0, (u64)size.width, (u64)size.height, (u64)(scale * 1000), 0) ||
         !host_recv(&r, 10000) || r.m.op != HOST_ATTACH || !r.m.a) {
-        fprintf(stderr, "winmac_metal: host: no layer\n");
+        fprintf(stderr, "silica_metal: host: no layer\n");
         return 0;
     }
     uint32_t context = (uint32_t)r.m.a;
@@ -1722,35 +1722,35 @@ static int host_attach(CGSize size)
         attached = 1;
     });
     if (!attached) {
-        fprintf(stderr, "winmac_metal: host: no CALayerHost\n");
+        fprintf(stderr, "silica_metal: host: no CALayerHost\n");
         return 0;
     }
     host_w = (u64)size.width;
     host_h = (u64)size.height;
-    fprintf(stderr, "winmac_metal: host shows the frames (context %u, %llux%llu)\n", context, host_w, host_h);
+    fprintf(stderr, "silica_metal: host shows the frames (context %u, %llux%llu)\n", context, host_w, host_h);
     return 1;
 }
 
-// WINMAC_METAL_FULLSCREEN=1 (off unless set): the game's window goes to macOS full screen (its own space, the whole
+// SILICA_METAL_FULLSCREEN=1 (off unless set): the game's window goes to macOS full screen (its own space, the whole
 // display), so the window server can hand the opaque layer straight to the display instead of composing the desktop
-// at every refresh. The picture keeps its proportions (black bars); with WINMAC_METAL_DRAWABLE=<W>x<H> at the game's
+// at every refresh. The picture keeps its proportions (black bars); with SILICA_METAL_DRAWABLE=<W>x<H> at the game's
 // output size the present pass no longer scales and the display path does. On the main thread.
 static void go_fullscreen_main(void)
 {
-    const char *e = getenv("WINMAC_METAL_FULLSCREEN");
+    const char *e = getenv("SILICA_METAL_FULLSCREEN");
     if (!e || !strcmp(e, "0")) return;
     layer.opaque = YES;
     layer.contentsGravity = kCAGravityResizeAspect;
     layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
     NSView *view = (__bridge NSView *)metal_view;
     NSWindow *window = [view isKindOfClass:[NSView class]] ? view.window : nil;
-    if (!window) { fprintf(stderr, "winmac_metal: full screen: no window\n"); return; }
+    if (!window) { fprintf(stderr, "silica_metal: full screen: no window\n"); return; }
     window.collectionBehavior = (window.collectionBehavior & ~NSWindowCollectionBehaviorFullScreenAuxiliary)
                                 | NSWindowCollectionBehaviorFullScreenPrimary;
     if (!(window.styleMask & NSWindowStyleMaskFullScreen)) [window toggleFullScreen:nil];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         NSRect f = window.frame, s = window.screen.frame;
-        fprintf(stderr, "winmac_metal: full screen %s: window %.0fx%.0f, screen %.0fx%.0f, layer %.0fx%.0f pt, drawable %.0fx%.0f\n",
+        fprintf(stderr, "silica_metal: full screen %s: window %.0fx%.0f, screen %.0fx%.0f, layer %.0fx%.0f pt, drawable %.0fx%.0f\n",
                 (window.styleMask & NSWindowStyleMaskFullScreen) ? "on" : "refused", f.size.width, f.size.height,
                 s.size.width, s.size.height, layer.bounds.size.width, layer.bounds.size.height,
                 layer.drawableSize.width, layer.drawableSize.height);
@@ -1788,9 +1788,9 @@ static NTSTATUS make_layer(void *p)
             }
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-                // `WINMAC_METAL_DISPLAY_SYNC=0` presents without waiting for the display's refresh,
+                // `SILICA_METAL_DISPLAY_SYNC=0` presents without waiting for the display's refresh,
                 // lifting the cap at the display rate (tearing possible). Default: on, as before.
-                const char *ds = getenv("WINMAC_METAL_DISPLAY_SYNC");
+                const char *ds = getenv("SILICA_METAL_DISPLAY_SYNC");
                 if (ds && strcmp(ds, "0") == 0) layer.displaySyncEnabled = NO;
                 install_mouse_monitor_main();
                 go_fullscreen_main();
@@ -1801,7 +1801,7 @@ static NTSTATUS make_layer(void *p)
         if (!host_tried && host_all) {
             host_tried = 1;
             if (!host_attach(size))
-                fprintf(stderr, "winmac_metal: host not attached: its frames will not be seen\n");
+                fprintf(stderr, "silica_metal: host not attached: its frames will not be seen\n");
         }
         a->width = size.width;
         a->height = size.height;
@@ -1812,15 +1812,15 @@ static NTSTATUS make_layer(void *p)
 
 // The present pass: a full-screen triangle that samples the plane at the
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
-// an optional live FPS HUD pill (disable with WINMAC_METAL_FPS_OVERLAY=0).
+// an optional live FPS HUD pill (disable with SILICA_METAL_FPS_OVERLAY=0).
 static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline;
-// WINMAC_METAL_PRESENT_MERGE (on unless 0): the nearest present and the UI overlay drawn by one pass
+// SILICA_METAL_PRESENT_MERGE (on unless 0): the nearest present and the UI overlay drawn by one pass
 // (present_overlay_fragment) instead of a second, blended full-screen pass.
 static id<MTLRenderPipelineState> present_overlay_pipeline;
 // The counter's rows: 0 the frame rate and time,
 // 1 the Mac's CPU and the program's memory, 2 and 3 the shader queue while pipelines are being made, with a bar under
 // them. 32 glyphs a row; a glyph's top bit marks it dim (labels, units), the next one marks it on a chip of its own
-// (WinMac's: frame generation making frames).
+// (Silica's: frame generation making frames).
 struct fps_hud_uniform {
     float rect[4];
     float inv_target[4];
@@ -1994,7 +1994,7 @@ static NSString *const PRESENT_SOURCE = @
 // What the environment asks for; the settings menu changes `fps_overlay_on` while the title runs (entry 18).
 static int fps_overlay_env(void)
 {
-    const char *e = getenv("WINMAC_METAL_FPS_OVERLAY");
+    const char *e = getenv("SILICA_METAL_FPS_OVERLAY");
     return (!e || strcmp(e, "0") != 0) ? 1 : 0;
 }
 static int fps_overlay_on = -1;
@@ -2059,7 +2059,7 @@ static void fg_note_shown(void)
 // The shader queue as the PE side last told it (each present): pipelines queued and not made yet, and made so far.
 static _Atomic u64 hud_pipes_left, hud_pipes_done;
 
-// macOS thermal pressure (from sahib453/WinMac 71fd842): 0 nominal, 1 moderate, 2 heavy, 3 trapping, 4 sleeping;
+// macOS thermal pressure (from the original project 71fd842): 0 nominal, 1 moderate, 2 heavy, 3 trapping, 4 sleeping;
 // from heavy on, macOS lowers the GPU's clocks.
 static const char *hud_thermal_name(int level)
 {
@@ -2155,7 +2155,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         }
         int thermal = hud_read_thermal_level();
         if (thermal >= 0 && thermal != disp_thermal)
-            fprintf(stderr, "winmac_metal: thermal pressure level %d (%s)\n", thermal, hud_thermal_name(thermal));
+            fprintf(stderr, "silica_metal: thermal pressure level %d (%s)\n", thermal, hud_thermal_name(thermal));
         disp_thermal = thermal;
     }
 
@@ -2265,10 +2265,10 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     uint32_t max_len = 1;
     for (int r = 0; r < 4; r++) if (lens[r] > max_len) max_len = lens[r];
     // Drawable pixels a glyph pixel: 2 (small; 4 suits a Retina window, 3 a 1080p one).
-    // WINMAC_METAL_HUD_SCALE=1 to 6 sets it.
+    // SILICA_METAL_HUD_SCALE=1 to 6 sets it.
     static float sc_env = -1.0f;
     if (sc_env < 0.0f) {
-        const char *e = getenv("WINMAC_METAL_HUD_SCALE");
+        const char *e = getenv("SILICA_METAL_HUD_SCALE");
         int v = e ? atoi(e) : 0;
         sc_env = (v >= 1 && v <= 6) ? (float)v : 0.0f;
     }
@@ -2305,7 +2305,7 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     NSError *e = nil;
     id<MTLLibrary> library = [device newLibraryWithSource:PRESENT_SOURCE options:nil error:&e];
     if (!library) {
-        fprintf(stderr, "winmac_metal: present shader failed: %s\n", e.localizedDescription.UTF8String ?: "?");
+        fprintf(stderr, "silica_metal: present shader failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         return nil;
     }
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
@@ -2315,11 +2315,11 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     present_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     d.fragmentFunction = [library newFunctionWithName:@"present_linear_fragment"];
     present_linear_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
-    const char *pm = getenv("WINMAC_METAL_PRESENT_MERGE");
+    const char *pm = getenv("SILICA_METAL_PRESENT_MERGE");
     if (!pm || strcmp(pm, "0")) {
         d.fragmentFunction = [library newFunctionWithName:@"present_overlay_fragment"];
         present_overlay_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
-        if (!present_overlay_pipeline) fprintf(stderr, "winmac_metal: merged present failed: %s\n", e.localizedDescription.UTF8String ?: "?");
+        if (!present_overlay_pipeline) fprintf(stderr, "silica_metal: merged present failed: %s\n", e.localizedDescription.UTF8String ?: "?");
     }
     // The overlay plane over it: lerp by the overlay's alpha (composite.rs).
     d.fragmentFunction = [library newFunctionWithName:@"overlay_fragment"];
@@ -2345,14 +2345,14 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
 // present is committed behind everything submitted before it. `cpu_ns` is
 // the time in this call, `waited_ns` the part of it spent waiting for a
 // drawable. Every `refit` frames the drawable size follows the window.
-// WINMAC_METAL_PRESENT_FILTER=nearest (default) | linear | metalfx: how the title's output plane is scaled to the drawable.
+// SILICA_METAL_PRESENT_FILTER=nearest (default) | linear | metalfx: how the title's output plane is scaled to the drawable.
 // metalfx is Apple's spatial scaler (MTLFXSpatialScaler), used only when the drawable is at least as big as the plane in both
 // directions (it cannot shrink); otherwise the present stays nearest. The plane is copied into the scaler's own tracked texture
 // first, behind the title's fence, because the scaler's encoder cannot wait on a fence.
 // What the environment asks for; the settings menu changes `present_filter_mode` while the title runs (entry 18).
 static int present_filter_env(void)
 {
-    const char *e = getenv("WINMAC_METAL_PRESENT_FILTER");
+    const char *e = getenv("SILICA_METAL_PRESENT_FILTER");
     return !e ? 0 : !strcmp(e, "linear") ? 1 : !strcmp(e, "metalfx") ? 2 : 0;
 }
 static int present_filter_mode = -1;
@@ -2360,7 +2360,7 @@ static int present_filter(void)
 {
     if (present_filter_mode < 0) {
         present_filter_mode = present_filter_env();
-        if (present_filter_mode) fprintf(stderr, "winmac_metal: present filter %s\n", present_filter_mode == 1 ? "linear" : "metalfx");
+        if (present_filter_mode) fprintf(stderr, "silica_metal: present filter %s\n", present_filter_mode == 1 ? "linear" : "metalfx");
     }
     return present_filter_mode;
 }
@@ -2392,14 +2392,14 @@ static id<MTLTexture> fx_prepare(id<MTLTexture> plane, id<MTLTexture> target)
         fx_ifmt == plane.pixelFormat && fx_ofmt == target.pixelFormat)
         return fx_out;
     fx_scaler = nil; fx_in = nil; fx_out = nil;
-    if (![MTLFXSpatialScalerDescriptor supportsDevice:device]) { fx_failed = 1; fprintf(stderr, "winmac_metal: MetalFX spatial scaler not supported here\n"); return nil; }
+    if (![MTLFXSpatialScalerDescriptor supportsDevice:device]) { fx_failed = 1; fprintf(stderr, "silica_metal: MetalFX spatial scaler not supported here\n"); return nil; }
     MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
     d.inputWidth = plane.width; d.inputHeight = plane.height;
     d.outputWidth = target.width; d.outputHeight = target.height;
     d.colorTextureFormat = plane.pixelFormat; d.outputTextureFormat = target.pixelFormat;
     d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
     id<MTLFXSpatialScaler> s = [d newSpatialScalerWithDevice:device];
-    if (!s) { fx_failed = 1; fprintf(stderr, "winmac_metal: MetalFX spatial scaler refused %lux%lu format %lu -> %lux%lu format %lu\n", (unsigned long)plane.width, (unsigned long)plane.height, (unsigned long)plane.pixelFormat, (unsigned long)target.width, (unsigned long)target.height, (unsigned long)target.pixelFormat); return nil; }
+    if (!s) { fx_failed = 1; fprintf(stderr, "silica_metal: MetalFX spatial scaler refused %lux%lu format %lu -> %lux%lu format %lu\n", (unsigned long)plane.width, (unsigned long)plane.height, (unsigned long)plane.pixelFormat, (unsigned long)target.width, (unsigned long)target.height, (unsigned long)target.pixelFormat); return nil; }
     MTLTextureDescriptor *ti = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:plane.pixelFormat width:plane.width height:plane.height mipmapped:NO];
     ti.storageMode = MTLStorageModePrivate; ti.usage = s.colorTextureUsage | MTLTextureUsageShaderRead;
     MTLTextureDescriptor *to = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target.pixelFormat width:target.width height:target.height mipmapped:NO];
@@ -2407,14 +2407,14 @@ static id<MTLTexture> fx_prepare(id<MTLTexture> plane, id<MTLTexture> target)
     fx_in = [device newTextureWithDescriptor:ti]; fx_out = [device newTextureWithDescriptor:to];
     if (!fx_in || !fx_out) { fx_failed = 1; fx_in = nil; fx_out = nil; return nil; }
     fx_scaler = s; fx_iw = plane.width; fx_ih = plane.height; fx_ow = target.width; fx_oh = target.height; fx_ifmt = plane.pixelFormat; fx_ofmt = target.pixelFormat;
-    fprintf(stderr, "winmac_metal: MetalFX spatial scaler %lux%lu -> %lux%lu\n", (unsigned long)fx_iw, (unsigned long)fx_ih, (unsigned long)fx_ow, (unsigned long)fx_oh);
+    fprintf(stderr, "silica_metal: MetalFX spatial scaler %lux%lu -> %lux%lu\n", (unsigned long)fx_iw, (unsigned long)fx_ih, (unsigned long)fx_ow, (unsigned long)fx_oh);
     return fx_out;
 }
 
-// `WINMAC_METALFX_FG=1`: a frame between every two the title presents, made by
+// `SILICA_METALFX_FG=1`: a frame between every two the title presents, made by
 // MTLFXFrameInterpolator from the depth and motion vectors of the temporal upscale.
 // MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 26+).
-// Live presentation FG (`WINMAC_METALFX_FG=1`) consumes the exact depth and
+// Live presentation FG (`SILICA_METALFX_FG=1`) consumes the exact depth and
 // motion-vector snapshots captured by `K_TEMPORAL_UPSCALE`, generates an
 // intermediate frame with `MTLFXFrameInterpolator`, composites the crisp UI
 // overlay onto both frames independently, and paces the real frame via
@@ -2426,7 +2426,7 @@ static int mfx_fg_mtl4_ok;
 static int fg_mv_scale_custom;
 static float fg_mv_sx = 1.0f, fg_mv_sy = 1.0f;
 
-#if WINMAC_HAVE_MFX_FG
+#if SILICA_HAVE_MFX_FG
 struct mfx_fg_entry {
     int used;
     int failed;
@@ -2476,7 +2476,7 @@ static int mfx_is_depth_format(MTLPixelFormat f)
 
 static void mfx_fg_init_once(void)
 {
-#if WINMAC_HAVE_MFX_FG
+#if SILICA_HAVE_MFX_FG
     if (@available(macOS 26.0, *)) {
         if ([MTLFXFrameInterpolatorDescriptor class]) {
             mfx_fg_ok = [MTLFXFrameInterpolatorDescriptor supportsDevice:device] ? 1 : 0;
@@ -2484,12 +2484,12 @@ static void mfx_fg_init_once(void)
         }
     }
 #endif
-    const char *fg = getenv("WINMAC_METALFX_FG");
+    const char *fg = getenv("SILICA_METALFX_FG");
     if (fg && fg[0] && strcmp(fg, "0") != 0 && strcasecmp(fg, "false") != 0 && strcasecmp(fg, "off") != 0) {
         mfx_fg_env = 1;
         if (mfx_fg_ok) {
             mfx_fg_enabled = 1;
-            const char *mvs = getenv("WINMAC_METALFX_FG_MV_SCALE");
+            const char *mvs = getenv("SILICA_METALFX_FG_MV_SCALE");
             if (mvs && mvs[0]) {
                 float sx = 0.0f, sy = 0.0f;
                 if (sscanf(mvs, "%f,%f", &sx, &sy) == 2) {
@@ -2498,10 +2498,10 @@ static void mfx_fg_init_once(void)
                     fg_mv_sy = sy;
                 }
             }
-            fprintf(stderr, "winmac_metal: MetalFX Frame Interpolation enabled (fg=1, metal4fx=%d, mv_scale=%s)\n",
+            fprintf(stderr, "silica_metal: MetalFX Frame Interpolation enabled (fg=1, metal4fx=%d, mv_scale=%s)\n",
                     mfx_fg_mtl4_ok, fg_mv_scale_custom ? mvs : "temporal-input-px");
         } else {
-            fprintf(stderr, "winmac_metal: WINMAC_METALFX_FG=1 requested but MTLFXFrameInterpolator is unavailable on this OS/GPU; falling back\n");
+            fprintf(stderr, "silica_metal: SILICA_METALFX_FG=1 requested but MTLFXFrameInterpolator is unavailable on this OS/GPU; falling back\n");
         }
     }
 }
@@ -2515,13 +2515,13 @@ static void mfx_fg_init(void)
 
 struct fg_snap_args { uint32_t w, h; float mv_sx, mv_sy; uint32_t depth_rev, clean; };
 
-// WINMAC_METALFX_FG_CLEAN (a switch so that the two can be compared; the settings menu changes it while the title
+// SILICA_METALFX_FG_CLEAN (a switch so that the two can be compared; the settings menu changes it while the title
 // runs, entry 18): frame interpolation gets the motion
 // vectors mended by the pass below and the title's own camera planes, field of view and frame time. Off, it gets the
 // motion vectors as the title wrote them and the fixed camera it had before (near 0.1, far 1000, 60 degrees).
 static int fg_clean_env(void)
 {
-    const char *e = getenv("WINMAC_METALFX_FG_CLEAN");
+    const char *e = getenv("SILICA_METALFX_FG_CLEAN");
     return e && e[0] && strcmp(e, "0") != 0;
 }
 static int fg_clean_on = -1;
@@ -2639,7 +2639,7 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
     }
     if (!fg_snap_pso[0] || !fg_snap_pso[1]) {
         fg_snap_pso_failed = 1;
-        fprintf(stderr, "winmac_metal: fg_snap pipeline failed: %s\n",
+        fprintf(stderr, "silica_metal: fg_snap pipeline failed: %s\n",
                 err.localizedDescription.UTF8String ?: "?");
     }
     return fg_snap_pso[idx];
@@ -2677,7 +2677,7 @@ static id<MTLTexture> mfx_ensure_private_tex(
     return t;
 }
 
-#if WINMAC_HAVE_MFX_FG
+#if SILICA_HAVE_MFX_FG
 API_AVAILABLE(macos(26.0))
 static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
     MTLPixelFormat color_fmt, MTLPixelFormat depth_fmt, MTLPixelFormat motion_fmt,
@@ -2728,7 +2728,7 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
     if (!fg) {
         static _Atomic u64 fg_fail;
         if (atomic_fetch_add(&fg_fail, 1) < 4)
-            fprintf(stderr, "winmac_metal: MTLFXFrameInterpolator creation failed (%lux%lu c=%lu d=%lu mv=%lu ui=%lu -> %lux%lu o=%lu)\n",
+            fprintf(stderr, "silica_metal: MTLFXFrameInterpolator creation failed (%lux%lu c=%lu d=%lu mv=%lu ui=%lu -> %lux%lu o=%lu)\n",
                     (unsigned long)in_w, (unsigned long)in_h, (unsigned long)color_fmt,
                     (unsigned long)depth_fmt, (unsigned long)motion_fmt, (unsigned long)ui_fmt,
                     (unsigned long)out_w, (unsigned long)out_h, (unsigned long)output_fmt);
@@ -2738,7 +2738,7 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 }
 #endif
 
-// 18: the layer's own panels and what its settings menu changes while the title runs (crates/winmac-gpu/src/overlay.rs
+// 18: the layer's own panels and what its settings menu changes while the title runs (crates/silica-gpu/src/overlay.rs
 // and live.rs; on the D3D12 path panels are copied into the back buffer instead). A panel is a picture the PE side drew on
 // the processor, BGRA8, as large in the drawable's pixels as it is; each place has one, drawn last over every picture
 // presented, the made frames too. Called on the presenting thread, ahead of the present.
@@ -2746,16 +2746,16 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 //         middle, 1 the top left corner, 2 the middle of the top), `inset` pixels in from the edges there.
 //   op 1: place `slot` shows nothing.
 //   op 2: option `slot` becomes `value`; `value` returns what it is now and `ok` whether this Mac has it.
-//         0: MetalFX frame interpolation (0 off, 1 on, 2 as WINMAC_METALFX_FG says);
-//         1: the frame-rate counter (0 off, 1 on, 2 as WINMAC_METAL_FPS_OVERLAY says);
-//         2: the present filter (0 nearest, 1 linear, 2 MetalFX spatial, 3 as WINMAC_METAL_PRESENT_FILTER says);
-//         3: frame interpolation's mended motion vectors and real camera (0 off, 1 on, 2 as WINMAC_METALFX_FG_CLEAN says).
+//         0: MetalFX frame interpolation (0 off, 1 on, 2 as SILICA_METALFX_FG says);
+//         1: the frame-rate counter (0 off, 1 on, 2 as SILICA_METAL_FPS_OVERLAY says);
+//         2: the present filter (0 nearest, 1 linear, 2 MetalFX spatial, 3 as SILICA_METAL_PRESENT_FILTER says);
+//         3: frame interpolation's mended motion vectors and real camera (0 off, 1 on, 2 as SILICA_METALFX_FG_CLEAN says).
 #define PANELS 3
 static os_unfair_lock panel_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLTexture> panel_tex[PANELS];
 static u64 panel_place[PANELS], panel_inset[PANELS];
 static int panels_shown;
-// WINMAC_METAL_RT_VIEW: the map the structure view traces (K_RT_VIEW), drawn in the top left corner; nil until a view ran.
+// SILICA_METAL_RT_VIEW: the map the structure view traces (K_RT_VIEW), drawn in the top left corner; nil until a view ran.
 static id<MTLTexture> rt_view_tex;
 struct panel_args { u64 op, slot, width, height, pitch, pixels, place, inset, value, ok; };
 static NTSTATUS panel(void *p)
@@ -2803,7 +2803,7 @@ static NTSTATUS panel(void *p)
                 atomic_store_explicit(&fg_snap_valid, 0, memory_order_release);
                 atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
                 fg_need_reset = 1;
-                fprintf(stderr, "winmac_metal: MetalFX frame interpolation %s (the settings)\n", mfx_fg_enabled ? "on" : "off");
+                fprintf(stderr, "silica_metal: MetalFX frame interpolation %s (the settings)\n", mfx_fg_enabled ? "on" : "off");
             }
             pthread_mutex_unlock(&submit_lock);
             a->value = mfx_fg_enabled;
@@ -2869,12 +2869,12 @@ static void draw_panels(id<MTLRenderCommandEncoder> encoder, id<MTLTexture> targ
 static struct fps_hud_uniform fg_hud_last;
 static int fg_hud_saved;
 
-// mac: WINMAC_METAL_FRAME_LEVELS=1, a measure: each presented frame's picture (the title's plane, without the
+// mac: SILICA_METAL_FRAME_LEVELS=1, a measure: each presented frame's picture (the title's plane, without the
 // counter or panels) is drawn at 320x180 and read back; its mean grey level (0 to 255, x10) and its count of pixels
 // at 250 or over (a lamp's bloom) go to the log, 60 frames a line:
-//   winmac_metal: frame levels t=<unix s of the line> n=60 m=<mean,...> w=<white,...>
+//   silica_metal: frame levels t=<unix s of the line> n=60 m=<mean,...> w=<white,...>
 // so flashing can be counted from the game's own frames whatever is in front of the window. With
-// WINMAC_METAL_FRAME_SHOTS=<folder> every 250th of those small pictures is also written there (levels-<n>.ppm).
+// SILICA_METAL_FRAME_SHOTS=<folder> every 250th of those small pictures is also written there (levels-<n>.ppm).
 enum { LV_W = 320, LV_H = 180, LV_RING = 4, LV_LINE = 60 };
 static id<MTLTexture> lv_tex[LV_RING];
 static id<MTLBuffer> lv_buf[LV_RING];
@@ -2883,7 +2883,7 @@ static os_unfair_lock lv_lock = OS_UNFAIR_LOCK_INIT;
 static unsigned lv_mean[LV_LINE], lv_white[LV_LINE];
 static u64 lv_done;
 
-// mac: WINMAC_METAL_FRAME_SHOTS_AT=<unix s>:<seconds>[,...] (with WINMAC_METAL_FRAME_SHOTS): every small picture
+// mac: SILICA_METAL_FRAME_SHOTS_AT=<unix s>:<seconds>[,...] (with SILICA_METAL_FRAME_SHOTS): every small picture
 // presented inside one of those windows is written too, so local flicker (shadows, light edges) can be counted from
 // The title's own frames whatever window is in front. Up to 8 windows.
 static int lv_shot_window(long now)
@@ -2892,7 +2892,7 @@ static int lv_shot_window(long now)
     static int count = -1;
     if (count < 0) {
         count = 0;
-        const char *e = getenv("WINMAC_METAL_FRAME_SHOTS_AT");
+        const char *e = getenv("SILICA_METAL_FRAME_SHOTS_AT");
         while (e && *e && count < 8) {
             char *end;
             long t = strtol(e, &end, 10);
@@ -2911,15 +2911,15 @@ static int lv_shot_window(long now)
 static int frame_levels_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("WINMAC_METAL_FRAME_LEVELS"); on = e && e[0] ? atoi(e) : 0; if (on < 0) on = 0; }
+    if (on < 0) { const char *e = getenv("SILICA_METAL_FRAME_LEVELS"); on = e && e[0] ? atoi(e) : 0; if (on < 0) on = 0; }
     return on;
 }
 
-// WINMAC_METAL_FRAME_LEVELS=2: also, per frame, the draws of each render pipeline and the dispatches of each compute
+// SILICA_METAL_FRAME_LEVELS=2: also, per frame, the draws of each render pipeline and the dispatches of each compute
 // pipeline (by the handle the layer logs as "metal: render/compute pipeline made"), counted as encoded under the submit
 // lock; every 60 frames, one line for each pipeline whose count on even frames and on odd frames differs (by 2 or more
 // and a fifth of the larger):
-//   winmac_metal: frame pipes from=<frame> <handle>=<count,...>
+//   silica_metal: frame pipes from=<frame> <handle>=<count,...>
 // on the frame numbering of the level lines (from=), so a pass that runs on one frame of two shows against the bloom.
 // Blits are counted too, by their destination with a tag in the low bits: 1 buffer copy, 2 fill, 3 upload (to the
 // texture), 4 texture copy (to the texture), 5 download (from the texture), 6 UAV clear.
@@ -2966,7 +2966,7 @@ static void fp_frame(u64 seq)
         for (int j = 0; j < LV_LINE; j++) { if (j & 1) odd += fp[i].c[j]; else even += fp[i].c[j]; }
         u64 big = even > odd ? even : odd, diff = even > odd ? even - odd : odd - even;
         if (diff >= 2 && diff * 5 >= big) {
-            int k = snprintf(line, sizeof line, "winmac_metal: frame pipes from=%llu %#llx=", (unsigned long long)(seq + 1 - LV_LINE), (unsigned long long)fp[i].h);
+            int k = snprintf(line, sizeof line, "silica_metal: frame pipes from=%llu %#llx=", (unsigned long long)(seq + 1 - LV_LINE), (unsigned long long)fp[i].h);
             for (int j = 0; j < LV_LINE; j++) k += snprintf(line + k, sizeof line - k, j ? ",%u" : "%u", fp[i].c[j]);
             fprintf(stderr, "%s\n", line);
         }
@@ -2975,19 +2975,19 @@ static void fp_frame(u64 seq)
     fp_col = 0;
 }
 
-// mac: WINMAC_METAL_CAPTURE=<folder> (with WINMAC_METAL_FRAME_LEVELS, and MTL_CAPTURE_ENABLED=1 in the environment):
+// mac: SILICA_METAL_CAPTURE=<folder> (with SILICA_METAL_FRAME_LEVELS, and MTL_CAPTURE_ENABLED=1 in the environment):
 // once, when the frame levels see the lamps' bloom alternating (eight frames in a row, every other one with under half
 // the near-white pixels of the frames beside it), the next two frames are captured as a GPU trace
 // (<folder>/burst-<frame>.gputrace) for Xcode: one lit frame and one dark one, every pass of both.
 static _Atomic int cap_state; // 0 waiting, 1 wanted, 2 capturing, 3 done
 static u64 cap_from;
-static u64 cap_frames = 2; // frames captured; 1 with WINMAC_METAL_CAPTURE_AT
+static u64 cap_frames = 2; // frames captured; 1 with SILICA_METAL_CAPTURE_AT
 static const char *cap_name = "burst";
 static unsigned cap_w[8];
 static void cap_note(u64 seq, unsigned white)
 {
     static const char *dir = (const char *)1;
-    if (dir == (const char *)1) dir = getenv("WINMAC_METAL_CAPTURE");
+    if (dir == (const char *)1) dir = getenv("SILICA_METAL_CAPTURE");
     if (!dir || dir[0] != '/' || atomic_load(&cap_state) != 0) return;
     cap_w[seq % 8] = white;
     if (seq < 8) return;
@@ -3005,10 +3005,10 @@ static void cap_present(u64 seq)
 {
     int st = atomic_load(&cap_state);
     if (st == 1) {
-        const char *dir = getenv("WINMAC_METAL_CAPTURE");
+        const char *dir = getenv("SILICA_METAL_CAPTURE");
         MTLCaptureManager *m = [MTLCaptureManager sharedCaptureManager];
         if (![m supportsDestination:MTLCaptureDestinationGPUTraceDocument]) {
-            fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: no GPU trace capture here (MTL_CAPTURE_ENABLED=1 unset?)\n");
+            fprintf(stderr, "silica_metal: SILICA_METAL_CAPTURE: no GPU trace capture here (MTL_CAPTURE_ENABLED=1 unset?)\n");
             atomic_store(&cap_state, 3);
             return;
         }
@@ -3020,34 +3020,34 @@ static void cap_present(u64 seq)
         if ([m startCaptureWithDescriptor:d error:&e]) {
             cap_from = seq;
             atomic_store(&cap_state, 2);
-            fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: frames %llu to %llu are captured to %s\n",
+            fprintf(stderr, "silica_metal: SILICA_METAL_CAPTURE: frames %llu to %llu are captured to %s\n",
                     (unsigned long long)seq + 1, (unsigned long long)(seq + cap_frames), d.outputURL.path.UTF8String);
         } else {
-            fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: the capture did not start: %s\n", e.localizedDescription.UTF8String ?: "?");
+            fprintf(stderr, "silica_metal: SILICA_METAL_CAPTURE: the capture did not start: %s\n", e.localizedDescription.UTF8String ?: "?");
             atomic_store(&cap_state, 3);
         }
     } else if (st == 2 && seq >= cap_from + cap_frames) {
         [[MTLCaptureManager sharedCaptureManager] stopCapture];
         atomic_store(&cap_state, 3);
-        fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: the capture ended after frame %llu\n", (unsigned long long)seq);
+        fprintf(stderr, "silica_metal: SILICA_METAL_CAPTURE: the capture ended after frame %llu\n", (unsigned long long)seq);
     }
 }
 
-// mac: WINMAC_METAL_CAPTURE_AT=<n> (the launcher then sets MTL_CAPTURE_ENABLED=1, and WINMAC_METAL_CAPTURE to the
+// mac: SILICA_METAL_CAPTURE_AT=<n> (the launcher then sets MTL_CAPTURE_ENABLED=1, and SILICA_METAL_CAPTURE to the
 // Desktop unless set): the frame after present n is captured as a GPU trace (<folder>/frame-<n+1>.gputrace) for
 // Xcode, without the frame levels; compute pipelines' functions are labelled "c <FNV-1a of the DXIL>" (the saved
-// translation's .cdxil has the same hash) and compute encoders carry the pipeline handles (WINMAC_METAL_LABELS).
+// translation's .cdxil has the same hash) and compute encoders carry the pipeline handles (SILICA_METAL_LABELS).
 // Count a minute in the world as about 1300 presents.
 static long long cap_at(void)
 {
     static long long at = -2;
     if (at == -2) {
-        const char *e = getenv("WINMAC_METAL_CAPTURE_AT"), *dir = getenv("WINMAC_METAL_CAPTURE");
+        const char *e = getenv("SILICA_METAL_CAPTURE_AT"), *dir = getenv("SILICA_METAL_CAPTURE");
         at = e && *e && dir && dir[0] == '/' ? atoll(e) : -1;
     }
     return at;
 }
-// WINMAC_METAL_CAPTURE_SUBMITS=<a>-<b> (with WINMAC_METAL_CAPTURE_AT=<n>): only the title's submits a to b of the
+// SILICA_METAL_CAPTURE_SUBMITS=<a>-<b> (with SILICA_METAL_CAPTURE_AT=<n>): only the title's submits a to b of the
 // frame after present n go into the trace (counted from 0), small enough for Xcode's full profile (a whole frame
 // gets only the lite one); every submit of that frame logs its index and GPU time.
 static long long cap_sub_a = -2, cap_sub_b = -1;
@@ -3056,7 +3056,7 @@ static int cap_sub_next;          // the next submit's index in it
 static int cap_sub_on(void)
 {
     if (cap_sub_a == -2) {
-        const char *e = getenv("WINMAC_METAL_CAPTURE_SUBMITS");
+        const char *e = getenv("SILICA_METAL_CAPTURE_SUBMITS");
         cap_sub_a = -1;
         if (e && *e) {
             char *end = NULL;
@@ -3076,10 +3076,10 @@ static int cap_sub_begin(void)
         MTLCaptureDescriptor *d = [MTLCaptureDescriptor new];
         d.captureObject = device;
         d.destination = MTLCaptureDestinationGPUTraceDocument;
-        d.outputURL = [NSURL fileURLWithPath:[NSString stringWithFormat:@"%s/submits-%lld-%lld.gputrace", getenv("WINMAC_METAL_CAPTURE"), cap_sub_a, cap_sub_b]];
+        d.outputURL = [NSURL fileURLWithPath:[NSString stringWithFormat:@"%s/submits-%lld-%lld.gputrace", getenv("SILICA_METAL_CAPTURE"), cap_sub_a, cap_sub_b]];
         NSError *e = nil;
-        if ([m startCaptureWithDescriptor:d error:&e]) fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: submits %lld to %lld are captured to %s\n", cap_sub_a, cap_sub_b, d.outputURL.path.UTF8String);
-        else fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: the capture did not start: %s\n", e.localizedDescription.UTF8String ?: "?");
+        if ([m startCaptureWithDescriptor:d error:&e]) fprintf(stderr, "silica_metal: SILICA_METAL_CAPTURE: submits %lld to %lld are captured to %s\n", cap_sub_a, cap_sub_b, d.outputURL.path.UTF8String);
+        else fprintf(stderr, "silica_metal: SILICA_METAL_CAPTURE: the capture did not start: %s\n", e.localizedDescription.UTF8String ?: "?");
     }
     return k;
 }
@@ -3088,7 +3088,7 @@ static void cap_sub_end(int k)
 {
     if (k >= 0 && k == cap_sub_b && [MTLCaptureManager sharedCaptureManager].isCapturing) {
         [[MTLCaptureManager sharedCaptureManager] stopCapture];
-        fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: the capture ended after submit %d\n", k);
+        fprintf(stderr, "silica_metal: SILICA_METAL_CAPTURE: the capture ended after submit %d\n", k);
     }
 }
 static void cap_at_present(void)
@@ -3097,12 +3097,12 @@ static void cap_at_present(void)
     long long at = cap_at();
     if (at < 0) return;
     u64 seq = n++;
-    // WINMAC_METAL_CAPTURE_TRIGGER=<file> (with WINMAC_METAL_CAPTURE_AT, e.g. a far frame): when the file appears it
+    // SILICA_METAL_CAPTURE_TRIGGER=<file> (with SILICA_METAL_CAPTURE_AT, e.g. a far frame): when the file appears it
     // is read and deleted, and the frame after this present is the one: "a-b" captures its submits a to b, "list"
     // only logs every submit's index and GPU time (nothing captured), anything else the whole frame. Checked every
     // 8 presents.
     { static const char *trig = (const char *)-1; static long long trig_at = -1;
-      if (trig == (const char *)-1) { trig = getenv("WINMAC_METAL_CAPTURE_TRIGGER"); if (trig && !*trig) trig = NULL; }
+      if (trig == (const char *)-1) { trig = getenv("SILICA_METAL_CAPTURE_TRIGGER"); if (trig && !*trig) trig = NULL; }
       if (trig && seq % 8 == 0 && !atomic_load(&cap_sub_frame) && ![MTLCaptureManager sharedCaptureManager].isCapturing) {
           FILE *f = fopen(trig, "r");
           if (f) {
@@ -3115,7 +3115,7 @@ static void cap_at_present(void)
               else if (end != buf && end && *end == '-') { cap_sub_a = a; cap_sub_b = strtoll(end + 1, NULL, 10); }
               else { cap_sub_a = -1; cap_sub_b = -1; }
               trig_at = (long long)seq;
-              fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE_TRIGGER: the frame after present %llu (%s)\n", (unsigned long long)seq,
+              fprintf(stderr, "silica_metal: SILICA_METAL_CAPTURE_TRIGGER: the frame after present %llu (%s)\n", (unsigned long long)seq,
                       cap_sub_a >= 1000000 ? "submit list" : cap_sub_a >= 0 ? "submits" : "whole frame");
           }
       }
@@ -3123,7 +3123,7 @@ static void cap_at_present(void)
     if (cap_sub_on()) {
         if ((long long)seq == at) { cap_sub_next = 0; atomic_store(&cap_sub_frame, 1); }
         else if (atomic_exchange(&cap_sub_frame, 0)) {
-            fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: the frame had %d submits\n", cap_sub_next);
+            fprintf(stderr, "silica_metal: SILICA_METAL_CAPTURE: the frame had %d submits\n", cap_sub_next);
             if ([MTLCaptureManager sharedCaptureManager].isCapturing) [[MTLCaptureManager sharedCaptureManager] stopCapture];
         }
         return;
@@ -3187,7 +3187,7 @@ static void frame_levels(id<MTLCommandBuffer> commands, id<MTLTexture> plane)
         cap_note(seq, white);
         u64 n = seq;
         lv_done++;
-        const char *dir = getenv("WINMAC_METAL_FRAME_SHOTS");
+        const char *dir = getenv("SILICA_METAL_FRAME_SHOTS");
         if (dir && dir[0] == '/' && (n % 250 == 0 || lv_shot_window(time(NULL)))) {
             char path[1024];
             snprintf(path, sizeof path, "%s/levels-%llu.ppm", dir, (unsigned long long)n);
@@ -3202,7 +3202,7 @@ static void frame_levels(id<MTLCommandBuffer> commands, id<MTLTexture> plane)
         lv_white[seq % LV_LINE] = white;
         if (seq % LV_LINE == LV_LINE - 1) {
             char line[LV_LINE * 24 + 128];
-            int k = snprintf(line, sizeof line, "winmac_metal: frame levels t=%ld n=%d from=%llu m=", (long)time(NULL), LV_LINE,
+            int k = snprintf(line, sizeof line, "silica_metal: frame levels t=%ld n=%d from=%llu m=", (long)time(NULL), LV_LINE,
                              (unsigned long long)(seq + 1 - LV_LINE));
             for (int i = 0; i < LV_LINE; i++) k += snprintf(line + k, sizeof line - k, i ? ",%u" : "%u", lv_mean[i]);
             k += snprintf(line + k, sizeof line - k, " w=");
@@ -3215,16 +3215,16 @@ static void frame_levels(id<MTLCommandBuffer> commands, id<MTLTexture> plane)
 
 // `pipes_left` and `pipes_done`: the PE side's pipeline queue, for the counter's shader rows.
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, pipes_left, pipes_done; };
-// WINMAC_METAL_NATIVE_LOD_BIAS (sahib453/WinMac 1915d21): the D3D12 sampler's MipLODBias goes into
+// SILICA_METAL_NATIVE_LOD_BIAS (the original project 1915d21): the D3D12 sampler's MipLODBias goes into
 // MTLSamplerDescriptor.lodBias and the converter's software bias (IR flag 8) is left off. On by default on Apple 10,
 // whose software bias was dropped; 1 turns it on for Apple 7-9, 0 off.
 static int native_lod_bias_on(void)
 {
-#if WINMAC_HAVE_MTL4
+#if SILICA_HAVE_MTL4
     static int v = -1;
     if (v < 0) {
         if (@available(macOS 26.0, *)) {
-            const char *e = getenv("WINMAC_METAL_NATIVE_LOD_BIAS");
+            const char *e = getenv("SILICA_METAL_NATIVE_LOD_BIAS");
             v = (e && e[0]) ? (strcmp(e, "0") != 0) : (gpu_family >= 1010 ? 1 : 0);
         } else {
             v = 0;
@@ -3287,7 +3287,7 @@ static NTSTATUS present(void *p)
         id<MTLTexture> src = a->texture ? OBJ(a->texture) : nil;
         int filter = pipeline ? present_filter() : 0;
         id<MTLTexture> present_src = src;
-        // WINMAC_METAL_PRESENT_DETACH: the title's output and UI overlay copied, so the drawable passes read only ours.
+        // SILICA_METAL_PRESENT_DETACH: the title's output and UI overlay copied, so the drawable passes read only ours.
         // MetalFX spatial scaling (filter 2) reads the copy too: its blit waits on the present side's fence (pqf).
         int detach = present_detach() && pfence;
         id<MTLTexture> ov_tex = a->overlay ? OBJ(a->overlay) : nil;
@@ -3337,7 +3337,7 @@ static NTSTATUS present(void *p)
             fg_snap_w = 0;
             fg_snap_h = 0;
             if (has_snap && src && pipeline && fg_depth_r32f && fg_motion_snap) {
-#if WINMAC_HAVE_MFX_FG
+#if SILICA_HAVE_MFX_FG
                 if (@available(macOS 26.0, *)) {
                     NSUInteger in_w = snap_w, in_h = snap_h;
                     NSUInteger out_w = src.width, out_h = src.height;
@@ -3414,7 +3414,7 @@ static NTSTATUS present(void *p)
                                 id<MTLCommandBuffer> cb_interp = pq ? [pqueue commandBuffer] : [queue commandBuffer];
                                 if (pq) [cb_interp encodeWaitForEvent:pevent value:pseq];
                                 else mtl4_sync_to_m3(cb_interp);
-                                // WINMAC_METAL_PRESENT_QUEUE: on the present queue, its own fence orders its passes.
+                                // SILICA_METAL_PRESENT_QUEUE: on the present queue, its own fence orders its passes.
                                 id<MTLFence> qfence = pq ? pfence : fence;
                                 id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
                                 [fg_blit waitForFence:qfence];
@@ -3458,7 +3458,7 @@ static NTSTATUS present(void *p)
                                 u64 fg_seq = ++fg_interp_count;
                                 if (fg_seq == 1) {
                                     fprintf(stderr,
-                                            "winmac_metal: MetalFX Frame Generation active (world=%lux%lu fmt=%lu, mv/depth=%lux%lu, mv_scale=%.2f,%.2f, near=%.3f far=%.1f fov=%.1f dt=%.4f, drawable=%lux%lu)\n",
+                                            "silica_metal: MetalFX Frame Generation active (world=%lux%lu fmt=%lu, mv/depth=%lux%lu, mv_scale=%.2f,%.2f, near=%.3f far=%.1f fov=%.1f dt=%.4f, drawable=%lux%lu)\n",
                                             (unsigned long)out_w, (unsigned long)out_h, (unsigned long)src.pixelFormat,
                                             (unsigned long)in_w, (unsigned long)in_h, mv_sx, mv_sy,
                                             near_p, far_p, fov_d, dt,
@@ -3517,7 +3517,7 @@ static NTSTATUS present(void *p)
                                         if (error_word) atomic_fetch_add(error_word, 1);
                                         static _Atomic u64 fgsaid;
                                         if (atomic_fetch_add(&fgsaid, 1) < 4)
-                                            fprintf(stderr, "winmac_metal: fg interp command buffer failed: code %ld, %s\n",
+                                            fprintf(stderr, "silica_metal: fg interp command buffer failed: code %ld, %s\n",
                                                     (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
                                     } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                                                && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
@@ -3587,10 +3587,10 @@ static NTSTATUS present(void *p)
         }
         id<MTLTexture> plane = pipeline ? present_src : nil;
         id<MTLTexture> scaled = (filter == 2 && plane) ? fx_prepare(plane, target) : nil;
-#ifdef WINMAC_HAVE_FSR4
+#ifdef SILICA_HAVE_FSR4
         // Counts presents: an upscale that does not follow the last one by one present starts FSR 4's history again.
         if (fsr4_requested() && atomic_fetch_add(&fsr4_presents, 1) == 1799 && !atomic_load(&fsr4_encoded))
-            fprintf(stderr, "winmac_metal: FSR 4 requested but no neural frame encoded in 1800 presents; check the temporal input path\n");
+            fprintf(stderr, "silica_metal: FSR 4 requested but no neural frame encoded in 1800 presents; check the temporal input path\n");
 #endif
         if (scaled) {
             id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
@@ -3642,7 +3642,7 @@ static NTSTATUS present(void *p)
             if (done.status == MTLCommandBufferStatusError) {
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)
-                    fprintf(stderr, "winmac_metal: present command buffer failed: code %ld, %s\n",
+                    fprintf(stderr, "silica_metal: present command buffer failed: code %ld, %s\n",
                             (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
             }
         }];
@@ -3718,10 +3718,10 @@ static int lift_readonly(u64 va, u64 len)
 // 4: wraps PE memory [va, va + len) as a shared, untracked Metal buffer with
 // no copy, and makes it resident. Both ends must be page-aligned. Called with
 // `ok` 2 the buffer is made and not made resident: call 17 does that, before
-// the first submission whose work reaches it (WINMAC_METAL_LAZY_RESIDENCY).
+// the first submission whose work reaches it (SILICA_METAL_LAZY_RESIDENCY).
 struct wrap_args { u64 va, len, ok, handle, gpu; };
 enum { WRAP_RETRIES = 2 };
-// WINMAC_METAL_CPU_TIMES=1: where a wrap's time goes (lifting the Mach protections, creating the buffer, making it resident).
+// SILICA_METAL_CPU_TIMES=1: where a wrap's time goes (lifting the Mach protections, creating the buffer, making it resident).
 static _Atomic u64 wrap_split_ns[3];
 static NTSTATUS wrap(void *p)
 {
@@ -3729,17 +3729,17 @@ static NTSTATUS wrap(void *p)
     int deferred = a->ok == 2;
     a->ok = 0;
     static int split_on = -1;
-    if (split_on < 0) split_on = getenv("WINMAC_METAL_CPU_TIMES") != NULL;
+    if (split_on < 0) split_on = getenv("SILICA_METAL_CPU_TIMES") != NULL;
     u64 wt0 = split_on ? now_ns() : 0, wt1 = 0, wt2 = 0;
     @autoreleasepool {
-#ifdef WINMAC_HOST_BUILD
+#ifdef SILICA_HOST_BUILD
         // The library lifted the pages and shared them; this call's mapping
         // of them lives as long as the buffer.
         if (!host_in) return 0;
         if ((uintptr_t)host_in & 0x3fffull) {
             static _Atomic u64 odd;
             if (atomic_fetch_add(&odd, 1) < 8)
-                fprintf(stderr, "winmac_metal: host: wrap va=0x%llx len=%llu not on a 16 KiB page: refused\n", a->va, a->len);
+                fprintf(stderr, "silica_metal: host: wrap va=0x%llx len=%llu not on a 16 KiB page: refused\n", a->va, a->len);
             return 0;
         }
         mach_vm_address_t host_base = host_in_base;
@@ -3758,12 +3758,12 @@ static NTSTATUS wrap(void *p)
         id<MTLBuffer> b = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)a->va length:a->len
                                                     options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
                                                 deallocator:nil];
-        // WINMAC_METAL_WRAP_RETRY=1: Wine's write watch can set pages read-only
+        // SILICA_METAL_WRAP_RETRY=1: Wine's write watch can set pages read-only
         // again on another thread between the lift and the wrap, and newBufferWithBytesNoCopy then refuses the range,
         // whose views read nothing from then on. Lift again and retry, up to WRAP_RETRIES times, while a lift changes
         // something.
         static int retry_on = -1;
-        if (retry_on < 0) { const char *e = getenv("WINMAC_METAL_WRAP_RETRY"); retry_on = e && atoi(e); }
+        if (retry_on < 0) { const char *e = getenv("SILICA_METAL_WRAP_RETRY"); retry_on = e && atoi(e); }
         for (int k = 1; retry_on && !b && k <= WRAP_RETRIES; k++) {
             int lifted = lift_readonly(a->va, a->len);
             b = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)a->va length:a->len
@@ -3771,7 +3771,7 @@ static NTSTATUS wrap(void *p)
                                      deallocator:nil];
             static _Atomic u64 retry_said;
             if (atomic_fetch_add(&retry_said, 1) < 16) {
-                fprintf(stderr, "winmac_metal: wrap retry %d of %d (%d read-only subregions lifted again): %s\n",
+                fprintf(stderr, "silica_metal: wrap retry %d of %d (%d read-only subregions lifted again): %s\n",
                         k, WRAP_RETRIES, lifted, b ? "made" : "still refused");
             }
             if (!b && lifted == 0) break;
@@ -3830,7 +3830,7 @@ static NTSTATUS resident(void *p)
 // texture also leaves the residency set.
 static void prune_empty_tex_heaps(void);
 static void keep_heaps(NSUInteger out[3]);
-// WINMAC_SHADOW_26=1 (sahib453/WinMac 313d6f9, tools/metal/bridge/shadow-blur.h there; inline here): the shadow
+// SILICA_SHADOW_26=1 (the original project 313d6f9, tools/metal/bridge/shadow-blur.h there; inline here): the shadow
 // map's two 3860-byte 8x8 blur passes (fnv 44a3ac0f2cbcd297 horizontal, 8fc77a7b0f9d3c54 vertical) as one paired
 // kernel that writes two texels a thread. The kernel checks the parameters and extents on the GPU and hands the
 // original dispatch an indirect record when it cannot take one; after three extent misses in a row an axis keeps
@@ -4015,7 +4015,7 @@ static id<MTLBuffer> shadowEncode(id<MTLCommandBuffer> commands, id<MTLComputeCo
 struct release_args { u64 handle; };
 static void conc_drop(u64 handle);
 // Bumped whenever a heap-backed texture is released or a texture heap is pruned: it ends the "heap too full" hints
-// of alloc_private_texture (WINMAC_METAL_TEX_HEAP_CACHE, sahib453/WinMac 4ff0e53).
+// of alloc_private_texture (SILICA_METAL_TEX_HEAP_CACHE, the original project 4ff0e53).
 static _Atomic u64 tex_heap_free_gen = 1;
 
 static NTSTATUS release_handle(void *p)
@@ -4063,7 +4063,7 @@ static NTSTATUS release_handle(void *p)
 }
 
 // The converter's C API (Apple's Metal shader converter), loaded at run time
-// from WINMAC_MSC_LIB. The shader's DXIL container carries its root
+// from SILICA_MSC_LIB. The shader's DXIL container carries its root
 // signature, which the converter honours.
 typedef struct IRCompiler IRCompiler;
 typedef struct IRObject IRObject;
@@ -4113,10 +4113,10 @@ static int load_converter(char *err, size_t errlen)
     pthread_mutex_lock(&converter_lock);
     int ok = ir.CompilerCreate != NULL;
     if (!ok) {
-        const char *path = getenv("WINMAC_MSC_LIB");
+        const char *path = getenv("SILICA_MSC_LIB");
         void *h = path ? dlopen(path, RTLD_NOW | RTLD_LOCAL) : NULL;
         ok = h != NULL;
-        if (!h) snprintf(err, errlen, "dlopen %s: %s", path ? path : "(WINMAC_MSC_LIB unset)", dlerror());
+        if (!h) snprintf(err, errlen, "dlopen %s: %s", path ? path : "(SILICA_MSC_LIB unset)", dlerror());
 #define SYM(field, name) if (ok && !(*(void **)&ir.field = dlsym(h, name))) { snprintf(err, errlen, "missing %s", name); ok = 0; }
         SYM(CompilerDestroy, "IRCompilerDestroy")
         SYM(ObjectCreateFromDXIL, "IRObjectCreateFromDXIL") SYM(CompileAndLink, "IRCompilerAllocCompileAndLink")
@@ -4155,12 +4155,12 @@ static int load_converter(char *err, size_t errlen)
 // minimum LOD clamp 4, LOD bias 8 (below Apple 10), position invariance 16,
 // sample NaN to zero 32 (below Apple 10), D3DMetal's 0x80 and 0x100 (below
 // Apple 10), and 0x600.
-// mac: WINMAC_METAL_NATIVE_SAMPLES=1 keeps sample NaN
+// mac: SILICA_METAL_NATIVE_SAMPLES=1 keeps sample NaN
 // to zero (32) on Apple 10 too (the layer then also leaves biased compute
-// samples to the converter); off until measured. WINMAC_METAL_IR_FLAGS (a
+// samples to the converter); off until measured. SILICA_METAL_IR_FLAGS (a
 // number, 0x... allowed) replaces the whole set, for diagnostics. The IR cache
 // keys on the flags (ir_cache_key).
-// WINMAC_METAL_IMMUTABLE_ARGS (after macncheese's MACBOX_METAL_SHADER_V1/V2; unset is 0): the
+// SILICA_METAL_IMMUTABLE_ARGS (after macncheese's MACBOX_METAL_SHADER_V1/V2; unset is 0): the
 // root arguments at buffer 2 are marked immutable in converted pipelines, so Metal's compiler may
 // keep them in registers. They are copied per command into disjoint slices of the submission's
 // argument buffer (or setBytes) and never written by the GPU; the heaps at 0 and 1 stay mutable.
@@ -4169,15 +4169,15 @@ static int immutable_args(void)
 {
     static int mode = -1;
     if (mode < 0) {
-        const char *v = getenv("WINMAC_METAL_IMMUTABLE_ARGS");
+        const char *v = getenv("SILICA_METAL_IMMUTABLE_ARGS");
         mode = (v && v[0]) ? atoi(v) : 0;
-        if (mode) fprintf(stderr, "winmac_metal: root arguments immutable in %s pipelines (WINMAC_METAL_IMMUTABLE_ARGS=%d)\n",
+        if (mode) fprintf(stderr, "silica_metal: root arguments immutable in %s pipelines (SILICA_METAL_IMMUTABLE_ARGS=%d)\n",
                           mode >= 2 ? "compute and render" : "compute", mode);
     }
     return mode;
 }
 
-// WINMAC_METAL_FAST_IR (after macncheese's MACBOX_METAL_FAST_IR; unset is 0): `1` converts
+// SILICA_METAL_FAST_IR (after macncheese's MACBOX_METAL_FAST_IR; unset is 0): `1` converts
 // without bounds checks (1), sample NaN to zero (32) and loop yield; `2` also without positions
 // inf to NaN (2), position invariance (16), 0x100, globally coherent views and FP64 emulation.
 // Less code in every shader, but an access out of range is the GPU's to run. The IR cache keys on it.
@@ -4185,11 +4185,11 @@ static int fast_ir_mode(void)
 {
     static int mode = -1;
     if (mode < 0) {
-        const char *v = getenv("WINMAC_METAL_FAST_IR");
+        const char *v = getenv("SILICA_METAL_FAST_IR");
         mode = (v && v[0]) ? atoi(v) : 0;
         if (mode < 0) mode = 0;
         if (mode > 2) mode = 2;
-        if (mode) fprintf(stderr, "winmac_metal: shaders converted with fewer checks (WINMAC_METAL_FAST_IR=%d)\n", mode);
+        if (mode) fprintf(stderr, "silica_metal: shaders converted with fewer checks (SILICA_METAL_FAST_IR=%d)\n", mode);
     }
     return mode;
 }
@@ -4198,10 +4198,10 @@ static uint64_t ir_compat_flags(void)
 {
     static int native_samples = -1;
     if (native_samples < 0) {
-        const char *e = getenv("WINMAC_METAL_NATIVE_SAMPLES");
+        const char *e = getenv("SILICA_METAL_NATIVE_SAMPLES");
         native_samples = e && strcmp(e, "1") == 0;
     }
-    const char *forced = getenv("WINMAC_METAL_IR_FLAGS");
+    const char *forced = getenv("SILICA_METAL_IR_FLAGS");
     if (forced && forced[0]) return (uint64_t)strtoull(forced, NULL, 0);
     int family = gpu_family;
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
@@ -4213,16 +4213,16 @@ static uint64_t ir_compat_flags(void)
     int fast = fast_ir_mode();
     if (fast >= 1) flags &= ~(uint64_t)(1 | 32);
     if (fast >= 2) flags &= ~(uint64_t)(2 | 16 | 0x100);
-    // WINMAC_METAL_BOUNDS (sahib453/WinMac 19056f1): 0 converts without bounds checks, 1 keeps them (over FAST_IR).
+    // SILICA_METAL_BOUNDS (the original project 19056f1): 0 converts without bounds checks, 1 keeps them (over FAST_IR).
     // Unset: as above (off on Apple 10 upstream; here FAST_IR decides).
     static int bounds = -1;
-    if (bounds < 0) { const char *e = getenv("WINMAC_METAL_BOUNDS"); bounds = e && e[0] ? strcmp(e, "0") != 0 : -2; }
+    if (bounds < 0) { const char *e = getenv("SILICA_METAL_BOUNDS"); bounds = e && e[0] ? strcmp(e, "0") != 0 : -2; }
     if (bounds == 0) flags &= ~(uint64_t)1;
     if (bounds == 1) flags |= 1;
     return flags;
 }
 
-// Loop yield: on Apple 9/10 unless WINMAC_METAL_FAST_IR is set. WINMAC_METAL_IR_YIELD=0/1 (sahib453/WinMac
+// Loop yield: on Apple 9/10 unless SILICA_METAL_FAST_IR is set. SILICA_METAL_IR_YIELD=0/1 (the original project
 // a1b0142) decides it either way.
 static int ir_yield_default(void)
 {
@@ -4233,10 +4233,10 @@ static int ir_yield_enabled(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("WINMAC_METAL_IR_YIELD");
+        const char *e = getenv("SILICA_METAL_IR_YIELD");
         if (e && e[0]) on = strcmp(e, "0") != 0;
         else on = ir_yield_default();
-        if (e && e[0]) fprintf(stderr, "winmac_metal: converter loop yield %s (WINMAC_METAL_IR_YIELD)\n", on ? "on" : "off");
+        if (e && e[0]) fprintf(stderr, "silica_metal: converter loop yield %s (SILICA_METAL_IR_YIELD)\n", on ? "on" : "off");
     }
     return on;
 }
@@ -4305,7 +4305,7 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     // Loop yield, coherence and FP64 are not flags: the mode too, where set (unset keeps the old keys).
     uint32_t fast = (uint32_t)fast_ir_mode();
     if (fast) CC_SHA256_Update(&ctx, &fast, sizeof fast);
-    // A loop yield other than the default (WINMAC_METAL_IR_YIELD) is another library too.
+    // A loop yield other than the default (SILICA_METAL_IR_YIELD) is another library too.
     if (ir_yield_enabled() != ir_yield_default()) {
         uint32_t yield = 0x59454c44u | (uint32_t)ir_yield_enabled();
         CC_SHA256_Update(&ctx, &yield, sizeof yield);
@@ -4325,7 +4325,7 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
 
 static void on_big_stack(void (^body)(void));
 
-#ifndef WINMAC_HOST_BUILD
+#ifndef SILICA_HOST_BUILD
 // For the native host (host_forward): each converted program's VMIR blob
 // (the IR cache file's bytes: entry name, reflection, metallib), by cache
 // key, kept from the start when the host runs the entries (ir_keep_blobs).
@@ -4352,7 +4352,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     static const uint32_t IR_MAGIC = 0x564D4952u; // "VMIR"
     id<MTLLibrary> library = nil;
     NSString *entry = nil, *reflected = nil;
-#ifdef WINMAC_HOST_BUILD
+#ifdef SILICA_HOST_BUILD
     // The native host: `dxil` is a VMIR blob the library converted (the
     // converter is x86_64; host_forward), at an offset in the call's range.
     {
@@ -4557,7 +4557,7 @@ static id<MTLFunction> convert(u64 dxil, u64 len, char *err, size_t errlen, NSSt
     return convert_as(dxil, len, PLAIN, NULL, 0, err, errlen, json);
 }
 
-#ifndef WINMAC_HOST_BUILD
+#ifndef SILICA_HOST_BUILD
 // For the native host (host_forward): a program's VMIR blob, converted here
 // when it has none yet (convert_as keeps it, ir_keep_blob).
 static NSData *convert_blob(u64 dxil, u64 len, int mode, int dual, char *err, size_t errlen)
@@ -4616,7 +4616,7 @@ static void on_big_stack(void (^body)(void))
 struct pipeline_args { u64 kind, dxil, len, ok, handle, threads_x, threads_y, threads_z, convert_us, build_us; char err[256]; };
 // The blit option that moves a combined depth-stencil texture's depth plane
 // to or from a buffer (Metal refuses such a blit without one); none for any
-// other texture (WINMAC_METAL_DEPTH_PLANE_COPY).
+// other texture (SILICA_METAL_DEPTH_PLANE_COPY).
 static MTLBlitOption depth_plane_option(id<MTLTexture> t)
 {
     switch (t.pixelFormat) {
@@ -4628,13 +4628,13 @@ static MTLBlitOption depth_plane_option(id<MTLTexture> t)
     }
 }
 
-// WINMAC_METAL_COMPILE_RETRY=1: Apple's compiler service (MTLCompilerService, over XPC)
+// SILICA_METAL_COMPILE_RETRY=1: Apple's compiler service (MTLCompilerService, over XPC)
 // is sometimes interrupted or restarted while it makes a pipeline. The failure is then the service's, not the
 // pipeline's, and without a second try the pipeline stays missing for the whole run (its draws are dropped).
 static int is_transient_compiler_error(NSError *error)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("WINMAC_METAL_COMPILE_RETRY"); on = e && atoi(e); }
+    if (on < 0) { const char *e = getenv("SILICA_METAL_COMPILE_RETRY"); on = e && atoi(e); }
     if (!on || !error) return 0;
     NSString *desc = error.localizedDescription;
     if (!desc) return 0;
@@ -4645,7 +4645,7 @@ static int is_transient_compiler_error(NSError *error)
 // Runs `make` (an expression that assigns `pipeline` and sets `error`) once more, 50 ms later, after such a failure.
 #define RETRY_COMPILE(what, make) do { \
         if (!pipeline && is_transient_compiler_error(error)) { \
-            fprintf(stderr, "winmac_metal: compiler service interrupted; retrying " what " pipeline once\n"); \
+            fprintf(stderr, "silica_metal: compiler service interrupted; retrying " what " pipeline once\n"); \
             usleep(50000); \
             error = nil; \
             make; \
@@ -4659,7 +4659,7 @@ static int use_binary_archive(void)
     return on && binary_archive != nil;
 }
 
-// WINMAC_METAL_CONCURRENT_PIPES=<fnv,fnv,...> (the FNV-1a hashes `WINMAC_METAL_GPU_TIMES=1` logs for each
+// SILICA_METAL_CONCURRENT_PIPES=<fnv,fnv,...> (the FNV-1a hashes `SILICA_METAL_GPU_TIMES=1` logs for each
 // compute pipeline): runs of dispatches of these pipelines go to a concurrent encoder instead of the serial one
 // (their dispatches may overlap; the title's own barriers still apply, and the encoders stay ordered by fences).
 // Only for pipelines whose dispatches write independent cells; off by default.
@@ -4685,7 +4685,7 @@ static void conc_drop(u64 handle)
 
 static int labels_on(void);
 
-// WINMAC_DIRECT_MSL=<folder> (off unless set; docs/metal/DIRECT_BACKEND_PLAN.md): a compute program whose
+// SILICA_DIRECT_MSL=<folder> (off unless set; docs/metal/DIRECT_BACKEND_PLAN.md): a compute program whose
 // converter input (the container with its root signature) has the FNV-1a hash h runs `<folder>/<h>.metal`
 // (entry `main0`, tools/direct-p0/ll2msl.py) in place of the converter's function. The MSL binds as the
 // converter's output does (heap at 0, top-level arguments at 2), so nothing else changes; the converter still
@@ -4697,7 +4697,7 @@ static id<MTLFunction> direct_msl(u64 dxil, u64 len)
     static NSString *dir;
     static int state = -1;
     if (state < 0) {
-        const char *raw = getenv("WINMAC_DIRECT_MSL");
+        const char *raw = getenv("SILICA_DIRECT_MSL");
         state = 0;
         if (raw && raw[0]) {
             char buf[1024];
@@ -4708,7 +4708,7 @@ static id<MTLFunction> direct_msl(u64 dxil, u64 len)
             if (buf[0] == '/') {
                 dir = [NSString stringWithUTF8String:buf];
                 state = 1;
-                fprintf(stderr, "winmac_metal: compute programs from MSL where %s has one (WINMAC_DIRECT_MSL)\n", buf);
+                fprintf(stderr, "silica_metal: compute programs from MSL where %s has one (SILICA_DIRECT_MSL)\n", buf);
             }
         }
     }
@@ -4726,28 +4726,28 @@ static id<MTLFunction> direct_msl(u64 dxil, u64 len)
     id<MTLLibrary> lib = [device newLibraryWithSource:src options:co error:&err];
     id<MTLFunction> f = lib ? [lib newFunctionWithName:@"main0"] : nil;
     if (!f) {
-        fprintf(stderr, "winmac_metal: WINMAC_DIRECT_MSL: %s not used: %s\n", path.UTF8String,
+        fprintf(stderr, "silica_metal: SILICA_DIRECT_MSL: %s not used: %s\n", path.UTF8String,
                 err ? err.localizedDescription.UTF8String : "no main0");
         return nil;
     }
-    fprintf(stderr, "winmac_metal: WINMAC_DIRECT_MSL: compute program fnv %016llx from %s (%.0f ms)\n", h, path.UTF8String,
+    fprintf(stderr, "silica_metal: SILICA_DIRECT_MSL: compute program fnv %016llx from %s (%.0f ms)\n", h, path.UTF8String,
             (now_ns() - t) / 1e6);
     return f;
 }
 
 // Pipeline hints (after the srt54558 MacBox GDK fork's MACBOX_METAL_REQ_TPG / FWD_PROGRESS / CONTENTION_RELIEF; each off
-// unless set). WINMAC_METAL_REQ_TPG=1: compute and mesh pipelines are made with their thread group's size as
+// unless set). SILICA_METAL_REQ_TPG=1: compute and mesh pipelines are made with their thread group's size as
 // `requiredThreadsPerThreadgroup` / `requiredThreadsPerMeshThreadgroup` (macOS 26+), so the compiler can plan registers
-// for exactly that size. WINMAC_METAL_FWD_PROGRESS=weak|simd (1|2) and WINMAC_METAL_CONTENTION_RELIEF=none (1): the
+// for exactly that size. SILICA_METAL_FWD_PROGRESS=weak|simd (1|2) and SILICA_METAL_CONTENTION_RELIEF=none (1): the
 // compute pipeline's `forwardProgressUsage` and `contentionRelief` hints (macOS 27+). Set where the SDK and the OS have
 // the property (`respondsToSelector:`), so an older system leaves them out.
 static int req_tpg_on(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("WINMAC_METAL_REQ_TPG");
+        const char *e = getenv("SILICA_METAL_REQ_TPG");
         on = e && atoi(e) > 0;
-        if (on) fprintf(stderr, "winmac_metal: pipelines made with their required thread group size (WINMAC_METAL_REQ_TPG=1)\n");
+        if (on) fprintf(stderr, "silica_metal: pipelines made with their required thread group size (SILICA_METAL_REQ_TPG=1)\n");
     }
     return on;
 }
@@ -4756,9 +4756,9 @@ static int fwd_progress_mode(void)
 {
     static int mode = -1;
     if (mode < 0) {
-        const char *e = getenv("WINMAC_METAL_FWD_PROGRESS");
+        const char *e = getenv("SILICA_METAL_FWD_PROGRESS");
         mode = !e || !e[0] ? 0 : (!strcmp(e, "1") || !strcasecmp(e, "weak")) ? 1 : (!strcmp(e, "2") || !strcasecmp(e, "simd")) ? 2 : 0;
-        if (mode) fprintf(stderr, "winmac_metal: compute pipelines with forward-progress usage %d (WINMAC_METAL_FWD_PROGRESS)\n", mode);
+        if (mode) fprintf(stderr, "silica_metal: compute pipelines with forward-progress usage %d (SILICA_METAL_FWD_PROGRESS)\n", mode);
     }
     return mode;
 }
@@ -4767,9 +4767,9 @@ static int contention_relief_mode(void)
 {
     static int mode = -1;
     if (mode < 0) {
-        const char *e = getenv("WINMAC_METAL_CONTENTION_RELIEF");
+        const char *e = getenv("SILICA_METAL_CONTENTION_RELIEF");
         mode = e && (!strcmp(e, "1") || !strcasecmp(e, "none")) ? 1 : 0;
-        if (mode) fprintf(stderr, "winmac_metal: compute pipelines with contention relief %d (WINMAC_METAL_CONTENTION_RELIEF)\n", mode);
+        if (mode) fprintf(stderr, "silica_metal: compute pipelines with contention relief %d (SILICA_METAL_CONTENTION_RELIEF)\n", mode);
     }
     return mode;
 }
@@ -4818,11 +4818,11 @@ static NTSTATUS make_pipeline(void *p)
         if (!function) return 0;
         id<MTLFunction> direct = direct_msl(a->dxil, a->len);
         if (direct) function = direct;
-        // Labelled with the FNV-1a hash of the DXIL, which names the saved translation (WINMAC_SHADER_SAVE's
-        // .cdxil) the pipeline runs: the handle is not known yet. Only with WINMAC_METAL_FUNCTION_LABELS=1: in a
+        // Labelled with the FNV-1a hash of the DXIL, which names the saved translation (SILICA_SHADER_SAVE's
+        // .cdxil) the pipeline runs: the handle is not known yet. Only with SILICA_METAL_FUNCTION_LABELS=1: in a
         // capture run (13 Dec) pipelines were then made at ~2 a second instead of the cache's pace.
         static int fn_labels = -1;
-        if (fn_labels < 0) { const char *e = getenv("WINMAC_METAL_FUNCTION_LABELS"); fn_labels = e && strcmp(e, "0") != 0; }
+        if (fn_labels < 0) { const char *e = getenv("SILICA_METAL_FUNCTION_LABELS"); fn_labels = e && strcmp(e, "0") != 0; }
         if (fn_labels && labels_on()) {
             u64 h = 1469598103934665603ull;
             for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)HOST_AT(a->dxil))[i]) * 1099511628211ull;
@@ -4872,16 +4872,16 @@ static NTSTATUS make_pipeline(void *p)
             return 0;
         }
         a->handle = hand_out(pipeline);
-        const char *conc_list = getenv("WINMAC_METAL_CONCURRENT_PIPES");
+        const char *conc_list = getenv("SILICA_METAL_CONCURRENT_PIPES");
         const char *shadow = a->len == 3860 && a->threads_x == 8 && a->threads_y == 8 &&
-                             a->threads_z == 1 ? getenv("WINMAC_SHADOW_26") : NULL;
+                             a->threads_z == 1 ? getenv("SILICA_SHADOW_26") : NULL;
         BOOL blur = shadow && !strcmp(shadow, "1");
-        if (blur || conc_list || getenv("WINMAC_METAL_GPU_TIMES")) {
+        if (blur || conc_list || getenv("SILICA_METAL_GPU_TIMES")) {
             u64 h = 1469598103934665603ull;
             for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)HOST_AT(a->dxil))[i]) * 1099511628211ull;
             if (blur) shadowPrepare(device, a->handle, h);
-            if (getenv("WINMAC_METAL_GPU_TIMES"))
-                fprintf(stderr, "winmac_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx max threads %lu, width %lu, static tg memory %lu\n",
+            if (getenv("SILICA_METAL_GPU_TIMES"))
+                fprintf(stderr, "silica_metal: compute pipeline %#llx dxil %llu bytes fnv %016llx max threads %lu, width %lu, static tg memory %lu\n",
                         a->handle, a->len, h, (unsigned long)pipeline.maxTotalThreadsPerThreadgroup,
                         (unsigned long)pipeline.threadExecutionWidth, (unsigned long)pipeline.staticThreadgroupMemoryLength);
             char hex[17];
@@ -4890,7 +4890,7 @@ static NTSTATUS make_pipeline(void *p)
                 os_unfair_lock_lock(&conc_lock);
                 conc_handles[conc_n++] = a->handle;
                 os_unfair_lock_unlock(&conc_lock);
-                fprintf(stderr, "winmac_metal: pipeline %#llx (fnv %s) dispatches concurrently (WINMAC_METAL_CONCURRENT_PIPES)\n", a->handle, hex);
+                fprintf(stderr, "silica_metal: pipeline %#llx (fnv %s) dispatches concurrently (SILICA_METAL_CONCURRENT_PIPES)\n", a->handle, hex);
             }
         }
         a->ok = 1;
@@ -4935,7 +4935,7 @@ static NTSTATUS make_graphics(void *p)
         id<MTLFunction> first = a->kind == 3
             ? convert_as(a->first, a->first_len, EMULATED_VERTEX, &vertex_output, 0, a->err, sizeof(a->err), NULL)
             : convert(a->first, a->first_len, a->err, sizeof(a->err), &json);
-        // WINMAC_WIRE_OVERLAY: the title's vertex or mesh program with the coverage fragment program.
+        // SILICA_WIRE_OVERLAY: the title's vertex or mesh program with the coverage fragment program.
         if (wire) {
             if (!first || (a->kind != 1 && a->kind != 2)) {
                 if (first) SAY(a->err, "wire overlay: graphics kind %llu", a->kind);
@@ -5052,7 +5052,7 @@ static NTSTATUS make_graphics(void *p)
                                     for (int c = 0; c < 8; c++) if (d.colorAttachments[c].pixelFormat) [what appendFormat:@" %d:%lu/w%lu", c, (unsigned long)d.colorAttachments[c].pixelFormat, (unsigned long)d.colorAttachments[c].writeMask];
                                     [what appendFormat:@" depth %lu stencil %lu raster %d samples %lu", (unsigned long)d.depthAttachmentPixelFormat, (unsigned long)d.stencilAttachmentPixelFormat, d.rasterizationEnabled, (unsigned long)d.rasterSampleCount];
                                     [probe_render_adds addObject:what];
-                                    if (getenv("WINMAC_METAL_ARCHIVE_PROBE")[0] == '2') fprintf(stderr, "winmac_metal: archive probe add render %s\n", what.UTF8String);
+                                    if (getenv("SILICA_METAL_ARCHIVE_PROBE")[0] == '2') fprintf(stderr, "silica_metal: archive probe add render %s\n", what.UTF8String);
                                 }
                                 ARCHIVE_PROBE(1, d, [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil]);
                             }
@@ -5219,7 +5219,7 @@ static NTSTATUS make_depth(void *p)
 
 // The command stream: 64-bit words, each command a header word (kind in
 // bits 0-15, its length in words, header included, in bits 16-31) and its
-// operands. Kinds (crates/winmac-gpu/src/metal/stream.rs keeps the same):
+// operands. Kinds (crates/silica-gpu/src/metal/stream.rs keeps the same):
 enum {
     K_DISPATCH = 1,  // pipeline, resource heap, sampler heap, tlab address, tlab bytes, groups x y z, threads x y z
     K_BARRIER = 2,   // (nothing): earlier writes are visible to later commands
@@ -5264,12 +5264,12 @@ enum {
     K_EXPAND_RECTS_INDIRECT = 26,
     K_SPATIAL_UPSCALE = 27, // src tex, dst tex, in w, in h, out w, out h
     K_TEMPORAL_UPSCALE = 28, // color, depth, motion, exposure, reactive, dst, in w|h, out w|h, max render w|h, jitter x|y, mv scale x|y, pre-exposure|sharpness, flags, 0
-    // WINMAC_METAL_RT (crates/winmac-gpu/src/metal/rt.rs): Metal acceleration structures, built in list order.
+    // SILICA_METAL_RT (crates/silica-gpu/src/metal/rt.rs): Metal acceleration structures, built in list order.
     K_BUILD_BOTTOM = 29, // (usage bit 8: a refit in place, its scratch the refit's) structure, usage, scratch bytes, geometry count, the buffer unmapped title memory resolves to (0: none),
                          // then per geometry 13 words (rt_bottom)
     K_BUILD_TOP = 30, // structure, usage, scratch bytes, instance buffer, offset, count buffer, offset, most instances
     K_RT_VIEW = 31, // top-level structure, counts buffer (0: none), offset, width | height << 32, centre x | y, half span | top z,
-                    // low z | high z (float bits): the map of WINMAC_METAL_RT_VIEW into the view texture
+                    // low z | high z (float bits): the map of SILICA_METAL_RT_VIEW into the view texture
     K_RT_DECODE = 32, // pass (0: packed indices, 1: quantised positions, 2: plain 16-bit indices, 3: plain 32-bit indices, 4: float3 positions), source buffer, offset, output buffer, offset,
                       // count (triangles, vertices), argument (corner swap, stride), most (the vertices an index may name; 0: any),
                       // the buffer unmapped title memory resolves to (0: none; from such a source every read is 0):
@@ -5279,13 +5279,13 @@ enum {
     K_RT_POSITIONS = 33, // the pool's buffer, a copy's offset in it, the bytes of its header, the geometry's first triangle
                          // in the copy, its vertices, the buffer unmapped title memory resolves to (0: none), then the
                          // geometry's 13 words as the build has them (rt_bottom): its triangles' positions into the copy
-    K_DRAIN = 42,    // WINMAC_DRAIN_BEFORE: commit the command buffer here; 1: and wait until the GPU has run it
-    K_WIRE_RESOLVE = 45, // WINMAC_WIRE_OVERLAY (wire-overlay.h)
+    K_DRAIN = 42,    // SILICA_DRAIN_BEFORE: commit the command buffer here; 1: and wait until the GPU has run it
+    K_WIRE_RESOLVE = 45, // SILICA_WIRE_OVERLAY (wire-overlay.h)
  // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
 
 #if defined(__aarch64__)
-// Native ARM64 Wine (from sahib453/WinMac 38b4462, tools/metal/bridge/arm64-wine.h there; inline here).
+// Native ARM64 Wine (from the original project 38b4462, tools/metal/bridge/arm64-wine.h there; inline here).
 // On native arm64 Metal, `memoryBarrierWithScope:afterStages:beforeStages:` with
 // `MTLRenderStageFragment` in `afterStages` fails API validation and drops
 // fragment UAV ordering. Detect passes containing an in-pass barrier followed by
@@ -5310,7 +5310,7 @@ static int pass_has_inpass_barrier(const u64 *w, u64 words, u64 pos)
     return 0;
 }
 
-#define WINMAC_ARM64_SPLIT_RENDER_PASS() do { \
+#define SILICA_ARM64_SPLIT_RENDER_PASS() do { \
     u64 nxt = at + len; \
     while (nxt < a->words && (w[nxt] & 0xffff) == K_BARRIER) { \
         u64 nl = (w[nxt] >> 16) & 0xffff; \
@@ -5378,7 +5378,7 @@ static int pass_has_inpass_barrier(const u64 *w, u64 words, u64 pos)
         ENC_LABEL(render, 'R') \
         if (!render) { ok = 0; break; } \
         [render waitForFence:fence beforeStages:ALL_RENDER]; \
-        /* WINMAC_METAL_TBDR: END_RENDER updated rfence; the rest of the pass waits for all of it. */ \
+        /* SILICA_METAL_TBDR: END_RENDER updated rfence; the rest of the pass waits for all of it. */ \
         if (rfence_armed) { [render waitForFence:rfence beforeStages:ALL_RENDER]; render_barrier_pending = 0; } \
         pass_w = so[48]; \
         pass_h = so[49]; \
@@ -5445,11 +5445,11 @@ static int pass_has_inpass_barrier(const u64 *w, u64 words, u64 pos)
 } while (0)
 #endif
 
-// Header flag on K_BARRIER (WINMAC_METAL_TEXTURE_BARRIERS, the recorder's `Stream::barrier_textures`):
+// Header flag on K_BARRIER (SILICA_METAL_TEXTURE_BARRIERS, the recorder's `Stream::barrier_textures`):
 // the title's barrier is about textures alone, none of them a view of a buffer.
 static const u64 K_BARRIER_TEXTURES = 1ull << 32;
 
-// WINMAC_METAL_FUSE_BARRIERS (after macncheese's MACBOX_METAL_COMPUTE_V2): whether a compute barrier
+// SILICA_METAL_FUSE_BARRIERS (after macncheese's MACBOX_METAL_COMPUTE_V2): whether a compute barrier
 // at `at` is covered by the encoder's fence anyway: only barriers follow up to the stream's end or a
 // command that starts a blit encoder (ending the compute encoder, its fence, before any work).
 // Unknown or malformed commands keep the barrier.
@@ -5476,7 +5476,7 @@ static int compute_barrier_covered_by_fence(const u64 *words, u64 at, u64 count)
     return 0;
 }
 
-// WINMAC_METAL_PASS_MERGE=1 (off unless set): a render pass is kept open over its end when only barriers
+// SILICA_METAL_PASS_MERGE=1 (off unless set): a render pass is kept open over its end when only barriers
 // follow and then a pass on the same targets (texture and place of every colour, depth and stencil, the same
 // size, samples and layers) that loads all of them and stores as this one does, and has no indirect draws (whose
 // records are clamped by compute before a pass starts). The barrier becomes one inside the pass.
@@ -5484,9 +5484,9 @@ static int pass_merge_on(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("WINMAC_METAL_PASS_MERGE");
+        const char *e = getenv("SILICA_METAL_PASS_MERGE");
         on = e && strcmp(e, "0") != 0;
-        if (on) fprintf(stderr, "winmac_metal: WINMAC_METAL_PASS_MERGE=1: passes on the same targets kept as one\n");
+        if (on) fprintf(stderr, "silica_metal: SILICA_METAL_PASS_MERGE=1: passes on the same targets kept as one\n");
     }
     return on;
 }
@@ -5522,16 +5522,16 @@ static int pass_mergeable(const u64 *w, u64 at, u64 count, const u64 *cur)
     }
     return 1;
 }
-// WINMAC_METAL_DEAD_STORES=1 (off unless set): an attachment the pass would store is not stored when the next
+// SILICA_METAL_DEAD_STORES=1 (off unless set): an attachment the pass would store is not stored when the next
 // command after the pass's end, past barriers only, opens a pass that clears it or does not care for it (the
 // same texture and place, as many layers or more): nothing can read it in between.
 static int dead_stores_on(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("WINMAC_METAL_DEAD_STORES");
+        const char *e = getenv("SILICA_METAL_DEAD_STORES");
         on = e && strcmp(e, "0") != 0;
-        if (on) fprintf(stderr, "winmac_metal: WINMAC_METAL_DEAD_STORES=1: stores the next pass clears are left out\n");
+        if (on) fprintf(stderr, "silica_metal: SILICA_METAL_DEAD_STORES=1: stores the next pass clears are left out\n");
     }
     return on;
 }
@@ -5564,15 +5564,15 @@ static unsigned pass_dead_stores(const u64 *w, u64 at, u64 len, u64 count, const
     }
     return dead;
 }
-// WINMAC_METAL_COMPUTE_COPY=1 (off unless set): a buffer copy or fill that comes while a compute encoder is
+// SILICA_METAL_COMPUTE_COPY=1 (off unless set): a buffer copy or fill that comes while a compute encoder is
 // open runs as a dispatch in it rather than ending it for a blit encoder.
 static int compute_copy_on(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("WINMAC_METAL_COMPUTE_COPY");
+        const char *e = getenv("SILICA_METAL_COMPUTE_COPY");
         on = e && strcmp(e, "0") != 0;
-        if (on) fprintf(stderr, "winmac_metal: WINMAC_METAL_COMPUTE_COPY=1: buffer copies and fills inside compute encoders\n");
+        if (on) fprintf(stderr, "silica_metal: SILICA_METAL_COMPUTE_COPY=1: buffer copies and fills inside compute encoders\n");
     }
     return on;
 }
@@ -5596,26 +5596,26 @@ static id<MTLComputePipelineState> copy_pipeline(int which)
         for (int i = 0; i < 5; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-            if (!made[i]) fprintf(stderr, "winmac_metal: copy kernel %d failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
+            if (!made[i]) fprintf(stderr, "silica_metal: copy kernel %d failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
     });
     return made[which];
 }
 static _Atomic u64 pm_merged, pm_dead, pm_ccopy;
 
-// WINMAC_METAL_BLIT_MERGE=1 (off unless set): a barrier between transfers (buffer copies and fills, uploads,
+// SILICA_METAL_BLIT_MERGE=1 (off unless set): a barrier between transfers (buffer copies and fills, uploads,
 // texture copies, downloads) leaves the blit encoder open when the transfer after it touches nothing an
 // earlier transfer of the encoder wrote, and writes nothing an earlier one read or wrote. Textures are told
 // apart by handle; every buffer counts as one (wraps of the same memory have different handles). And a buffer
 // copy or fill whose next command (past barriers and other copies) is a dispatch opens the compute encoder
-// for it, with WINMAC_METAL_COMPUTE_COPY, rather than a blit encoder of its own.
+// for it, with SILICA_METAL_COMPUTE_COPY, rather than a blit encoder of its own.
 static int blit_merge_on(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("WINMAC_METAL_BLIT_MERGE");
+        const char *e = getenv("SILICA_METAL_BLIT_MERGE");
         on = e && strcmp(e, "0") != 0;
-        if (on) fprintf(stderr, "winmac_metal: WINMAC_METAL_BLIT_MERGE=1: blit encoders kept open across barriers between unrelated transfers\n");
+        if (on) fprintf(stderr, "silica_metal: SILICA_METAL_BLIT_MERGE=1: blit encoders kept open across barriers between unrelated transfers\n");
     }
     return on;
 }
@@ -5777,7 +5777,7 @@ static const char *CLAMP_SOURCE =
     "}\n";
 
 // Compute kernels that sync a depth/stencil texture with its compute-writable twin
-// (matching crates/winmac-gpu/src/twin.rs, including the 16-bit 0x37800080 scale).
+// (matching crates/silica-gpu/src/twin.rs, including the 16-bit 0x37800080 scale).
 // Apple Silicon forbids compute `access::write` on depth/stencil pixel formats, so
 // twin -> depth/stencil copies go through a scratch buffer + MTLBlitCommandEncoder
 // (with `u16_to_f32_buf` converting R16_UINT -> float32 for upgraded D16 -> Depth32Float).
@@ -5808,7 +5808,7 @@ static id<MTLComputePipelineState> sync_depth_pipeline(u64 mode)
         for (int i = 0; i < 4; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-            if (!made[i]) fprintf(stderr, "winmac_metal: sync_depth[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
+            if (!made[i]) fprintf(stderr, "silica_metal: sync_depth[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
     });
     return mode < 4 ? made[mode] : nil;
@@ -5832,7 +5832,7 @@ static id<MTLBuffer> sync_depth_scratch_buf(u64 bytes, NSMutableArray * __strong
         if (!*keep) *keep = [NSMutableArray new];
         [*keep addObject:buf];
         defer_unresident(buf);
-        fprintf(stderr, "winmac_metal: the sync depth scratch buffer grows from %llu to %llu bytes; the old one is kept until this submission has run\n", cap, want);
+        fprintf(stderr, "silica_metal: the sync depth scratch buffer grows from %llu to %llu bytes; the old one is kept until this submission has run\n", cap, want);
     }
     buf = next;
     cap = want;
@@ -5854,7 +5854,7 @@ static id<MTLBuffer> rect_expand_scratch_buf(u64 bytes, NSMutableArray * __stron
         if (!*keep) *keep = [NSMutableArray new];
         [*keep addObject:buf];
         defer_unresident(buf);
-        fprintf(stderr, "winmac_metal: the rect expand scratch buffer grows from %llu to %llu bytes; the old one is kept until this submission has run\n", cap, want);
+        fprintf(stderr, "silica_metal: the rect expand scratch buffer grows from %llu to %llu bytes; the old one is kept until this submission has run\n", cap, want);
     }
     buf = next;
     cap = want;
@@ -5901,7 +5901,7 @@ static const char *CLEAR_UAV_SOURCE =
     "}\n";
 
 // The upscales the FidelityFX stand-in records
-// (`WINMAC_FIDELITYFX_METALFX`): a bilinear compute upscale, and Apple's MetalFX temporal and spatial scalers with a
+// (`SILICA_FIDELITYFX_METALFX`): a bilinear compute upscale, and Apple's MetalFX temporal and spatial scalers with a
 // pass that copies, sharpens and packs their output into the title's target.
 static id<MTLComputePipelineState> spatial_upscale_pipeline(int dst_rgb9e5)
 {
@@ -5940,15 +5940,15 @@ static id<MTLComputePipelineState> spatial_upscale_pipeline(int dst_rgb9e5)
         for (int i = 0; i < 2; i++) {
             id<MTLFunction> f = [lib newFunctionWithName:names[i]];
             if (f) pipelines[i] = [device newComputePipelineStateWithFunction:f error:&error];
-            if (!pipelines[i]) fprintf(stderr, "winmac_metal: spatial upscaler (%s): %s\n",
+            if (!pipelines[i]) fprintf(stderr, "silica_metal: spatial upscaler (%s): %s\n",
                 names[i].UTF8String, error.localizedDescription.UTF8String ?: "?");
         }
     });
     return pipelines[dst_rgb9e5 ? 1 : 0];
 }
 
-// WINMAC_METALFX_TEMPORAL_CLAMP=1: clamp negative and non-finite color values to zero before the
-// temporal scaler. On Apple Silicon with native f16 (WINMAC_METAL_F16_RNE=1), very dark pixels can
+// SILICA_METALFX_TEMPORAL_CLAMP=1: clamp negative and non-finite color values to zero before the
+// temporal scaler. On Apple Silicon with native f16 (SILICA_METAL_F16_RNE=1), very dark pixels can
 // acquire tiny negative values from rounding; the temporal scaler's history blend amplifies these
 // into green/magenta fringes at object edges in night scenes.
 static int mfx_temporal_clamp_enabled(void)
@@ -5956,7 +5956,7 @@ static int mfx_temporal_clamp_enabled(void)
     static dispatch_once_t once;
     static int enabled;
     dispatch_once(&once, ^{
-        const char *e = getenv("WINMAC_METALFX_TEMPORAL_CLAMP");
+        const char *e = getenv("SILICA_METALFX_TEMPORAL_CLAMP");
         enabled = e && (!strcmp(e, "1") || !strcasecmp(e, "on") || !strcasecmp(e, "true"));
     });
     return enabled;
@@ -5983,10 +5983,10 @@ static id<MTLComputePipelineState> mfx_temporal_clamp_pipeline(void)
         if (lib) {
             id<MTLFunction> f = [lib newFunctionWithName:@"clamp"];
             if (f) pso = [device newComputePipelineStateWithFunction:f error:&error];
-            if (!pso) fprintf(stderr, "winmac_metal: temporal clamp pipeline: %s\n",
+            if (!pso) fprintf(stderr, "silica_metal: temporal clamp pipeline: %s\n",
                 error.localizedDescription.UTF8String ?: "?");
         } else {
-            fprintf(stderr, "winmac_metal: temporal clamp library: %s\n",
+            fprintf(stderr, "silica_metal: temporal clamp library: %s\n",
                 error.localizedDescription.UTF8String ?: "?");
         }
     });
@@ -6060,7 +6060,7 @@ static id<MTLComputePipelineState> mfx_finish_pipeline(int idx)
         for (int i = 0; i < 3; i++) {
             id<MTLFunction> f = [lib newFunctionWithName:names[i]];
             if (f) pipelines[i] = [device newComputePipelineStateWithFunction:f error:&error];
-            if (!pipelines[i]) fprintf(stderr, "winmac_metal: mfx finish (%s): %s\n",
+            if (!pipelines[i]) fprintf(stderr, "silica_metal: mfx finish (%s): %s\n",
                 names[i].UTF8String, error.localizedDescription.UTF8String ?: "?");
         }
     });
@@ -6098,11 +6098,11 @@ static MTLFXTemporalScalerDescriptor *temporal_descriptor(const struct mfx_tempo
     md.outputWidth = k->out_w;
     md.outputHeight = k->out_h;
     md.autoExposureEnabled = (k->cfg_flags & 1) ? YES : NO;
-    // WINMAC_METALFX_SYNC_INIT=1: the scaler compiles its upscaler as it is made, in the submission
+    // SILICA_METALFX_SYNC_INIT=1: the scaler compiles its upscaler as it is made, in the submission
     // that first upscales: 378 ms at the world's first frame on an M5 (19 Dec). Off: MetalFX compiles
     // it in the background and upscales the first few frames more simply meanwhile.
     static int sync_init = -1;
-    if (sync_init < 0) { const char *e = getenv("WINMAC_METALFX_SYNC_INIT"); sync_init = e && strcmp(e, "0") != 0; }
+    if (sync_init < 0) { const char *e = getenv("SILICA_METALFX_SYNC_INIT"); sync_init = e && strcmp(e, "0") != 0; }
     md.requiresSynchronousInitialization = sync_init ? YES : NO;
     if (k->cfg_flags & 8) {
         md.inputContentPropertiesEnabled = YES;
@@ -6129,7 +6129,7 @@ static id<MTLFXTemporalScaler> make_temporal_scaler(const struct mfx_temporal_ke
     return [temporal_descriptor(k) newTemporalScalerWithDevice:device];
 }
 
-// WINMAC_METALFX_PREMAKE (on unless 0): the temporal scaler the last run made is made again at the start, on a thread
+// SILICA_METALFX_PREMAKE (on unless 0): the temporal scaler the last run made is made again at the start, on a thread
 // of its own, from the key it left in the cache folder (metalfx-temporal.key). The world's first upscale takes it
 // in place of making one: making it held that submission 270-378 ms on an M5 (19 Dec). A key that differs makes one
 // there as before.
@@ -6142,7 +6142,7 @@ static NSString *mfx_key_path(void)
 }
 static void premake_temporal_scaler(void)
 {
-    const char *e = getenv("WINMAC_METALFX_PREMAKE");
+    const char *e = getenv("SILICA_METALFX_PREMAKE");
     if (e && strcmp(e, "0") == 0) return;
     NSString *path = mfx_key_path();
     NSData *d = path ? [NSData dataWithContentsOfFile:path] : nil;
@@ -6153,7 +6153,7 @@ static void premake_temporal_scaler(void)
         u64 t = now_ns();
         @autoreleasepool { mfx_pre = make_temporal_scaler(&mfx_pre_k); }
         atomic_store(&mfx_pre_state, 2);
-        fprintf(stderr, "winmac_metal: MetalFX temporal scaler made ahead %lux%lu -> %lux%lu in %.0f ms (WINMAC_METALFX_PREMAKE)%s\n",
+        fprintf(stderr, "silica_metal: MetalFX temporal scaler made ahead %lux%lu -> %lux%lu in %.0f ms (SILICA_METALFX_PREMAKE)%s\n",
                 (unsigned long)mfx_pre_k.in_w, (unsigned long)mfx_pre_k.in_h, (unsigned long)mfx_pre_k.out_w, (unsigned long)mfx_pre_k.out_h,
                 (now_ns() - t) / 1e6, mfx_pre ? "" : ": failed");
     });
@@ -6168,7 +6168,7 @@ static id<MTLFXTemporalScaler> take_temporal_scaler(const struct mfx_temporal_ke
             id<MTLFXTemporalScaler> got = mfx_pre;
             mfx_pre = nil;
             atomic_store(&mfx_pre_state, 0);
-            fprintf(stderr, "winmac_metal: MetalFX temporal scaler taken from the one made ahead\n");
+            fprintf(stderr, "silica_metal: MetalFX temporal scaler taken from the one made ahead\n");
             return got;
         }
     }
@@ -6190,7 +6190,7 @@ static u64 mfx_clamp_w, mfx_clamp_h, mfx_clamp_fmt, mfx_clamp_usage;
 // that, under load, the scaler's command buffers have been seen to take about
 // 4 s each and time out, and after a few such timeouts macOS ignores all of
 // this process's work. Wine runs every program as its loader
-// (lib/wine/x86_64-unix/wine), which tools/macos/winmac.sh signs. csops has no public
+// (lib/wine/x86_64-unix/wine), which tools/macos/silica.sh signs. csops has no public
 // header: CS_OPS_STATUS is 0 and CS_VALID is 0x1.
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 static int mfx_temporal_allowed(void)
@@ -6202,9 +6202,9 @@ static int mfx_temporal_allowed(void)
         int ok = csops(getpid(), 0, &flags, sizeof(flags)) == 0 && (flags & 0x1u) != 0;
         int expect = -1;
         if (atomic_compare_exchange_strong(&known, &expect, ok) && !ok)
-            fprintf(stderr, "winmac_metal: MetalFX temporal upscaling is off and spatial is used: this process has no valid code signature, "
+            fprintf(stderr, "silica_metal: MetalFX temporal upscaling is off and spatial is used: this process has no valid code signature, "
                             "so the Neural Engine refuses the temporal scaler and the GPU would time out. The title still jitters its frames for temporal, "
-                            "so the image shimmers. Sign Wine's loader (codesign -f -s - target/wine-cx/lib/wine/x86_64-unix/wine), or set WINMAC_FIDELITYFX_METALFX=spatial for a steady image.\n");
+                            "so the image shimmers. Sign Wine's loader (codesign -f -s - target/wine-cx/lib/wine/x86_64-unix/wine), or set SILICA_FIDELITYFX_METALFX=spatial for a steady image.\n");
         v = ok;
     }
     return v;
@@ -6286,7 +6286,7 @@ static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
         for (int i = 0; i < 11; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-            if (!made[i]) fprintf(stderr, "winmac_metal: clear_uav[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
+            if (!made[i]) fprintf(stderr, "silica_metal: clear_uav[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
     });
     return mode < 11 ? made[mode] : nil;
@@ -6413,13 +6413,13 @@ static id<MTLComputePipelineState> expand_rects_pipeline(int rewrite)
         for (int i = 0; i < 2; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-            if (!made[i]) fprintf(stderr, "winmac_metal: expand_rects[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
+            if (!made[i]) fprintf(stderr, "silica_metal: expand_rects[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
     });
     return made[rewrite ? 1 : 0];
 }
 
-// Compute kernels for WINMAC_AMBIENT=estimate (MSL mirror of ambient_estimate_set.rs::SOURCE). Two speedups over the
+// Compute kernels for SILICA_AMBIENT=estimate (MSL mirror of ambient_estimate_set.rs::SOURCE). Two speedups over the
 // mirror, both within 2e-6 of it: ambient_gather divides by rsqrt and fast::divide (3.5x faster, 12 Dec), and
 // ambient_raise's occlusion samples use seen_fast (no IEEE divisions; 12 % faster, 24 of 700k pixels move < 0.4 %).
 static const char *AMBIENT_SOURCE =
@@ -6662,7 +6662,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     dispatch_once(&once, ^{
         ambient_cells = [device newBufferWithLength:(2 * 2304 + 2) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-        // Resident: the Metal 4 command path (WINMAC_METAL4_CMD) makes nothing resident by binding it.
+        // Resident: the Metal 4 command path (SILICA_METAL4_CMD) makes nothing resident by binding it.
         if (ambient_cells) { memset(ambient_cells.contents, 0, ambient_cells.length); make_resident(ambient_cells); }
         if (ambient_points) { memset(ambient_points.contents, 0, ambient_points.length); make_resident(ambient_points); }
         NSError *e = nil;
@@ -6670,33 +6670,33 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         // from the title's images stays in the running mean and lights nothing.
         MTLCompileOptions *co = [MTLCompileOptions new];
         co.mathMode = MTLMathModeSafe;
-        const char *recip = getenv("WINMAC_METAL_AMBIENT_RECIP");
-        const char *shade = getenv("WINMAC_METAL_AMBIENT_SHADE");
+        const char *recip = getenv("SILICA_METAL_AMBIENT_RECIP");
+        const char *shade = getenv("SILICA_METAL_AMBIENT_SHADE");
         BOOL useRecip = recip && !strcmp(recip, "1");
         BOOL useShade = shade && !strcmp(shade, "1");
-        const char *unroll = getenv("WINMAC_METAL_AMBIENT_UNROLL");
+        const char *unroll = getenv("SILICA_METAL_AMBIENT_UNROLL");
         BOOL useUnroll = unroll && !strcmp(unroll, "1");
         co.preprocessorMacros = @{@"AMBIENT_RECIP": @(useRecip ? 1 : 0), @"AMBIENT_SHADE": @(useShade ? 1 : 0),
                                   @"AMBIENT_UNROLL": @(useUnroll ? 1 : 0)};
         if (useUnroll)
-            fprintf(stderr, "winmac_metal: ambient gather unroll count 6 (WINMAC_METAL_AMBIENT_UNROLL=1)\n");
+            fprintf(stderr, "silica_metal: ambient gather unroll count 6 (SILICA_METAL_AMBIENT_UNROLL=1)\n");
         if (useShade)
-            fprintf(stderr, "winmac_metal: ambient shading uses reciprocals (WINMAC_METAL_AMBIENT_SHADE=1)\n");
+            fprintf(stderr, "silica_metal: ambient shading uses reciprocals (SILICA_METAL_AMBIENT_SHADE=1)\n");
         if (useRecip) {
-            fprintf(stderr, "winmac_metal: ambient gather uses reciprocals (WINMAC_METAL_AMBIENT_RECIP=1)\n");
+            fprintf(stderr, "silica_metal: ambient gather uses reciprocals (SILICA_METAL_AMBIENT_RECIP=1)\n");
         }
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:co error:&e];
-        if (!l) fprintf(stderr, "winmac_metal: ambient library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
+        if (!l) fprintf(stderr, "silica_metal: ambient library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         static NSString *names[7] = {@"ambient_keep", @"ambient_mean", @"ambient_place", @"ambient_gather", @"ambient_raise", @"ambient_air", @"ambient_hold"};
         for (int i = 0; i < 7; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-            if (!made[i]) fprintf(stderr, "winmac_metal: ambient[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
+            if (!made[i]) fprintf(stderr, "silica_metal: ambient[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
-        const char *large = getenv("WINMAC_METAL_AMBIENT_LARGE_GROUPS");
+        const char *large = getenv("SILICA_METAL_AMBIENT_LARGE_GROUPS");
         if (large && !strcmp(large, "1") && made[4]) {
             ambient_large_groups = made[4].maxTotalThreadsPerThreadgroup >= 1024;
-            fprintf(stderr, "winmac_metal: ambient shading groups %s (pipeline limit %lu)\n",
+            fprintf(stderr, "silica_metal: ambient shading groups %s (pipeline limit %lu)\n",
                     ambient_large_groups ? "32x32" : "8x8", (unsigned long)made[4].maxTotalThreadsPerThreadgroup);
         }
     });
@@ -6709,19 +6709,19 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
-        // WINMAC_METAL_MESH_N00=1: a mesh record whose first
+        // SILICA_METAL_MESH_N00=1: a mesh record whose first
         // count is not zero runs as (n, 1, 1). The title writes such records as (n, 0, 0), which the clamp of the other two
         // counts to at most 1 left at no groups at all: the sand next to the camera drew black. (0, y, z) stays empty.
         MTLCompileOptions *co = nil;
-        const char *n00 = getenv("WINMAC_METAL_MESH_N00");
-        // WINMAC_METAL_SINGLE_CLAMP=1 (sahib453/WinMac 9a34da5): one lane clamps a single record, without the
+        const char *n00 = getenv("SILICA_METAL_MESH_N00");
+        // SILICA_METAL_SINGLE_CLAMP=1 (the original project 9a34da5): one lane clamps a single record, without the
         // shared cost array and its two threadgroup barriers.
-        const char *fast = getenv("WINMAC_METAL_SINGLE_CLAMP");
+        const char *fast = getenv("SILICA_METAL_SINGLE_CLAMP");
         NSMutableDictionary *macros = [NSMutableDictionary dictionary];
         if (fast && !strcmp(fast, "1")) macros[@"FAST_SINGLE_RECORD"] = @1;
         if (n00 && atoi(n00)) {
             macros[@"MESH_N00"] = @1;
-            fprintf(stderr, "winmac_metal: mesh records (n, 0, 0) run as (n, 1, 1) (WINMAC_METAL_MESH_N00)\n");
+            fprintf(stderr, "silica_metal: mesh records (n, 0, 0) run as (n, 1, 1) (SILICA_METAL_MESH_N00)\n");
         }
         if (macros.count) {
             co = [MTLCompileOptions new];
@@ -6730,7 +6730,7 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:co error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"clamp_batch"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-        if (!made) fprintf(stderr, "winmac_metal: indirect clamp did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
+        if (!made) fprintf(stderr, "silica_metal: indirect clamp did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
     });
     return made;
 }
@@ -6777,7 +6777,7 @@ static const MTLRenderStages ALL_RENDER = MTLRenderStageVertex | MTLRenderStageF
 
 // Report the first few command buffers that caused GPU errors (not the victims
 // of an earlier fault, code 1).
-// WINMAC_METAL_ERROR_ENCODERS=1 (a diagnostic, off unless set): command buffers keep each encoder's state for a
+// SILICA_METAL_ERROR_ENCODERS=1 (a diagnostic, off unless set): command buffers keep each encoder's state for a
 // failed one's error, encoders are labelled with a letter (C compute, D the structure inputs' decode passes, B blit,
 // R render, A structure builds), the stream word that began them and that command's kind, and a failed command
 // buffer's line is followed by its encoders that faulted or were affected, with what the bridge noted for them
@@ -6785,7 +6785,7 @@ static const MTLRenderStages ALL_RENDER = MTLRenderStageVertex | MTLRenderStageF
 static int error_encoders(void)
 {
     static int on = -1;
-    if (on < 0) { const char *v = getenv("WINMAC_METAL_ERROR_ENCODERS"); on = v && v[0] && strcmp(v, "0") != 0; }
+    if (on < 0) { const char *v = getenv("SILICA_METAL_ERROR_ENCODERS"); on = v && v[0] && strcmp(v, "0") != 0; }
     return on;
 }
 static void report_error(id<MTLCommandBuffer> done, u64 serial, NSDictionary<NSString *, NSString *> *notes)
@@ -6798,7 +6798,7 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial, NSDictionary<NSS
         return;
     }
     say_memory("a GPU error");
-    fprintf(stderr, "winmac_metal: command buffer %llu failed: code %ld, %s\n", serial, (long)e.code,
+    fprintf(stderr, "silica_metal: command buffer %llu failed: code %ld, %s\n", serial, (long)e.code,
             e.localizedDescription.UTF8String ?: "?");
     if (!error_encoders() || e.code == 1) return;
     NSArray<id<MTLCommandBufferEncoderInfo>> *infos = e.userInfo[MTLCommandBufferEncoderInfoErrorKey];
@@ -6808,14 +6808,14 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial, NSDictionary<NSS
         if ((u64)st < 5) states[st]++;
         if (st != MTLCommandEncoderErrorStateFaulted && st != MTLCommandEncoderErrorStateAffected) continue;
         NSString *note = notes[info.label];
-        fprintf(stderr, "winmac_metal: command buffer %llu: encoder %s %s%s%s\n", serial, info.label.UTF8String ?: "(no label)",
+        fprintf(stderr, "silica_metal: command buffer %llu: encoder %s %s%s%s\n", serial, info.label.UTF8String ?: "(no label)",
                 st == MTLCommandEncoderErrorStateFaulted ? "FAULTED" : "affected", note ? ": " : "", note ? note.UTF8String : "");
     }
-    fprintf(stderr, "winmac_metal: command buffer %llu: %lu encoders: %llu unknown, %llu completed, %llu affected, %llu pending, %llu faulted\n",
+    fprintf(stderr, "silica_metal: command buffer %llu: %lu encoders: %llu unknown, %llu completed, %llu affected, %llu pending, %llu faulted\n",
             serial, (unsigned long)infos.count, states[0], states[1], states[2], states[3], states[4]);
 }
 
-// WINMAC_METAL_RT: Metal acceleration structures beside the console's (crates/winmac-gpu/src/metal/rt.rs). Unlike
+// SILICA_METAL_RT: Metal acceleration structures beside the console's (crates/silica-gpu/src/metal/rt.rs). Unlike
 // D3D12 structures, which live at card addresses, a Metal structure is an object, built here from stream commands in
 // the order the title's list has them.
 //
@@ -6843,7 +6843,7 @@ static MTLPrimitiveAccelerationStructureDescriptor *rt_bottom(const u64 *g, u64 
             if (!(usage & 0x200) && (gone || vshort || ishort)) {
                 u64 k = atomic_fetch_add(&rt_emptied, 1);
                 if (k < 20 || k % 1000 == 0)
-                    fprintf(stderr, "winmac_metal: a structure build's geometry is built with no triangle (%llu so far): %s (%llu triangles; "
+                    fprintf(stderr, "silica_metal: a structure build's geometry is built with no triangle (%llu so far): %s (%llu triangles; "
                             "vertices: %llu bytes from %llu of %lu; indices: %llu bytes from %llu of %lu)\n", k + 1,
                             gone ? "its title memory is no longer mapped" : vshort ? "its vertex buffer is shorter than the build reads"
                             : "its index buffer is shorter than the build reads", triangles, g[11], g[1], (unsigned long)vb.length,
@@ -6894,7 +6894,7 @@ static MTLIndirectInstanceAccelerationStructureDescriptor *rt_top(u64 instances,
 // bytes); a submission that needs more than RT_SCRATCH_MOST ends its encoder (a fence) and starts at 0 again.
 #define RT_SCRATCH_MOST (64ull << 20)
 
-// WINMAC_METAL_RT_VIEW: a map of a top level. One ray a texel straight down (-z) from `top`, over a square
+// SILICA_METAL_RT_VIEW: a map of a top level. One ray a texel straight down (-z) from `top`, over a square
 // of `span` to each side of the centre; a hit's colour is its instance's (a hash of the user ID) made brighter with
 // its height between `low` and `high`, a miss is dark. `counts` gets the rays that hit and the sum of the hit
 // instances' user IDs, for the test that compares them with a ray-triangle loop on the CPU.
@@ -6946,10 +6946,10 @@ static id<MTLComputePipelineState> rt_view_pipeline(void)
     dispatch_once(&once, ^{
         NSError *e = nil;
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:RT_VIEW_SOURCE] options:nil error:&e];
-        if (!l) fprintf(stderr, "winmac_metal: the structure view's library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
+        if (!l) fprintf(stderr, "silica_metal: the structure view's library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         id<MTLFunction> f = [l newFunctionWithName:@"rt_view"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-        if (!made) fprintf(stderr, "winmac_metal: the structure view's pipeline failed: %s\n", e.localizedDescription.UTF8String ?: "?");
+        if (!made) fprintf(stderr, "silica_metal: the structure view's pipeline failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         rt_view_counts = [device newBufferWithLength:16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         if (rt_view_counts) make_resident(rt_view_counts);
     });
@@ -7001,13 +7001,13 @@ static int rt_overlap_on(void)
     static int enabled;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        const char *v = getenv("WINMAC_METAL_RT_OVERLAP");
+        const char *v = getenv("SILICA_METAL_RT_OVERLAP");
         enabled = !v || strcmp(v, "0") != 0;
     });
     return enabled;
 }
 
-// WINMAC_METAL_RT_DECODE: the console's two input formats no Metal build takes, decoded by a compute pass ahead of the
+// SILICA_METAL_RT_DECODE: the console's two input formats no Metal build takes, decoded by a compute pass ahead of the
 // build (K_RT_DECODE). The kernels are the HLSL passes DECODE and POSITIONS of a D3D12 builder in Metal shading
 // language, thread for thread and store for store. Added here: a read past the source's `limit` words gives
 // 0 (the source is title memory, and a block number or a count out of a damaged buffer must not read past its wrap),
@@ -7141,7 +7141,7 @@ static const char *const RT_DECODE_SOURCE =
     "        out[3u * v + 2u] = uz;\n"
     "    }\n"
     "}\n";
-#define WINMAC_HAVE_RT_DIAG 1
+#define SILICA_HAVE_RT_DIAG 1
 static id<MTLBuffer> rt_diag_buffer(void)
 {
     static dispatch_once_t once;
@@ -7163,19 +7163,19 @@ static id<MTLComputePipelineState> rt_decode_pipeline(u64 pass)
         MTLCompileOptions *opts = [MTLCompileOptions new];
         opts.mathMode = MTLMathModeSafe;
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:RT_DECODE_SOURCE] options:opts error:&e];
-        if (!l) fprintf(stderr, "winmac_metal: the structure inputs' decode library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
+        if (!l) fprintf(stderr, "silica_metal: the structure inputs' decode library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         static const char *const names[5] = { "rt_indices", "rt_positions", "rt_plain_indices16", "rt_plain_indices32", "rt_float3_positions" };
         for (int i = 0; i < 5; i++) {
             id<MTLFunction> f = [l newFunctionWithName:[NSString stringWithUTF8String:names[i]]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-            if (!made[i]) fprintf(stderr, "winmac_metal: the decode pipeline %s failed: %s\n", names[i], e.localizedDescription.UTF8String ?: "?");
+            if (!made[i]) fprintf(stderr, "silica_metal: the decode pipeline %s failed: %s\n", names[i], e.localizedDescription.UTF8String ?: "?");
         }
     });
     return pass < 5 ? made[pass] : nil;
 }
 
-// WINMAC_METAL_RT_POSITIONS_MB: a bottom level's copy of its triangles' positions for the replacements that read the
-// hit triangle's vertices (K_RT_POSITIONS; crates/winmac-gpu/src/metal/rt.rs, the positions' pool). The kernel is
+// SILICA_METAL_RT_POSITIONS_MB: a bottom level's copy of its triangles' positions for the replacements that read the
+// hit triangle's vertices (K_RT_POSITIONS; crates/silica-gpu/src/metal/rt.rs, the positions' pool). The kernel is
 // the HLSL pass TRIANGLES of a D3D12 builder in Metal shading language: a thread a triangle (the HLSL pass's
 // threads step over them), 36 bytes each at `area` + 36 (`first` + t) of the copy: its three vertices' float3 in the
 // order of its indices, after the geometry's 3x4 transform. A vertex is decoded as the build reads its format (here
@@ -7256,7 +7256,7 @@ static id<MTLComputePipelineState> rt_positions_pipeline(void)
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:RT_POSITIONS_SOURCE] options:opts error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"rt_positions"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-        if (!made) fprintf(stderr, "winmac_metal: the triangles' positions pipeline failed: %s\n", e.localizedDescription.UTF8String ?: "?");
+        if (!made) fprintf(stderr, "silica_metal: the triangles' positions pipeline failed: %s\n", e.localizedDescription.UTF8String ?: "?");
     });
     return made;
 }
@@ -7266,12 +7266,12 @@ static id<MTLComputePipelineState> rt_positions_pipeline(void)
 // `bad` names the word where decoding stopped, when it did.
 struct submit_args { u64 stream, words, ok, serial, bad, kind; };
 struct wait_args { u64 serial, timeout_ms, done; };
-// WINMAC_METAL_QUEUE_TIMES=1: GPU time of the submissions summed per title
+// SILICA_METAL_QUEUE_TIMES=1: GPU time of the submissions summed per title
 // queue type mask (`kind`: 1 graphics, 2 compute, 4 copy), printed every 5 s.
 static int qt_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("WINMAC_METAL_QUEUE_TIMES"); on = e && strcmp(e, "0") != 0; }
+    if (on < 0) { const char *e = getenv("SILICA_METAL_QUEUE_TIMES"); on = e && strcmp(e, "0") != 0; }
     return on;
 }
 static _Atomic u64 qt_ns[12], qt_cbs[12], qt_since_ns;
@@ -7287,7 +7287,7 @@ static void qt_note(u64 slot, double gs, double ge)
     if (now - since < 5000000000ull || !atomic_compare_exchange_strong(&qt_since_ns, &since, now)) return;
     static const char *names[12] = { "unknown", "graphics", "compute", "graphics+compute", "copy", "graphics+copy", "compute+copy", "all",
                                      "metalfx-temporal", "fg-interp", "present", "?" };
-    char line[512]; int n = snprintf(line, sizeof line, "winmac_metal: queue times (5 s):");
+    char line[512]; int n = snprintf(line, sizeof line, "silica_metal: queue times (5 s):");
     for (int k = 0; k < 12; k++) {
         u64 ns = atomic_exchange(&qt_ns[k], 0), c = atomic_exchange(&qt_cbs[k], 0);
         if (c && n < (int)sizeof line) n += snprintf(line + n, sizeof line - n, " %s %.0f ms/%llu CBs,", names[k], ns / 1e6, c);
@@ -7295,7 +7295,7 @@ static void qt_note(u64 slot, double gs, double ge)
     fprintf(stderr, "%s\n", line);
 }
 static id<MTLCounterSet> gt_set;
-// WINMAC_METAL_GPU_TIMES=1: GPU timestamps at the start and end of every
+// SILICA_METAL_GPU_TIMES=1: GPU timestamps at the start and end of every
 // compute and render encoder, summed per kind and printed every 5 s with the
 // five longest encoders (their dispatch or draw count, the first dispatch's
 // groups and threads, a pass's size). For finding what the GPU time is spent
@@ -7311,11 +7311,11 @@ static int gt_enabled(void)
     static int on = -1;
     if (on < 0) {
         on = 0;
-        if (getenv("WINMAC_METAL_GPU_TIMES") && [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+        if (getenv("SILICA_METAL_GPU_TIMES") && [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
             for (id<MTLCounterSet> cs in device.counterSets)
                 if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) { gt_set = cs; on = 1; }
         }
-        fprintf(stderr, "winmac_metal: GPU timestamps per encoder %s\n", on ? "on" : "off (WINMAC_METAL_GPU_TIMES unset or not supported)");
+        fprintf(stderr, "silica_metal: GPU timestamps per encoder %s\n", on ? "on" : "off (SILICA_METAL_GPU_TIMES unset or not supported)");
     }
     return on;
 }
@@ -7336,14 +7336,14 @@ static struct {
     // pipelines the first of them bound.
     struct { u64 first, passes, draws; uint32_t w, h, nrp; double ms, excl; u64 rp[8]; } rpp[512];
 } gt;
-// WINMAC_METAL_LABELS=1 (off unless set): compute encoders are labelled with the handles of the pipelines they
+// SILICA_METAL_LABELS=1 (off unless set): compute encoders are labelled with the handles of the pipelines they
 // run, in order, and render encoders with their size, for reading a Metal System Trace (xctrace).
 static int labels_on(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("WINMAC_METAL_LABELS");
-        on = (e && strcmp(e, "0") != 0) || (getenv("WINMAC_METAL_CAPTURE_AT") && getenv("WINMAC_METAL_CAPTURE"));
+        const char *e = getenv("SILICA_METAL_LABELS");
+        on = (e && strcmp(e, "0") != 0) || (getenv("SILICA_METAL_CAPTURE_AT") && getenv("SILICA_METAL_CAPTURE"));
     }
     return on;
 }
@@ -7365,12 +7365,12 @@ static void gt_account_ticks(const uint64_t *t, const struct gt_rec *rec, int n,
     // queryTimestampFrequency), not the sample buffer's that the calibration above measures.
     const double npt = tick_ns > 0 ? tick_ns : gt.ns_per_tick;
     if (npt > 0) {
-        // WINMAC_METAL_GPU_TIMES=4: every encoder of a submission with its start and length on the GPU's clock, in
+        // SILICA_METAL_GPU_TIMES=4: every encoder of a submission with its start and length on the GPU's clock, in
         // the order encoded, and what was encoded untimed ahead of it, for four submissions of 60 encoders or more
         // (one every 20 s, the first after 60 s). For seeing whose time an interval is: the encoders run one after
         // another, each starting where the one ahead ended.
         { static int line_on = -1; static unsigned seen; static u64 first_ns, last_line_ns;
-          if (line_on < 0) { const char *e = getenv("WINMAC_METAL_GPU_TIMES"); line_on = e && atoi(e) == 4; }
+          if (line_on < 0) { const char *e = getenv("SILICA_METAL_GPU_TIMES"); line_on = e && atoi(e) == 4; }
           if (line_on && n >= 60) {
               unsigned k = ++seen;
               u64 tnow = now_ns();
@@ -7381,18 +7381,18 @@ static void gt_account_ticks(const uint64_t *t, const struct gt_rec *rec, int n,
                   double sum = 0, hi = 0;
                   for (int j = 0; j < n; j++) { uint64_t a = t[2 * j], b = t[2 * j + 1]; if (!a || a == ~0ull || b == ~0ull || b < a) continue;
                       sum += (double)(b - a); if (a < base) base = a; if ((double)b > hi) hi = (double)b; }
-                  fprintf(stderr, "winmac_metal: timeline %u: %d encoders in the submission, their times add up to %.2f ms, first start to last end %.2f ms\n",
+                  fprintf(stderr, "silica_metal: timeline %u: %d encoders in the submission, their times add up to %.2f ms, first start to last end %.2f ms\n",
                           k, n, sum * npt / 1e6, (hi - (double)base) * npt / 1e6);
                   for (int j = 0; j < n; j++) {
                       uint64_t a = t[2 * j], b = t[2 * j + 1];
                       if (rec[j].pre_copies || rec[j].pre_fills || rec[j].pre_tex)
-                          fprintf(stderr, "winmac_metal:     untimed ahead of %d: %u buffer copies, %u fills (%.2f MiB together), %u texture copies\n",
+                          fprintf(stderr, "silica_metal:     untimed ahead of %d: %u buffer copies, %u fills (%.2f MiB together), %u texture copies\n",
                                   j, rec[j].pre_copies, rec[j].pre_fills, (double)rec[j].pre_bytes / 1048576.0, rec[j].pre_tex);
-                      if (!a || a == ~0ull || b == ~0ull) { fprintf(stderr, "winmac_metal:   %d: no sample\n", j); continue; }
+                      if (!a || a == ~0ull || b == ~0ull) { fprintf(stderr, "silica_metal:   %d: no sample\n", j); continue; }
                       double at = ((double)a - (double)base) * npt / 1e3, len = ((double)b - (double)a) * npt / 1e3;
-                      if (rec[j].kind == 0) fprintf(stderr, "winmac_metal:   %d: compute start %.0f us, %.0f us long, %u dispatches, first %ux%ux%u of %ux%ux%u, pipeline %#llx\n",
+                      if (rec[j].kind == 0) fprintf(stderr, "silica_metal:   %d: compute start %.0f us, %.0f us long, %u dispatches, first %ux%ux%u of %ux%ux%u, pipeline %#llx\n",
                                                     j, at, len, rec[j].calls, rec[j].gx, rec[j].gy, rec[j].gz, rec[j].tx, rec[j].ty, rec[j].tz, rec[j].pipe);
-                      else fprintf(stderr, "winmac_metal:   %d: render %ux%u start %.0f us, %.0f us long, %u draws\n", j, rec[j].w, rec[j].h, at, len, rec[j].calls);
+                      else fprintf(stderr, "silica_metal:   %d: render %ux%u start %.0f us, %.0f us long, %u draws\n", j, rec[j].w, rec[j].h, at, len, rec[j].calls);
                   }
               }
           } }
@@ -7443,32 +7443,32 @@ static void gt_account_ticks(const uint64_t *t, const struct gt_rec *rec, int n,
     u64 now = now_ns();
     if (now - gt.last_ns > 5000000000ull) {
         if (gt.last_ns) {
-            fprintf(stderr, "winmac_metal: gpu times (5 s, %llu submits): compute %.0f ms in %llu encoders (%llu dispatches), render %.0f ms in %llu passes (%llu draws)\n",
+            fprintf(stderr, "silica_metal: gpu times (5 s, %llu submits): compute %.0f ms in %llu encoders (%llu dispatches), render %.0f ms in %llu passes (%llu draws)\n",
                     gt.submits, gt.ms[0], gt.enc[0], gt.calls[0], gt.ms[1], gt.enc[1], gt.calls[1]);
-            fprintf(stderr, "winmac_metal: gpu times exclusive (5 s): compute %.0f ms, render %.0f ms\n", gt.excl[0], gt.excl[1]);
+            fprintf(stderr, "silica_metal: gpu times exclusive (5 s): compute %.0f ms, render %.0f ms\n", gt.excl[0], gt.excl[1]);
             for (int j = 0; j < 5; j++) {
                 const struct gt_rec *r = &gt.top[j];
                 if (gt.top_ms[j] <= 0) continue;
-                if (r->kind == 0) fprintf(stderr, "winmac_metal:   %6.2f ms compute, %u dispatches, first %ux%ux%u groups of %ux%ux%u, first pipeline %#llx\n", gt.top_ms[j], r->calls, r->gx, r->gy, r->gz, r->tx, r->ty, r->tz, r->pipe);
-                else fprintf(stderr, "winmac_metal:   %6.2f ms render %ux%u, %u draws\n", gt.top_ms[j], r->w, r->h, r->calls);
+                if (r->kind == 0) fprintf(stderr, "silica_metal:   %6.2f ms compute, %u dispatches, first %ux%ux%u groups of %ux%ux%u, first pipeline %#llx\n", gt.top_ms[j], r->calls, r->gx, r->gy, r->gz, r->tx, r->ty, r->tz, r->pipe);
+                else fprintf(stderr, "silica_metal:   %6.2f ms render %ux%u, %u draws\n", gt.top_ms[j], r->w, r->h, r->calls);
             }
         }
         if (gt.last_ns) {
-            char line[400]; int n = snprintf(line, sizeof line, "winmac_metal: render passes by size (5 s):");
+            char line[400]; int n = snprintf(line, sizeof line, "silica_metal: render passes by size (5 s):");
             for (int j = 0; j < 12; j++) if (gt.sz[j].passes && n < (int)sizeof line - 70)
                 n += snprintf(line + n, sizeof line - n, " %ux%u %llu passes %llu draws %.0f ms (excl %.0f);", gt.sz[j].w, gt.sz[j].h, gt.sz[j].passes, gt.sz[j].draws, gt.sz[j].ms, gt.sz[j].excl);
             fprintf(stderr, "%s\n", line);
         }
         if (gt.last_ns) {
             // The forty first pipelines whose encoders took most, for telling which programs the compute time is
-            // (WINMAC_METAL_GPU_TIMES_ROWS=<n>: that many, and tenths of a millisecond, for a program far down).
+            // (SILICA_METAL_GPU_TIMES_ROWS=<n>: that many, and tenths of a millisecond, for a program far down).
             static int gt_rows = 0;
-            if (!gt_rows) { const char *v = getenv("WINMAC_METAL_GPU_TIMES_ROWS"); gt_rows = v && atoi(v) > 0 ? atoi(v) : 40; }
+            if (!gt_rows) { const char *v = getenv("SILICA_METAL_GPU_TIMES_ROWS"); gt_rows = v && atoi(v) > 0 ? atoi(v) : 40; }
             for (int shown = 0; shown < gt_rows; shown++) {
                 int best = -1;
                 for (int j = 0; j < 2048; j++) if (gt.pp[j].pipe && (best < 0 || gt.pp[j].ms > gt.pp[best].ms)) best = j;
                 if (best < 0 || gt.pp[best].ms <= 0) break;
-                fprintf(stderr, "winmac_metal:   by pipeline %#llx: %.*f ms (exclusive %.*f) in %llu encoders (%llu with other pipelines too), %llu dispatches, first %ux%ux%u groups of %ux%ux%u\n",
+                fprintf(stderr, "silica_metal:   by pipeline %#llx: %.*f ms (exclusive %.*f) in %llu encoders (%llu with other pipelines too), %llu dispatches, first %ux%ux%u groups of %ux%ux%u\n",
                         gt.pp[best].pipe, gt_rows == 40 ? 0 : 1, gt.pp[best].ms, gt_rows == 40 ? 0 : 1, gt.pp[best].excl, gt.pp[best].enc, gt.pp[best].mixed, gt.pp[best].calls,
                         gt.pp[best].gx, gt.pp[best].gy, gt.pp[best].gz, gt.pp[best].tx, gt.pp[best].ty, gt.pp[best].tz);
                 gt.pp[best].ms = 0;
@@ -7482,7 +7482,7 @@ static void gt_account_ticks(const uint64_t *t, const struct gt_rec *rec, int n,
                 if (best < 0 || gt.rpp[best].ms <= 0) break;
                 char pl[220]; int n = 0; pl[0] = 0;
                 for (uint32_t q = 0; q < gt.rpp[best].nrp && q < 8; q++) n += snprintf(pl + n, sizeof pl - n, " %#llx", gt.rpp[best].rp[q]);
-                fprintf(stderr, "winmac_metal:   by render pass %ux%u: %.1f ms (exclusive %.1f) in %llu passes, %llu draws, %u pipeline binds, first:%s\n",
+                fprintf(stderr, "silica_metal:   by render pass %ux%u: %.1f ms (exclusive %.1f) in %llu passes, %llu draws, %u pipeline binds, first:%s\n",
                         gt.rpp[best].w, gt.rpp[best].h, gt.rpp[best].ms, gt.rpp[best].excl, gt.rpp[best].passes, gt.rpp[best].draws, gt.rpp[best].nrp, pl);
                 gt.rpp[best].ms = 0;
             }
@@ -7502,7 +7502,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
     gt_account_ticks(data.bytes, rec, n, 0);
 }
 
-// WINMAC_METAL_SUBMIT_SPLIT=<ms>: where a submission's CPU time goes. Each submission is cut into waiting for the
+// SILICA_METAL_SUBMIT_SPLIT=<ms>: where a submission's CPU time goes. Each submission is cut into waiting for the
 // submit lock, setting up, encoding (split by command kind: the time from one command to the next, so a pass's
 // encoder creation counts to its K_PASS), ending the encoders, the residency lock and commit, and committing. A line
 // for every submission of <ms> or more, and every 5 s one with the sums over all of them. Off unless set (a clock
@@ -7510,10 +7510,10 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
 static int ss_ms(void)
 {
     static int ms = -1;
-    if (ms < 0) { const char *e = getenv("WINMAC_METAL_SUBMIT_SPLIT"); ms = e ? atoi(e) : 0; if (ms < 0) ms = 0; }
+    if (ms < 0) { const char *e = getenv("SILICA_METAL_SUBMIT_SPLIT"); ms = e ? atoi(e) : 0; if (ms < 0) ms = 0; }
     return ms;
 }
-// WINMAC_METAL_EARLY_COMMIT=<ms> (off unless set): a submission whose command buffer has been encoded for <ms> or
+// SILICA_METAL_EARLY_COMMIT=<ms> (off unless set): a submission whose command buffer has been encoded for <ms> or
 // more is committed up to there at the next render pass or barrier of the title's (or where no encoder is open), and
 // goes on in a new command buffer, as before a MetalFX scaler: the GPU starts on the first part while the submit thread
 // encodes the rest. The queue runs the parts in order; the fence chain carries over; the completion is the last part's.
@@ -7523,10 +7523,10 @@ static u64 early_commit_ns(void)
 {
     static long long ns = -1;
     if (ns < 0) {
-        const char *e = getenv("WINMAC_METAL_EARLY_COMMIT");
+        const char *e = getenv("SILICA_METAL_EARLY_COMMIT");
         double ms = e ? atof(e) : 0;
         ns = ms > 0 ? (long long)(ms * 1e6) : 0;
-        if (ns) fprintf(stderr, "winmac_metal: submissions are committed in parts every %.2f ms of encoding (WINMAC_METAL_EARLY_COMMIT)\n", ms);
+        if (ns) fprintf(stderr, "silica_metal: submissions are committed in parts every %.2f ms of encoding (SILICA_METAL_EARLY_COMMIT)\n", ms);
     }
     return (u64)ns;
 }
@@ -7570,7 +7570,7 @@ static void ss_report(const u64 t[7], const u64 *kn, const u64 *kc, u64 words)
         }
         u64 ops = 0;
         for (int k = 0; k < 60; k++) ops += kc[k];
-        fprintf(stderr, "winmac_metal: long submit %.1f ms (%llu words, %llu commands): lock %.1f setup %.1f encode %.1f end %.1f residency %.1f commit %.1f |%s\n",
+        fprintf(stderr, "silica_metal: long submit %.1f ms (%llu words, %llu commands): lock %.1f setup %.1f encode %.1f end %.1f residency %.1f commit %.1f |%s\n",
                 total / 1e6, words, ops, ph[0] / 1e6, ph[1] / 1e6, ph[2] / 1e6, ph[3] / 1e6, ph[4] / 1e6, ph[5] / 1e6, tops);
     }
     os_unfair_lock_lock(&ss_lock);
@@ -7582,7 +7582,7 @@ static void ss_report(const u64 t[7], const u64 *kn, const u64 *kc, u64 words)
     if (!ss_last) ss_last = now;
     if (now - ss_last >= 5000000000ull) {
         char line[1024]; int n = snprintf(line, sizeof line,
-            "winmac_metal: submit split (5 s, %llu submits, %llu long): lock %llu setup %llu encode %llu end %llu residency %llu commit %llu ms |",
+            "silica_metal: submit split (5 s, %llu submits, %llu long): lock %llu setup %llu encode %llu end %llu residency %llu commit %llu ms |",
             ss_subs, ss_long, ss_sum[0] / 1000000, ss_sum[1] / 1000000, ss_sum[2] / 1000000, ss_sum[3] / 1000000, ss_sum[4] / 1000000, ss_sum[5] / 1000000);
         int used[SS_KINDS] = {0};
         for (int r = 0; r < 8; r++) {
@@ -7608,7 +7608,7 @@ static void raise_completion(u64 serial)
     if (status_shared) os_sync_wake_by_address_all((void *)completion_word, 8, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
 }
 
-// WINMAC_METAL4_CMD=1: the Metal 4 command path from sahib453/WinMac (tools/metal/bridge, its files as they are there
+// SILICA_METAL4_CMD=1: the Metal 4 command path from the original project (tools/metal/bridge, its files as they are there
 // but for the marked lines; mtl4-compat.h stands in for what it takes from that bridge). Off unless set.
 #include "mtl4-compat.h"
 #include "mtl4-cmd-state.h"
@@ -7650,7 +7650,7 @@ static NTSTATUS submit(void *p)
         if (ss_t[0]) ss_t[1] = now_ns();
         int cap_k = cap_sub_begin();
         id<MTLCommandBuffer> commands = nil;
-        // WINMAC_METAL_ERROR_ENCODERS: the encoders' states kept for an error, and what is noted for a labelled one.
+        // SILICA_METAL_ERROR_ENCODERS: the encoders' states kept for an error, and what is noted for a labelled one.
         NSMutableDictionary<NSString *, NSMutableString *> *enc_notes = nil;
         NSMutableString *enc_note = nil;
         struct rt_write_run rt_run = {0};
@@ -7684,7 +7684,7 @@ static NTSTATUS submit(void *p)
         id<MTLComputeCommandEncoder> compute = nil;
         id<MTLBlitCommandEncoder> blit = nil;
         id<MTLRenderCommandEncoder> render = nil;
-        // WINMAC_METAL_RT: the encoder of a run of structure builds, ended with the run (END_ACCEL), and their scratch.
+        // SILICA_METAL_RT: the encoder of a run of structure builds, ended with the run (END_ACCEL), and their scratch.
         id<MTLAccelerationStructureCommandEncoder> accel = nil;
         id<MTLBuffer> rt_scratch = nil;
         u64 rt_scratch_used = 0;
@@ -7698,8 +7698,8 @@ static NTSTATUS submit(void *p)
         bool has_info = false, object_scratch = false;
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
 #if defined(__aarch64__)
-        // Native ARM64 Wine (from sahib453/WinMac 38b4462): what a render pass split at an in-pass barrier
-        // (WINMAC_ARM64_SPLIT_RENDER_PASS) sets again on the pass that continues it.
+        // Native ARM64 Wine (from the original project 38b4462): what a render pass split at an in-pass barrier
+        // (SILICA_ARM64_SPLIT_RENDER_PASS) sets again on the pass that continues it.
         const u64 *cur_pass_o = NULL;
         MTLViewport cur_vp[16];
         u64 cur_n_vp = 0;
@@ -7718,7 +7718,7 @@ static NTSTATUS submit(void *p)
         // Serial compute encoders match D3DMetal (`[commands computeCommandEncoder]`)
         // and prevent races when a title dispatches back-to-back compute passes
         // on the same UAV without an intervening UAV barrier.
-        // `WINMAC_METAL_SERIAL_COMPUTE` (unset is 1 here):
+        // `SILICA_METAL_SERIAL_COMPUTE` (unset is 1 here):
         // - `1`: `MTLDispatchTypeSerial`, each dispatch after the one before it.
         // - `pipeline` (2): concurrent encoders, and a memory barrier of the bridge's own wherever the
         //   compute pipeline changes, so dispatches of one pipeline overlap and passes stay ordered.
@@ -7727,19 +7727,19 @@ static NTSTATUS submit(void *p)
         // - `0`: concurrent encoders ordered by the title's barriers alone.
         static int serial_compute = -1;
         if (serial_compute < 0) {
-            const char *v = getenv("WINMAC_METAL_SERIAL_COMPUTE");
+            const char *v = getenv("SILICA_METAL_SERIAL_COMPUTE");
             if (!v || !v[0]) serial_compute = 1;
             else if (strcmp(v, "pipeline") == 0) serial_compute = 2;
             else if (strcmp(v, "direct") == 0) serial_compute = 3;
             else if (strcmp(v, "0") == 0) serial_compute = 0;
             else serial_compute = 1;
             if (serial_compute != 1)
-                fprintf(stderr, "winmac_metal: compute encoders are concurrent (WINMAC_METAL_SERIAL_COMPUTE=%s): %s\n", v,
+                fprintf(stderr, "silica_metal: compute encoders are concurrent (SILICA_METAL_SERIAL_COMPUTE=%s): %s\n", v,
                         serial_compute == 2 ? "a barrier at every change of pipeline"
                         : serial_compute == 3 ? "a barrier where a direct dispatch changes the pipeline"
                         : "The title's barriers alone");
         }
-        // WINMAC_METAL_DIRECT_INDIRECT_COMPUTE (unset is 0 here): an indirect compute
+        // SILICA_METAL_DIRECT_INDIRECT_COMPUTE (unset is 0 here): an indirect compute
         // dispatch of one record and no count buffer runs from the title's own arguments, with no clamp dispatch
         // ahead of it and no encoder ended for one. `1`: always. `2`: the encoder is ended first (a fence) where
         // work of this encoder may have written the arguments: after a barrier, or where the pipeline changes.
@@ -7748,29 +7748,29 @@ static NTSTATUS submit(void *p)
         // The clamp it leaves out caps a record's groups; a title's record of garbage is the GPU's to run.
         static int direct_ind_c = -1;
         if (direct_ind_c < 0) {
-            const char *v = getenv("WINMAC_METAL_DIRECT_INDIRECT_COMPUTE");
+            const char *v = getenv("SILICA_METAL_DIRECT_INDIRECT_COMPUTE");
             direct_ind_c = (v && v[0]) ? atoi(v) : 0;
             if (direct_ind_c > 0)
-                fprintf(stderr, "winmac_metal: single uncounted indirect dispatches run from the title's arguments (WINMAC_METAL_DIRECT_INDIRECT_COMPUTE=%d)\n", direct_ind_c);
+                fprintf(stderr, "silica_metal: single uncounted indirect dispatches run from the title's arguments (SILICA_METAL_DIRECT_INDIRECT_COMPUTE=%d)\n", direct_ind_c);
         }
         int compute_wrote_since_enc = 0, ind_c_saw_barrier = 0;
         static int tbdr = -1, fuse_barriers = -1, texture_barriers = -1;
         if (tbdr < 0) {
-            const char *v = getenv("WINMAC_METAL_TBDR");
+            const char *v = getenv("SILICA_METAL_TBDR");
             tbdr = v && strcmp(v, "1") == 0;
-            if (tbdr) fprintf(stderr, "winmac_metal: render passes overlap the pass before up to its fragment stage (WINMAC_METAL_TBDR=1)\n");
-            v = getenv("WINMAC_METAL_FUSE_BARRIERS");
+            if (tbdr) fprintf(stderr, "silica_metal: render passes overlap the pass before up to its fragment stage (SILICA_METAL_TBDR=1)\n");
+            v = getenv("SILICA_METAL_FUSE_BARRIERS");
             fuse_barriers = v && strcmp(v, "1") == 0;
-            if (fuse_barriers) fprintf(stderr, "winmac_metal: compute barriers an encoder's fence covers are left out (WINMAC_METAL_FUSE_BARRIERS=1)\n");
-            v = getenv("WINMAC_METAL_TEXTURE_BARRIERS");
+            if (fuse_barriers) fprintf(stderr, "silica_metal: compute barriers an encoder's fence covers are left out (SILICA_METAL_FUSE_BARRIERS=1)\n");
+            v = getenv("SILICA_METAL_TEXTURE_BARRIERS");
             texture_barriers = v && strcmp(v, "1") == 0;
-            if (texture_barriers) fprintf(stderr, "winmac_metal: the title's texture-only barriers cover textures alone in compute (WINMAC_METAL_TEXTURE_BARRIERS=1)\n");
+            if (texture_barriers) fprintf(stderr, "silica_metal: the title's texture-only barriers cover textures alone in compute (SILICA_METAL_TEXTURE_BARRIERS=1)\n");
         }
-        // WINMAC_METAL_TBDR: the last render pass updated `rfence`, not `fence`; and a barrier of the title's came since.
+        // SILICA_METAL_TBDR: the last render pass updated `rfence`, not `fence`; and a barrier of the title's came since.
         int rfence_armed = 0, render_barrier_pending = 0;
-        // WINMAC_METAL_PASS_MERGE: the pass left open at the last end is continued by the next pass command.
+        // SILICA_METAL_PASS_MERGE: the pass left open at the last end is continued by the next pass command.
         int merge_next = 0;
-        // WINMAC_METAL_BLIT_MERGE: what the open blit encoder's transfers touch.
+        // SILICA_METAL_BLIT_MERGE: what the open blit encoder's transfers touch.
         struct xfer_set xf = {0};
         static id<MTLDepthStencilState> default_depth = nil;
         if (!default_depth) {
@@ -7780,7 +7780,7 @@ static NTSTATUS submit(void *p)
             default_depth = [device newDepthStencilStateWithDescriptor:dd];
         }
         u64 pass_w = 0, pass_h = 0;
-        // WINMAC_METAL_DRAW_STATS: a state change since the last draw (a new run of draws starts).
+        // SILICA_METAL_DRAW_STATS: a state change since the last draw (a new run of draws starts).
         int ds_brk = 1; u64 ds_pipe = 0;
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #if defined(__aarch64__)
@@ -7796,7 +7796,7 @@ static NTSTATUS submit(void *p)
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; xf.nr = xf.nw = xf.bufr = xf.bufw = xf.poisoned = 0; }
 #define END_RENDER if (render) { if (tbdr) { [render updateFence:rfence afterStages:ALL_RENDER]; rfence_armed = 1; } \
             else [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; CLEAR_PASS_O(); RESET_RENDER_CACHE(); }
-// WINMAC_METAL_TBDR: an encoder other than a render pass waits for the last pass in full (it then
+// SILICA_METAL_TBDR: an encoder other than a render pass waits for the last pass in full (it then
 // updates `fence`, which everything after waits for); RFENCE_FOLD does it with an empty blit where
 // the submission or its command buffer ends, so whatever comes next need only wait for `fence`.
 #define RFENCE_TAKE(e) if (rfence_armed) { [(e) waitForFence:rfence]; rfence_armed = 0; render_barrier_pending = 0; }
@@ -7823,7 +7823,7 @@ static NTSTATUS submit(void *p)
             ENC_LABEL(blit, 'B') \
             [blit waitForFence:fence]; RFENCE_TAKE(blit) }
 #define END_ACCEL if (accel) { [accel updateFence:fence]; [accel endEncoding]; accel = nil; gt_cur = NULL; }
-// (WINMAC_METAL_GPU_TIMES: a structure encoder is timed as a compute encoder is, under the pipeline number GT_ACCEL;
+// (SILICA_METAL_GPU_TIMES: a structure encoder is timed as a compute encoder is, under the pipeline number GT_ACCEL;
 // the bridge's own kernels under GT_DECODE + pass, GT_POSITIONS and GT_VIEW: GT_OWN marks an encoder for one.)
 #define GT_ACCEL 0xACCE10ull
 #define GT_DECODE 0xDEC0D0ull
@@ -7832,7 +7832,7 @@ static NTSTATUS submit(void *p)
 // Name each ambient pass separately so its time is not charged to the preceding title program.
 #define GT_AMBIENT 0xA8B100ull
 #define GT_OWN(tag) { static int gt_split = -1; \
-            if (gt_split < 0) { const char *e = getenv("WINMAC_METAL_GPU_TIMES"); gt_split = e && atoi(e) >= 2; } \
+            if (gt_split < 0) { const char *e = getenv("SILICA_METAL_GPU_TIMES"); gt_split = e && atoi(e) >= 2; } \
             if (gt_split && compute && gt_cur && gt_cur->last_pipe != (tag)) { END_COMPUTE } }
 #define GT_OWNED(tag) if (gt_cur && compute) { if (gt_cur->calls++ == 0) { gt_cur->pipe = (tag); gt_cur->pipes = 1; } \
             else if (gt_cur->last_pipe != (tag)) gt_cur->pipes++; \
@@ -7999,7 +7999,7 @@ static NTSTATUS submit(void *p)
         u64 cur_begin[52], prev_begin[52];
         int have_cur = 0, adj = 0, adj_bar = 0;
         if (ss_t[0]) ss_t[2] = now_ns();
-        // WINMAC_METAL_EARLY_COMMIT: when the open command buffer was begun.
+        // SILICA_METAL_EARLY_COMMIT: when the open command buffer was begun.
         const u64 ec_ns = (gt_sb || enc_notes || cap_k >= 0) ? 0 : early_commit_ns();
         u64 ec_began = ec_ns ? now_ns() : 0;
         while (at < a->words) {
@@ -8013,7 +8013,7 @@ static NTSTATUS submit(void *p)
                     FLUSH_PRE_MFX();
                     ec_began = t;
                     u64 parts = atomic_fetch_add(&ec_parts, 1);
-                    if (parts % 2000 == 0) fprintf(stderr, "winmac_metal: early commit: %llu parts committed ahead so far\n", parts + 1);
+                    if (parts % 2000 == 0) fprintf(stderr, "silica_metal: early commit: %llu parts committed ahead so far\n", parts + 1);
                 }
             }
             if (ds_on() && kind != K_ARGS && kind != K_DRAW_MESH && kind != K_INDIRECT && kind != K_DRAW && kind != K_DRAW_INDEXED
@@ -8130,11 +8130,11 @@ static NTSTATUS submit(void *p)
                     if (off == ~0ull) break;
                     atomic_fetch_add(direct ? &ind_direct : &ind_clamped, 1);
                     // An indirect dispatch is counted for the GPU times as a dispatch is (its groups are the GPU's to know:
-                    // shown as 0x0x0), and with WINMAC_METAL_GPU_TIMES at 2 or more its program has an encoder of its own.
+                    // shown as 0x0x0), and with SILICA_METAL_GPU_TIMES at 2 or more its program has an encoder of its own.
                     // Uncounted, its time went to whichever dispatch came next in its encoder: an indirect dispatch of 3
                     // to 4.6 ms a frame was read as CS_SortRayTiles', which takes 12 us.
                     { static int gt_split = -1;
-                      if (gt_split < 0) { const char *e = getenv("WINMAC_METAL_GPU_TIMES"); gt_split = e && atoi(e) >= 2; }
+                      if (gt_split < 0) { const char *e = getenv("SILICA_METAL_GPU_TIMES"); gt_split = e && atoi(e) >= 2; }
                       if (gt_split && compute && gt_cur && gt_cur->calls > 0 && gt_cur->last_pipe != o[8]) { END_COMPUTE COMPUTE } }
                     if (gt_cur) {
                         if (gt_cur->calls == 0) {
@@ -8222,10 +8222,10 @@ static NTSTATUS submit(void *p)
                 atomic_fetch_add(&disp_n, 1);
                 FP_COUNT(o[0]);
                 want_conc = serial_compute == 1 && conc_n && conc_pipe(o[0]);
-                // WINMAC_METAL_CONCURRENT_RUN=<n>: a run of n or more dispatches (with barriers between, which are kept) that
+                // SILICA_METAL_CONCURRENT_RUN=<n>: a run of n or more dispatches (with barriers between, which are kept) that
                 // would start a compute encoder goes to a concurrent one; shorter runs stay serial.
                 static int run_min = -1;
-                if (run_min < 0) { const char *e = getenv("WINMAC_METAL_CONCURRENT_RUN"); run_min = e ? atoi(e) : 0; }
+                if (run_min < 0) { const char *e = getenv("SILICA_METAL_CONCURRENT_RUN"); run_min = e ? atoi(e) : 0; }
                 if (run_min > 0 && serial_compute == 1 && !want_conc) {
                     if (compute) want_conc = compute_conc;
                     else {
@@ -8239,11 +8239,11 @@ static NTSTATUS submit(void *p)
                         want_conc = nd >= run_min;
                     }
                 }
-                // WINMAC_METAL_GPU_TIMES=2: an encoder ends where the pipeline changes, so that each timed encoder is
+                // SILICA_METAL_GPU_TIMES=2: an encoder ends where the pipeline changes, so that each timed encoder is
                 // one program's (the Apple GPU has no timestamps at dispatch boundaries). More encoders, each with
                 // its fence: the frame is slower with it and the sums are an upper bound, but they name the program.
                 { static int gt_split = -1;
-                  if (gt_split < 0) { const char *e = getenv("WINMAC_METAL_GPU_TIMES"); gt_split = e && atoi(e) >= 2; }
+                  if (gt_split < 0) { const char *e = getenv("SILICA_METAL_GPU_TIMES"); gt_split = e && atoi(e) >= 2; }
                   if (gt_split && compute && gt_cur && gt_cur->calls > 0 && gt_cur->last_pipe != o[0]) { END_COMPUTE } }
                 COMPUTE
                 want_conc = 0;
@@ -8291,10 +8291,10 @@ static NTSTATUS submit(void *p)
                     atomic_fetch_add(&bar_sent, 1);
                 } else if (compute && compute_dirty) {
                     // A serial encoder already runs each dispatch after the one before it, memory effects included,
-                    // so WINMAC_METAL_SERIAL_NO_BARRIER=1 leaves the extra memory barrier out there (a concurrent
-                    // encoder, for WINMAC_METAL_CONCURRENT_PIPES, keeps it).
+                    // so SILICA_METAL_SERIAL_NO_BARRIER=1 leaves the extra memory barrier out there (a concurrent
+                    // encoder, for SILICA_METAL_CONCURRENT_PIPES, keeps it).
                     static int no_bar = -1;
-                    if (no_bar < 0) { const char *e = getenv("WINMAC_METAL_SERIAL_NO_BARRIER"); no_bar = e && strcmp(e, "0") != 0; }
+                    if (no_bar < 0) { const char *e = getenv("SILICA_METAL_SERIAL_NO_BARRIER"); no_bar = e && strcmp(e, "0") != 0; }
                     if (no_bar && serial_compute == 1 && !compute_conc) atomic_fetch_add(&bar_skipped, 1);
                     else {
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
@@ -8313,7 +8313,7 @@ static NTSTATUS submit(void *p)
                     // Native arm64 Metal refuses a barrier after the fragment stage inside a pass (it fails API
                     // validation and the fragment stage's writes go unordered): the pass ends there and goes on in
                     // a new one that waits for it.
-                    WINMAC_ARM64_SPLIT_RENDER_PASS();
+                    SILICA_ARM64_SPLIT_RENDER_PASS();
                     if (!ok) break;
 #endif
                 }
@@ -8396,17 +8396,17 @@ static NTSTATUS submit(void *p)
                 static int env_auto_exp = 0;
                 if (!env_init) {
                     env_init = 1;
-                    const char *s = getenv("WINMAC_METALFX_SHARPNESS");
+                    const char *s = getenv("SILICA_METALFX_SHARPNESS");
                     if (s && s[0]) env_sharp = strtof(s, NULL);
-                    const char *ae = getenv("WINMAC_METALFX_AUTO_EXPOSURE");
+                    const char *ae = getenv("SILICA_METALFX_AUTO_EXPOSURE");
                     if (ae && strcmp(ae, "1") == 0) env_auto_exp = 1;
-                    const char *js = getenv("WINMAC_METALFX_JITTER_SIGN");
+                    const char *js = getenv("SILICA_METALFX_JITTER_SIGN");
                     if (js && js[0]) {
                         if (strcmp(js, "-1") == 0 || strcmp(js, "--") == 0) { env_j_sign_x = -1.0f; env_j_sign_y = -1.0f; }
                         else if (strcmp(js, "+-") == 0) { env_j_sign_x = 1.0f; env_j_sign_y = -1.0f; }
                         else if (strcmp(js, "-+") == 0) { env_j_sign_x = -1.0f; env_j_sign_y = 1.0f; }
                     }
-                    const char *ms = getenv("WINMAC_METALFX_MV_SIGN");
+                    const char *ms = getenv("SILICA_METALFX_MV_SIGN");
                     if (ms && ms[0]) {
                         if (strcmp(ms, "-1") == 0 || strcmp(ms, "--") == 0) { env_mv_sign_x = -1.0f; env_mv_sign_y = -1.0f; }
                         else if (strcmp(ms, "+-") == 0) { env_mv_sign_x = 1.0f; env_mv_sign_y = -1.0f; }
@@ -8461,12 +8461,12 @@ static NTSTATUS submit(void *p)
                         if (mfx_temporal) {
                             mfx_temporal_k = want;
                             just_created = 1;
-                            fprintf(stderr, "winmac_metal: MetalFX temporal scaler created %lux%lu -> %lux%lu (cfmt=%lu dfmt=%lu mfmt=%lu rfmt=%lu auto_exp=%d dyn=%d)\n",
+                            fprintf(stderr, "silica_metal: MetalFX temporal scaler created %lux%lu -> %lux%lu (cfmt=%lu dfmt=%lu mfmt=%lu rfmt=%lu auto_exp=%d dyn=%d)\n",
                                     (unsigned long)want.in_w, (unsigned long)want.in_h, (unsigned long)want.out_w, (unsigned long)want.out_h,
                                     (unsigned long)want.color_fmt, (unsigned long)want.depth_fmt, (unsigned long)want.motion_fmt,
                                     (unsigned long)want.reactive_fmt, auto_exp, dyn_res);
                         } else {
-                            fprintf(stderr, "winmac_metal: MetalFX temporal scaler unsupported for cfmt=%lu dfmt=%lu mfmt=%lu %lux%lu->%lux%lu; falling back\n",
+                            fprintf(stderr, "silica_metal: MetalFX temporal scaler unsupported for cfmt=%lu dfmt=%lu mfmt=%lu %lux%lu->%lux%lu; falling back\n",
                                     (unsigned long)want.color_fmt, (unsigned long)want.depth_fmt, (unsigned long)want.motion_fmt,
                                     (unsigned long)want.in_w, (unsigned long)want.in_h, (unsigned long)want.out_w, (unsigned long)want.out_h);
                         }
@@ -8486,7 +8486,7 @@ static NTSTATUS submit(void *p)
                             && (!use_reactive || (reactive_tex.usage & req_reactive) == req_reactive);
                         if (!cb_retain) cb_retain = [NSMutableArray new];
                         MTLTextureUsage out_usage = mfx_temporal.outputTextureUsage;
-#ifdef WINMAC_HAVE_FSR4
+#ifdef SILICA_HAVE_FSR4
                         int try_fsr4 = fsr4_requested() && !atomic_load(&fsr4_failed);
                         if (try_fsr4) out_usage |= MTLTextureUsageShaderWrite;
 #endif
@@ -8516,7 +8516,7 @@ static NTSTATUS submit(void *p)
                                 }
                             }
                             // Clamp negative and non-finite color values before the temporal scaler
-                            // (WINMAC_METALFX_TEMPORAL_CLAMP=1) using a cached resident private texture.
+                            // (SILICA_METALFX_TEMPORAL_CLAMP=1) using a cached resident private texture.
                             id<MTLTexture> temporal_color = color_view;
                             if (mfx_temporal_clamp_enabled()
                                 && color_view.pixelFormat == MTLPixelFormatRGBA16Float
@@ -8565,15 +8565,15 @@ static NTSTATUS submit(void *p)
                             // from the title's unretained multi-pass command buffers.
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
                             int encoded_fsr4 = 0;
-#ifdef WINMAC_HAVE_FSR4
+#ifdef SILICA_HAVE_FSR4
                             static u64 previous;
                             static int previous_fsr4;
                             u64 current = atomic_load(&fsr4_presents);
                             if (try_fsr4) {
-                                if (!previous_fsr4 || current != previous + 1) winmac_fsr4_invalidate();
-                                encoded_fsr4 = winmac_fsr4_encode(mfx_cb, mfx_temporal, uflags);
+                                if (!previous_fsr4 || current != previous + 1) silica_fsr4_invalidate();
+                                encoded_fsr4 = silica_fsr4_encode(mfx_cb, mfx_temporal, uflags);
                                 if (encoded_fsr4 && atomic_fetch_add(&fsr4_encoded, 1) == 0)
-                                    fprintf(stderr, "winmac_metal: first FSR 4 frame encoded %ux%u -> %ux%u\n", in_w, in_h, out_w, out_h);
+                                    fprintf(stderr, "silica_metal: first FSR 4 frame encoded %ux%u -> %ux%u\n", in_w, in_h, out_w, out_h);
                             }
                             // Back on MetalFX after FSR 4 frames: its history is from before them.
                             if (!encoded_fsr4 && previous_fsr4) mfx_temporal.reset = YES;
@@ -8588,14 +8588,14 @@ static NTSTATUS submit(void *p)
                                 if (qt_on() && done.status == MTLCommandBufferStatusCompleted) qt_note(8, done.GPUStartTime, done.GPUEndTime);
                                 atomic_fetch_sub(&cb_inflight, 1);
                                 if (done.status == MTLCommandBufferStatusError) {
-#ifdef WINMAC_HAVE_FSR4
+#ifdef SILICA_HAVE_FSR4
                                     if (encoded_fsr4) atomic_store(&fsr4_failed, 1);
 #endif
                                     if (error_word) atomic_fetch_add(error_word, 1);
                                     static _Atomic u64 mfx_err_said;
                                     if (atomic_fetch_add(&mfx_err_said, 1) < 8) {
                                         say_memory(encoded_fsr4 ? "an FSR 4 GPU error" : "a MetalFX temporal GPU error");
-                                        fprintf(stderr, "winmac_metal: %s command buffer failed: code %ld, %s\n", encoded_fsr4 ? "FSR 4" : "MetalFX temporal",
+                                        fprintf(stderr, "silica_metal: %s command buffer failed: code %ld, %s\n", encoded_fsr4 ? "FSR 4" : "MetalFX temporal",
                                                 (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
                                     }
                                 } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
@@ -8629,7 +8629,7 @@ static NTSTATUS submit(void *p)
                 mfx_fg_init();
                 // Snapshot active-rect depth (as R32Float) and sanitized motion vectors
                 // in a single compute pass for live MetalFX Frame Interpolation
-                // (`WINMAC_METALFX_FG=1`) before later passes can reuse or clear those
+                // (`SILICA_METALFX_FG=1`) before later passes can reuse or clear those
                 // transient textures. Crop to active `in_w x in_h` so dynamic resolution
                 // stays aligned with `colorTexture`, zeroing non-finite / out-of-bounds
                 // sentinel MVs (e.g. -10000.0). Keep the largest viewport snapshot per frame.
@@ -8743,7 +8743,7 @@ static NTSTATUS submit(void *p)
                                     static _Atomic u64 mfx_sp_err_said;
                                     if (atomic_fetch_add(&mfx_sp_err_said, 1) < 8) {
                                         say_memory("a MetalFX spatial GPU error");
-                                        fprintf(stderr, "winmac_metal: MetalFX spatial command buffer failed: code %ld, %s\n",
+                                        fprintf(stderr, "silica_metal: MetalFX spatial command buffer failed: code %ld, %s\n",
                                                 (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
                                     }
                                 } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
@@ -8879,13 +8879,13 @@ static NTSTATUS submit(void *p)
                 }
                 if (len != 53) { ok = 0; break; }
                 if (merge_next) { merge_next = 0; if (render) break; }
-                // WINMAC_METAL_GPU_TIMES=3: what the first passes on targets 3000 texels wide or more are made of.
+                // SILICA_METAL_GPU_TIMES=3: what the first passes on targets 3000 texels wide or more are made of.
                 { static int big = -1; static _Atomic int said;
-                  if (big < 0) { const char *e = getenv("WINMAC_METAL_GPU_TIMES"); big = e && atoi(e) >= 3; }
+                  if (big < 0) { const char *e = getenv("SILICA_METAL_GPU_TIMES"); big = e && atoi(e) >= 3; }
                   if (big) {
                       __unsafe_unretained id<MTLTexture> t0 = o[0] ? OBJ(o[0]) : (o[40] ? OBJ(o[40]) : nil);
                       if (t0 && t0.width >= 3000 && atomic_fetch_add(&said, 1) < 24) {
-                          char line[600]; int n = snprintf(line, sizeof line, "winmac_metal: big pass %lux%lu:", (unsigned long)t0.width, (unsigned long)t0.height);
+                          char line[600]; int n = snprintf(line, sizeof line, "silica_metal: big pass %lux%lu:", (unsigned long)t0.width, (unsigned long)t0.height);
                           for (int q = 0; q < 8; q++) if (o[5 * q]) { __unsafe_unretained id<MTLTexture> t = OBJ(o[5 * q]);
                               n += snprintf(line + n, sizeof line - n, " c%d fmt %lu %lux%lu mips %lu samples %lu act %llx;", q, (unsigned long)t.pixelFormat, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.mipmapLevelCount, (unsigned long)t.sampleCount, o[5 * q + 2]); }
                           if (o[40]) { __unsafe_unretained id<MTLTexture> t = OBJ(o[40]); n += snprintf(line + n, sizeof line - n, " depth fmt %lu %lux%lu act %llx;", (unsigned long)t.pixelFormat, (unsigned long)t.width, (unsigned long)t.height, o[42]); }
@@ -9078,21 +9078,21 @@ static NTSTATUS submit(void *p)
                     sa.storeAction = (dead >> 9 & 1) ? MTLStoreActionDontCare : stores[(st[2] >> 8 & 0xff) % 2];
                     sa.clearStencil = (uint32_t)st[3];
                 }
-                // WINMAC_METAL_GPU_TIMES=3: a pass on a target 3840 wide or more, with its attachments (the first 4,
+                // SILICA_METAL_GPU_TIMES=3: a pass on a target 3840 wide or more, with its attachments (the first 4,
                 // then one every 600), for finding whose the title's 4K passes are.
                 { static int big_on = -1; static unsigned big_n;
-                  if (big_on < 0) { const char *e = getenv("WINMAC_METAL_GPU_TIMES"); big_on = e && atoi(e) == 3; }
+                  if (big_on < 0) { const char *e = getenv("SILICA_METAL_GPU_TIMES"); big_on = e && atoi(e) == 3; }
                   if (big_on && o[48] >= 3840 && (big_n++ < 4 || big_n % 600 == 0)) {
                       for (int i = 0; i < 8; i++) {
                           id<MTLTexture> t = pass.colorAttachments[i].texture;
                           if (!t) continue;
-                          fprintf(stderr, "winmac_metal: 4k pass %u colour %d: texture %p %lux%lu format %lu usage %lu storage %lu, load %lu store %lu, label %s\n",
+                          fprintf(stderr, "silica_metal: 4k pass %u colour %d: texture %p %lux%lu format %lu usage %lu storage %lu, load %lu store %lu, label %s\n",
                                   big_n, i, (__bridge void *)t, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat,
                                   (unsigned long)t.usage, (unsigned long)t.storageMode, (unsigned long)pass.colorAttachments[i].loadAction,
                                   (unsigned long)pass.colorAttachments[i].storeAction, t.label ? t.label.UTF8String : "-");
                       }
                       if (pass.depthAttachment.texture)
-                          fprintf(stderr, "winmac_metal: 4k pass %u depth: texture %p format %lu load %lu store %lu\n", big_n,
+                          fprintf(stderr, "silica_metal: 4k pass %u depth: texture %p format %lu load %lu store %lu\n", big_n,
                                   (__bridge void *)pass.depthAttachment.texture, (unsigned long)pass.depthAttachment.texture.pixelFormat,
                                   (unsigned long)pass.depthAttachment.loadAction, (unsigned long)pass.depthAttachment.storeAction);
                   } }
@@ -9153,7 +9153,7 @@ static NTSTATUS submit(void *p)
                     gt_cur = NULL;
                 }
 #if defined(__aarch64__)
-                // A pass that WINMAC_ARM64_SPLIT_RENDER_PASS will split stores its attachments for the part after it.
+                // A pass that SILICA_ARM64_SPLIT_RENDER_PASS will split stores its attachments for the part after it.
                 if (pass_has_inpass_barrier(w, a->words, at + len)) {
                     for (int i = 0; i < 8; i++) if (pass.colorAttachments[i].texture) pass.colorAttachments[i].storeAction = MTLStoreActionStore;
                     if (pass.depthAttachment.texture) pass.depthAttachment.storeAction = MTLStoreActionStore;
@@ -9609,7 +9609,7 @@ static NTSTATUS submit(void *p)
                     [compute setBytes:&ca length:sizeof(ca) atIndex:1];
                     [compute dispatchThreadgroups:MTLSizeMake((ca.w + 63) / 64, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                    // sahib453/WinMac 3056cd6: both scopes, so typed buffer views (texture buffers) of the cleared
+                    // the original project 3056cd6: both scopes, so typed buffer views (texture buffers) of the cleared
                     // buffer do not read stale texture-cache lines under concurrent compute.
                     [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                     compute_dirty = 0;
@@ -9705,10 +9705,10 @@ static NTSTATUS submit(void *p)
                 // A source that is no longer mapped is read as zeros: indices 0 0 0, positions at one point.
                 u64 dlimit = (o[8] && o[1] == o[8]) ? 0 : (dsrc.length - dat) / 4;
                 if (!dlimit) { u64 k = atomic_fetch_add(&rt_emptied, 1);
-                    if (k < 20 || k % 1000 == 0) fprintf(stderr, "winmac_metal: a decode pass's title memory is no longer mapped: decoded as zeros (%llu so far)\n", k + 1); }
+                    if (k < 20 || k % 1000 == 0) fprintf(stderr, "silica_metal: a decode pass's title memory is no longer mapped: decoded as zeros (%llu so far)\n", k + 1); }
                 struct rt_decode_args da = { (uint32_t)o[5], (uint32_t)o[6], (uint32_t)(o[2] & 15),
                                              (uint32_t)(dlimit > 0x3fffffffull ? 0x3fffffffull : dlimit), (uint32_t)o[7] };
-                // WINMAC_METAL_ERROR_ENCODERS: a call's decode passes get an encoder of their own, noted.
+                // SILICA_METAL_ERROR_ENCODERS: a call's decode passes get an encoder of their own, noted.
                 if (enc_notes && compute && !enc_is_decode) { END_COMPUTE }
                 GT_OWN(GT_DECODE + o[0])
                 COMPUTE
@@ -9843,7 +9843,7 @@ static NTSTATUS submit(void *p)
         if (!ok) {
             a->bad = at;
             if (rt_scratch_serial_slot) *rt_scratch_serial_slot = 0;
-#ifdef WINMAC_HOST_BUILD
+#ifdef SILICA_HOST_BUILD
             // A serial the library gave out already: the PE side waits for
             // it, so it is done all the same (nothing of it runs).
             if (a->serial) {
@@ -9872,7 +9872,7 @@ static NTSTATUS submit(void *p)
         }
         os_unfair_lock_unlock(&residency_lock);
         if (ss_t[0]) ss_t[5] = now_ns();
-#ifdef WINMAC_HOST_BUILD
+#ifdef SILICA_HOST_BUILD
         // The library gives the serials out (its submits don't wait).
         u64 serial = a->serial && a->serial > last_serial ? (last_serial = a->serial) : ++last_serial;
 #else
@@ -9892,17 +9892,17 @@ static NTSTATUS submit(void *p)
             else if (gt_copy[q].kind == 1) { tl_ner++; tl_ndraw += gt_copy[q].calls; }
         }
         static int cb_log = -1;
-        if (cb_log < 0) cb_log = commit_lines_on() && getenv("WINMAC_METAL_COMMIT_LOG") != NULL;
+        if (cb_log < 0) cb_log = commit_lines_on() && getenv("SILICA_METAL_COMMIT_LOG") != NULL;
         double cb_log_at = cb_log ? tl_now() : 0;
         u64 qt_kind = qt_on() ? a->kind + 1 : 0;
         NSMutableArray<id<MTLAllocation>> *sub_defer_unres = defer_unresident_take();
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             defer_unresident_drain(sub_defer_unres);
             atomic_fetch_sub(&cb_inflight, 1); atomic_store(&cb_last_done_ns, now_ns());
-            // WINMAC_METAL_COMMIT_LOG=1: each submission's times (handed over, kernel start and end, GPU start and end,
+            // SILICA_METAL_COMMIT_LOG=1: each submission's times (handed over, kernel start and end, GPU start and end,
             // this handler), in ms of the clock the commits' lines end with.
             if (cb_log_at > 0)
-                fprintf(stderr, "winmac_metal: cb %llu %.2f %.2f %.2f %.2f %.2f %.2f\n", serial, cb_log_at * 1e3, done.kernelStartTime * 1e3,
+                fprintf(stderr, "silica_metal: cb %llu %.2f %.2f %.2f %.2f %.2f %.2f\n", serial, cb_log_at * 1e3, done.kernelStartTime * 1e3,
                         done.kernelEndTime * 1e3, done.GPUStartTime * 1e3, done.GPUEndTime * 1e3, tl_now() * 1e3);
             // Keep pooled scratch and TLAB buffers alive until the GPU finishes.
             (void)scratch;
@@ -9925,11 +9925,11 @@ static NTSTATUS submit(void *p)
                 double hdl = tl_now();
                 os_unfair_lock_lock(&tl_lock);
                 tl_ring[tl_head++ % 64] = (struct tl_ev){ serial, tl_commit, done.GPUStartTime, done.GPUEndTime, hdl, tl_nec, tl_nd, tl_ner, tl_ndraw };
-                if (tl_slow && tl_head >= 40 && hdl - tl_slow_at > 0.12) { fprintf(stderr, "winmac_metal: timeline SLOW FRAME (a present more than 45 ms after the one before)\n"); tl_dump(); tl_slow = 0; tl_last_dump = hdl; }
+                if (tl_slow && tl_head >= 40 && hdl - tl_slow_at > 0.12) { fprintf(stderr, "silica_metal: timeline SLOW FRAME (a present more than 45 ms after the one before)\n"); tl_dump(); tl_slow = 0; tl_last_dump = hdl; }
                 else if (hdl - tl_last_dump > 60.0) { if (tl_last_dump > 0 && tl_head >= 40) tl_dump(); tl_last_dump = hdl; }
                 os_unfair_lock_unlock(&tl_lock);
             }
-            if (getenv("WINMAC_METAL_CPU_TIMES") && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime) {
+            if (getenv("SILICA_METAL_CPU_TIMES") && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime) {
                 os_unfair_lock_lock(&gap_lock);
                 double gap = gap_last_end > 0 ? done.GPUStartTime - gap_last_end : 0;
                 if (done.GPUEndTime > gap_last_end) gap_last_end = done.GPUEndTime;
@@ -9945,7 +9945,7 @@ static NTSTATUS submit(void *p)
         }];
         if (cap_k >= 0) {
             [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                fprintf(stderr, "winmac_metal: WINMAC_METAL_CAPTURE: submit %d: last command buffer %.2f ms on the GPU\n", cap_k,
+                fprintf(stderr, "silica_metal: SILICA_METAL_CAPTURE: submit %d: last command buffer %.2f ms on the GPU\n", cap_k,
                         (done.GPUEndTime - done.GPUStartTime) * 1e3);
             }];
         }
@@ -9983,14 +9983,14 @@ static NTSTATUS wait_serial(void *p)
         // the completion thread loop at full speed (millions of calls a second, one core busy), so wait for
         // the word, sleeping in between, within the same timeout.
         static int early = -1;
-        if (early < 0) { const char *e = getenv("WINMAC_METAL_COMPLETION_EARLY"); early = !(e && strcmp(e, "0") == 0); }
+        if (early < 0) { const char *e = getenv("SILICA_METAL_COMPLETION_EARLY"); early = !(e && strcmp(e, "0") == 0); }
         if (completion_word && early && event.signaledValue >= a->serial) {
             // The event is the last thing in the buffer, signalled once its commands have run: the work up to
             // the signalled serial is done, so the word can move now instead of when the completed handler
             // gets to run (it sets it too, never lower). Saves the handler's delay on every fence the title waits for.
             u64 sig = event.signaledValue, seen = atomic_load(completion_word);
             while (seen < sig && !atomic_compare_exchange_weak(completion_word, &seen, sig)) {}
-        } else if (completion_word && getenv("WINMAC_METAL_COMPLETION_SPIN") == NULL) {
+        } else if (completion_word && getenv("SILICA_METAL_COMPLETION_SPIN") == NULL) {
             u64 limit = t0 + a->timeout_ms * 1000000ull;
             while (atomic_load(completion_word) < a->serial && now_ns() < limit) usleep(30);
         }
@@ -10005,11 +10005,11 @@ static NTSTATUS wait_serial(void *p)
 #include "tex-census.h"
 // Smaller texture heaps fragment less: a heap goes back to the system once its
 // last texture dies, so 16 MiB heaps empty out far more often than 64 MiB ones.
-// WINMAC_METAL_TEX_HEAP_MB overrides (default 16).
+// SILICA_METAL_TEX_HEAP_MB overrides (default 16).
 static NSUInteger tex_heap_bytes(void)
 {
     static NSUInteger v;
-    if (!v) { const char *e = getenv("WINMAC_METAL_TEX_HEAP_MB"); int mb = e ? atoi(e) : 16; v = (NSUInteger)(mb < 4 ? 4 : mb > 64 ? 64 : mb) << 20; }
+    if (!v) { const char *e = getenv("SILICA_METAL_TEX_HEAP_MB"); int mb = e ? atoi(e) : 16; v = (NSUInteger)(mb < 4 ? 4 : mb > 64 ? 64 : mb) << 20; }
     return v;
 }
 static const NSUInteger RT_HEAP_BYTES = 64ull << 20;
@@ -10033,17 +10033,17 @@ static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger
     if (removed && (pool == tex_heaps || pool == rt_heaps)) atomic_fetch_add_explicit(&tex_heap_free_gen, 1, memory_order_release);
 }
 
-// Memory policy (24 GB Macs): WINMAC_METAL_BUDGET_GB caps the device's
+// Memory policy (24 GB Macs): SILICA_METAL_BUDGET_GB caps the device's
 // allocated size. Above it, empty heaps are given back at once (keep 0) instead
-// of staying resident. WINMAC_METAL_KEEP_HEAPS=<tex>,<rt>,<buf> sets how many
+// of staying resident. SILICA_METAL_KEEP_HEAPS=<tex>,<rt>,<buf> sets how many
 // empty heaps each pool keeps below the budget (default 2,1,2).
 static double budget_gb(void)
 {
     static double v = -1;
-    if (v < 0) { const char *e = getenv("WINMAC_METAL_BUDGET_GB"); v = e ? atof(e) : 0; }
+    if (v < 0) { const char *e = getenv("SILICA_METAL_BUDGET_GB"); v = e ? atof(e) : 0; }
     return v;
 }
-// WINMAC_METAL_GOVERNOR=1: the target the layer aims to keep the device's allocated size under, in bytes, as the
+// SILICA_METAL_GOVERNOR=1: the target the layer aims to keep the device's allocated size under, in bytes, as the
 // caller last gave it (entry 20); 0: none. Above it empty heaps are given back at once, as above the budget.
 static _Atomic u64 governor_target;
 static int over_budget(void)
@@ -10060,7 +10060,7 @@ static void keep_heaps(NSUInteger out[3])
     static int init;
     if (!init) {
         init = 1;
-        const char *e = getenv("WINMAC_METAL_KEEP_HEAPS");
+        const char *e = getenv("SILICA_METAL_KEEP_HEAPS");
         if (e) sscanf(e, "%lu,%lu,%lu", (unsigned long *)&k[0], (unsigned long *)&k[1], (unsigned long *)&k[2]);
     }
     int over = over_budget();
@@ -10070,7 +10070,7 @@ static void keep_heaps(NSUInteger out[3])
 static void prune_empty_tex_heaps(void)
 {
     static _Atomic u64 last_say;
-    if (getenv("WINMAC_METAL_MEMLOG")) {
+    if (getenv("SILICA_METAL_MEMLOG")) {
         u64 n = now_ns(), l = atomic_load(&last_say);
         if (n - l > 5000000000ull) { atomic_store(&last_say, n); say_memory("periodic"); tex_census_say(); }
     }
@@ -10085,14 +10085,14 @@ static void prune_empty_tex_heaps(void)
     os_unfair_lock_unlock(&buf_heap_lock);
 }
 
-// WINMAC_METAL_TEX_HEAP_CACHE (sahib453/WinMac 4ff0e53; on unless 0): a 512-slot 2-way cache of each heap's
+// SILICA_METAL_TEX_HEAP_CACHE (the original project 4ff0e53; on unless 0): a 512-slot 2-way cache of each heap's
 // maxAvailableSizeWithAlignment: upper bound, ended by tex_heap_free_gen when a heap texture is released or a heap
 // pruned, so full heaps are not asked again. A new heap is made outside tex_heap_lock.
 static int tex_heap_cache_on(void)
 {
     static int v = -1;
     if (v < 0) {
-        const char *e = getenv("WINMAC_METAL_TEX_HEAP_CACHE");
+        const char *e = getenv("SILICA_METAL_TEX_HEAP_CACHE");
         v = (!e || strcmp(e, "0") != 0) ? 1 : 0;
     }
     return v;
@@ -10221,7 +10221,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     return t;
 }
 
-// 20: the device's memory, asked once a frame by the governor (WINMAC_METAL_GOVERNOR=1, winmac-gpu
+// 20: the device's memory, asked once a frame by the governor (SILICA_METAL_GOVERNOR=1, silica-gpu
 // metal/governor.rs): what is allocated now and the working set macOS recommends. `target` (in) is what the caller
 // aims to stay under, 0 for none: above it the empty heaps of every pool are given back here and at every release.
 // With `detail` set the pools' sizes and what is used of them are counted too (a walk of every heap: the caller
@@ -10262,7 +10262,7 @@ static NTSTATUS memory(void *p)
     return 0;
 }
 
-// 21: the title's alias pool as a placement heap (WINMAC_METAL_ALIAS_SHARE=1, winmac-gpu metal/poolheap.rs). By `op`:
+// 21: the title's alias pool as a placement heap (SILICA_METAL_ALIAS_SHARE=1, silica-gpu metal/poolheap.rs). By `op`:
 // 0: the size and alignment a private texture of the description takes in a heap (`size`, `align` out; size 0: not
 //    one a heap can hold);
 // 1: a private placement heap of `size` bytes, made resident (`handle` out), given back when its handle and the
@@ -10377,13 +10377,13 @@ static NTSTATUS make_sampler(void *p)
         d.rAddressMode = (MTLSamplerAddressMode)a->w;
         d.compareFunction = (MTLCompareFunction)a->compare;
         d.maxAnisotropy = a->anisotropy ? a->anisotropy : 1;
-        // WINMAC_METAL_MAX_ANISO=<n> (off unless set): anisotropic filtering at most n samples (8 is hard to
+        // SILICA_METAL_MAX_ANISO=<n> (off unless set): anisotropic filtering at most n samples (8 is hard to
         // tell from 16 and samples less texture memory at grazing angles).
         static int aniso_cap = -1;
         if (aniso_cap < 0) {
-            const char *e = getenv("WINMAC_METAL_MAX_ANISO");
+            const char *e = getenv("SILICA_METAL_MAX_ANISO");
             aniso_cap = e && atoi(e) >= 1 ? atoi(e) : 0;
-            if (aniso_cap) fprintf(stderr, "winmac_metal: WINMAC_METAL_MAX_ANISO=%d: anisotropic filtering capped\n", aniso_cap);
+            if (aniso_cap) fprintf(stderr, "silica_metal: SILICA_METAL_MAX_ANISO=%d: anisotropic filtering capped\n", aniso_cap);
         }
         if (aniso_cap && d.maxAnisotropy > (NSUInteger)aniso_cap) d.maxAnisotropy = aniso_cap;
         float lod_min, lod_max;
@@ -10393,7 +10393,7 @@ static NTSTATUS make_sampler(void *p)
         memcpy(&lod_max, &bits, 4);
         d.lodMinClamp = lod_min;
         d.lodMaxClamp = lod_max;
-#if WINMAC_HAVE_MTL4
+#if SILICA_HAVE_MTL4
         if (native_lod_bias_on() && a->lod_bias) {
             if (@available(macOS 26.0, *)) {
                 float lb = 0.0f;
@@ -10496,7 +10496,7 @@ static const NSUInteger BUF_HEAP_MAX_ALLOC = 32ull << 20;
 
 // 16: allocates a shared, untracked Metal buffer of `len` bytes (zeroed) for
 // backing a physical-page section, made resident (directly or via its heap).
-// With `ok` 2 on the way in (WINMAC_METAL_ALIAS_LAZY, as call 4 has it for wraps): a buffer of its own, in no
+// With `ok` 2 on the way in (SILICA_METAL_ALIAS_LAZY, as call 4 has it for wraps): a buffer of its own, in no
 // heap and not resident, so that a page of it nothing writes does not exist; call 17 makes it resident.
 struct new_buffer_args { u64 len, ok, handle, gpu, cpu; };
 static NTSTATUS make_buffer(void *p)
@@ -10562,7 +10562,7 @@ static NTSTATUS make_buffer(void *p)
         a->handle = hand_out(b);
         a->gpu = b.gpuAddress;
         a->cpu = (u64)(uintptr_t)b.contents;
-#ifdef WINMAC_HOST_BUILD
+#ifdef SILICA_HOST_BUILD
         // The library maps the buffer's memory and hands that out as `cpu`:
         // from the 16 KiB page it starts in, `cpu`'s offset in that page added there.
         u64 in_page = a->cpu & 0x3fffull;
@@ -10579,7 +10579,7 @@ static NTSTATUS make_buffer(void *p)
     return 0;
 }
 
-// WINMAC_METAL_CPU_TIMES=1: the time every call into this library takes on the calling thread, summed per
+// SILICA_METAL_CPU_TIMES=1: the time every call into this library takes on the calling thread, summed per
 // entry and printed every 5 s with the call counts (threads overlap, so the sums can pass the wall time).
 // For finding where a frame's CPU time goes when the GPU time does not explain it; off by default.
 #define CT_N 19
@@ -10589,7 +10589,7 @@ static _Atomic u64 ct_ns[CT_N], ct_calls[CT_N], ct_last;
 static int ct_on(void)
 {
     static int on = -1;
-    if (on < 0) on = getenv("WINMAC_METAL_CPU_TIMES") != NULL;
+    if (on < 0) on = getenv("SILICA_METAL_CPU_TIMES") != NULL;
     return on;
 }
 static void ct_note(int i, u64 ns)
@@ -10599,7 +10599,7 @@ static void ct_note(int i, u64 ns)
     u64 now = now_ns(), last = atomic_load(&ct_last);
     if (!last) { atomic_compare_exchange_strong(&ct_last, &last, now); return; }
     if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&ct_last, &last, now)) return;
-    char line[2048]; int n = snprintf(line, sizeof line, "winmac_metal: cpu in calls (5 s):");
+    char line[2048]; int n = snprintf(line, sizeof line, "silica_metal: cpu in calls (5 s):");
     for (int k = 0; k < CT_N; k++) {
         u64 t = atomic_exchange(&ct_ns[k], 0), c = atomic_exchange(&ct_calls[k], 0);
         if (c && k != 8 && n < (int)sizeof line - 60) n += snprintf(line + n, sizeof line - n, " %s %llu ms/%llu", ct_names[k], t / 1000000, c);
@@ -10639,17 +10639,17 @@ static void ct_note(int i, u64 ns)
                   atomic_exchange(&gap_big_ns, 0) / 1000000, atomic_exchange(&gap_big_n, 0), atomic_exchange(&gap_cbs, 0));
     fprintf(stderr, "%s\n", line);
 }
-// WINMAC_METAL_COMMIT_LOG=1 (with WINMAC_METAL_HITCH_MS): a line for each call of 5 ms or more but the wait for a
+// SILICA_METAL_COMMIT_LOG=1 (with SILICA_METAL_HITCH_MS): a line for each call of 5 ms or more but the wait for a
 // serial (its number, ms, when it ended in the commits' clock, its thread), to set beside the long commits.
 static int call_log_on(void)
 {
     static int on = -1;
-    if (on < 0) on = commit_lines_on() && getenv("WINMAC_METAL_COMMIT_LOG") != NULL;
+    if (on < 0) on = commit_lines_on() && getenv("SILICA_METAL_COMMIT_LOG") != NULL;
     return on;
 }
 #define CT(i, fn) static NTSTATUS fn##_ct(void *p) { int lg = call_log_on(); if (!ct_on() && !lg) return fn(p); u64 t = now_ns(); NTSTATUS r = fn(p); \
     u64 d = now_ns() - t; if (ct_on()) ct_note(i, d); \
-    if (lg && i != 8 && d >= 5000000ull) fprintf(stderr, "winmac_metal: call %d %.2f %.2f %u\n", i, d / 1e6, tl_now() * 1e3, pthread_mach_thread_np(pthread_self())); \
+    if (lg && i != 8 && d >= 5000000ull) fprintf(stderr, "silica_metal: call %d %.2f %.2f %u\n", i, d / 1e6, tl_now() * 1e3, pthread_mach_thread_np(pthread_self())); \
     return r; }
 CT(0, init) CT(1, nop) CT(2, make_layer) CT(3, present) CT(4, wrap) CT(5, release_handle) CT(6, make_pipeline) CT(7, submit) CT(8, wait_serial)
 CT(9, make_texture) CT(10, make_sampler) CT(11, texture_region) CT(12, make_graphics) CT(13, make_depth) CT(14, make_view) CT(15, make_buffer_view)
@@ -10691,7 +10691,7 @@ static NTSTATUS set_thread_qos(void *p)
         a->rt_kr = (u64)(int64_t)kr;
         if (kr == KERN_SUCCESS) ok = 1;
     } else if (!ok && a->qos_class <= QOS_CLASS_UTILITY) {
-        // A background worker (WINMAC_BACKGROUND_ECORES) on a thread whose QoS macOS refuses (Wine threads: rc 1).
+        // A background worker (SILICA_BACKGROUND_ECORES) on a thread whose QoS macOS refuses (Wine threads: rc 1).
         // Never the importance-31 promotion below. Utility (=1): left as it is. Background (=2): the Darwin
         // background band, which keeps it on the efficiency cores; its disk I/O stays at the default tier.
         if (a->qos_class <= QOS_CLASS_BACKGROUND) {
@@ -10716,7 +10716,7 @@ static NTSTATUS set_thread_qos(void *p)
     return 0;
 }
 
-// 22: Metal acceleration structures (WINMAC_METAL_RT, crates/winmac-gpu/src/metal/rt.rs). Original Mac work.
+// 22: Metal acceleration structures (SILICA_METAL_RT, crates/silica-gpu/src/metal/rt.rs). Original Mac work.
 //   op 0: the sizes of `count` descriptions at `descs` (struct rt_desc each: a bottom level's `count` geometries of
 //         RT_GEOMETRY_WORDS words at `geometries`, or a top level of at most `count` indirect instances): the
 //         structure's bytes, its build's scratch and a refit's scratch. `ok` 0 on a device with no ray tracing.
@@ -10756,7 +10756,7 @@ static NTSTATUS structure(void *p)
 
 // 23: the mouse look's input since the last call (`install_mouse_monitor_main`): relative
 // motion and scroll summed, buttons held or pressed since (bit 0 left, 1 right, 2 middle), whether the cursor is
-// captured; and the click's trackpad pressure (WINMAC_TRACKPAD_PRESSURE): its last pressure 0..1 and stage, and
+// captured; and the click's trackpad pressure (SILICA_TRACKPAD_PRESSURE): its last pressure 0..1 and stage, and
 // `pressure_seen` 1 once this click had a pressure event, `pressure_capable` 1 when its mouse down came from a pressure
 // device. `ok` 0 until the window's monitor is in.
 struct poll_mouse_args { double dx, dy, scroll_y, pressure; u64 buttons, captured, stage, pressure_seen, pressure_capable, ok; };
@@ -10782,7 +10782,7 @@ static NTSTATUS poll_mouse(void *p)
     return 0;
 }
 
-// Entries for native ARM64 Wine (from sahib453/WinMac ab50fd9), where winmac.exe is arm64ec and makes no XNU system
+// Entries for native ARM64 Wine (from the original project ab50fd9), where silica.exe is arm64ec and makes no XNU system
 // calls of its own: they run here, in this process, never on the native host.
 // 24: alias `[src, src + size)` onto `[target, target + size)` in this task (mach_vm_remap).
 struct vm_remap_args { u64 target, src, size, flags, ok, kr, out_addr; };
@@ -10870,7 +10870,7 @@ static NTSTATUS host_memory(void *p)
     return 0;
 }
 
-// The native host's side of the entries (WINMAC_METAL_HOST=1): each entry's
+// The native host's side of the entries (SILICA_METAL_HOST=1): each entry's
 // argument struct, copied to the host's call page and back.
 #define ENTRIES 29
 static const u64 entry_arg_bytes[ENTRIES] = {
@@ -10954,7 +10954,7 @@ static int host_call_ex(uint32_t entry, void *p, NTSTATUS *status, mach_port_t i
             *status = (NTSTATUS)c->status;
             ok = 1;
         } else {
-            fprintf(stderr, "winmac_metal: host: no answer to entry %u; nothing goes there any more\n", entry);
+            fprintf(stderr, "silica_metal: host: no answer to entry %u; nothing goes there any more\n", entry);
             host_dead = 1;
             host_all = 0;
         }
@@ -11107,7 +11107,7 @@ static int host_submit(void *p, NTSTATUS *status)
         ok = !host_send(HOST_SUBMIT_QUEUED, MACH_PORT_NULL, at % HOST_SUBMIT_BYTES, end, 0, 0);
         if (!ok) {
             // The ring would never move again: the host is as good as gone.
-            fprintf(stderr, "winmac_metal: host: a submit could not be queued; nothing goes there any more\n");
+            fprintf(stderr, "silica_metal: host: a submit could not be queued; nothing goes there any more\n");
             host_dead = 1;
             host_all = 0;
         }
@@ -11180,7 +11180,7 @@ static int host_forward(uint32_t entry, void *p, NTSTATUS *status)
                                       MACH_PORT_NULL) != KERN_SUCCESS || got != e16 - b16) {
             static _Atomic u64 refused;
             if (atomic_fetch_add(&refused, 1) < 8)
-                fprintf(stderr, "winmac_metal: host: wrap va=0x%llx len=%llu not shareable\n", a->va, a->len);
+                fprintf(stderr, "silica_metal: host: wrap va=0x%llx len=%llu not shareable\n", a->va, a->len);
             if (e) mach_port_deallocate(mach_task_self(), e);
             a->ok = 0;
             *status = 0;
@@ -11203,7 +11203,7 @@ static int host_forward(uint32_t entry, void *p, NTSTATUS *status)
                              : KERN_FAILURE;
         if (e) mach_port_deallocate(mach_task_self(), e);
         if (kr) {
-            fprintf(stderr, "winmac_metal: host: buffer of %llu bytes not mapped here\n", a->len);
+            fprintf(stderr, "silica_metal: host: buffer of %llu bytes not mapped here\n", a->len);
             struct release_args r = {a->handle};
             NTSTATUS st;
             host_call(5, &r, &st);
@@ -11275,7 +11275,7 @@ static int host_forward(uint32_t entry, void *p, NTSTATUS *status)
         }
         return host_call(entry, p, status);
     }
-#ifndef WINMAC_HOST_BUILD  // the converter is the library's
+#ifndef SILICA_HOST_BUILD  // the converter is the library's
     case 6:    // make_pipeline
     case 12: { // make_graphics: converted here (the converter is x86_64), built there
         u64 t = now_ns();
@@ -11413,7 +11413,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     host_memory,
     // 27: native DualSense (tools/metal/bridge/dualsense.m), always run here: GameController lives in
     // the title's process, never in the native host.
-#ifdef WINMAC_HOST_BUILD
+#ifdef SILICA_HOST_BUILD
     nop_ct,
 #else
     wm_dualsense_call,
@@ -11422,11 +11422,11 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
 };
 _Static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ENTRIES, "one name per entry");
 
-#ifdef WINMAC_HOST_BUILD
+#ifdef SILICA_HOST_BUILD
 // The host runs an entry the library forwarded (host_call). `in`: a memory
 // entry (moved) the call carries, mapped here for it, its data at `in_off`;
 // `*out`: a memory entry the call leaves for the library.
-__attribute__((visibility("default"))) NTSTATUS winmac_host_run(uint32_t entry, void *args, mach_port_t in,
+__attribute__((visibility("default"))) NTSTATUS silica_host_run(uint32_t entry, void *args, mach_port_t in,
                                                                  u64 in_size, u64 in_off, mach_port_t *out,
                                                                  u64 *out_size)
 {
@@ -11453,14 +11453,14 @@ __attribute__((visibility("default"))) NTSTATUS winmac_host_run(uint32_t entry, 
 }
 
 // The library's submit ring, mapped here (HOST_SUBMIT_RANGE).
-__attribute__((visibility("default"))) void winmac_host_submit_range(void *at)
+__attribute__((visibility("default"))) void silica_host_submit_range(void *at)
 {
     host_submit_at = at;
 }
 
 // A submit the library queued in the ring at `at` (on lane 0, in order);
 // then the ring is done up to `end`.
-__attribute__((visibility("default"))) void winmac_host_submit_queued(u64 at, u64 end)
+__attribute__((visibility("default"))) void silica_host_submit_queued(u64 at, u64 end)
 {
     struct submit_args *a = (struct submit_args *)(void *)((char *)host_submit_at + at);
     host_in = (char *)a + RING_ARGS;
@@ -11469,7 +11469,7 @@ __attribute__((visibility("default"))) void winmac_host_submit_queued(u64 at, u6
     if (!a->ok) {
         static _Atomic int said;
         if (atomic_fetch_add(&said, 1) < 8)
-            fprintf(stderr, "winmac_metal: host: a queued submit (serial %llu) stopped at word %llu\n", a->serial,
+            fprintf(stderr, "silica_metal: host: a queued submit (serial %llu) stopped at word %llu\n", a->serial,
                     a->bad);
     }
     atomic_store_explicit(ring_done_word, end, memory_order_release);
@@ -11477,14 +11477,14 @@ __attribute__((visibility("default"))) void winmac_host_submit_queued(u64 at, u6
 }
 
 // The host's layer (HOST_ATTACH): present draws into its drawables.
-__attribute__((visibility("default"))) void winmac_host_layer(CAMetalLayer *host_layer)
+__attribute__((visibility("default"))) void silica_host_layer(CAMetalLayer *host_layer)
 {
     layer = host_layer;
 }
 
 // The library's status page, mapped here (HOST_STATUS): this side's
 // completion handlers write the same words.
-__attribute__((visibility("default"))) void winmac_host_status(void *page)
+__attribute__((visibility("default"))) void silica_host_status(void *page)
 {
     status_words(page);
     status_shared = 1;
@@ -11494,7 +11494,7 @@ OBJC
 # Built beside and moved in place: a running game keeps the library it loaded.
 so_tmp="$so.tmp.$$"
 /usr/bin/clang -arch "$clang_arch" -O2 -g -fobjc-arc -fvisibility=hidden \
-    -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so_tmp" \
+    -Wall -Wno-unused-function -dynamiclib -install_name @rpath/silica_metal.so -o "$so_tmp" \
     -iquote "$(dirname "$0")/../metal/bridge" -I"$bridge" "$controller" $usb_flags \
     -framework CoreAudio -framework GameController -framework CoreHaptics \
     -x objective-c "$src" "$@" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
@@ -11504,7 +11504,7 @@ rm -rf "$so_tmp.dSYM"
 
 "$cc" -O2 -shared -o "$dll" -x c - <<'C'
 /* The PE side of the Metal bridge: nothing but a module for Wine to bind
-   winmac_metal.so to. WinMac finds the library's calls through ntdll. */
+   silica_metal.so to. Silica finds the library's calls through ntdll. */
 #include <windows.h>
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 {
@@ -11521,18 +11521,18 @@ pe=$(od -An -t u4 -j 60 -N 4 "$dll" | tr -d ' ')
 { printf 'Wine builtin DLL'; head -c 16 /dev/zero; } | dd of="$dll" bs=1 seek=64 conv=notrunc 2>/dev/null
 nm -gU "$so" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
 
-# The native host for WINMAC_METAL_HOST=1 (ported from the mtl4 fork's
+# The native host for SILICA_METAL_HOST=1 (ported from the mtl4 fork's
 # docs/metal-host.md): an arm64 program the library starts, which runs the
 # Metal entries outside Rosetta and shows the frames.
 mkdir -p "$out/arm64-host"
-host="$out/arm64-host/winmac_metal_host"
+host="$out/arm64-host/silica_metal_host"
 host_tmp="$host.tmp.$$"
 /usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden -Wall \
-    -Wno-unused-function -DWINMAC_HOST_BUILD -c -o "$src_dir/bridge-arm64.o" -iquote "$(dirname "$0")/../metal/bridge" -x objective-c "$src"
+    -Wno-unused-function -DSILICA_HOST_BUILD -c -o "$src_dir/bridge-arm64.o" -iquote "$(dirname "$0")/../metal/bridge" -x objective-c "$src"
 /usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -Wall -o "$host_tmp" "$src_dir/bridge-arm64.o" \
     -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit \
     -framework CoreGraphics <<'OBJC'
-// WinMac's native Metal host. winmac_metal.so (x86_64, under Rosetta)
+// Silica's native Metal host. silica_metal.so (x86_64, under Rosetta)
 // starts it with a bootstrap name; it answers with its own port and then
 // serves the library's messages. Keep the protocol in step with the
 // library's host_* code.
@@ -11555,19 +11555,19 @@ host_tmp="$host.tmp.$$"
 typedef uint64_t u64;
 enum { HOST_HELLO = 1, HOST_ATTACH, HOST_RESIZE, HOST_SURFACE, HOST_PRESENT, HOST_RELEASED, HOST_CALLS, HOST_CALL, HOST_STATUS, HOST_REPLY, HOST_ENTRY_BACK, HOST_SUBMIT_RANGE, HOST_SUBMIT_QUEUED };
 // The call page (the library's struct host_calls): the bridge's entries,
-// built into this program (winmac_host_run), run on the arguments in it.
+// built into this program (silica_host_run), run on the arguments in it.
 #define HOST_CALLS_BYTES 0x10000ull
 struct host_calls {
     _Atomic u64 req, done;
     u64 entry, bytes, status, want_port, pad[2];
     unsigned char args[HOST_CALLS_BYTES - 64];
 };
-extern uint32_t winmac_host_run(uint32_t entry, void *args, mach_port_t in, u64 in_size, u64 in_off,
+extern uint32_t silica_host_run(uint32_t entry, void *args, mach_port_t in, u64 in_size, u64 in_off,
                                  mach_port_t *out, u64 *out_size);
-extern void winmac_host_status(void *page);
-extern void winmac_host_layer(CAMetalLayer *host_layer);
-extern void winmac_host_submit_range(void *at);
-extern void winmac_host_submit_queued(u64 at, u64 end);
+extern void silica_host_status(void *page);
+extern void silica_host_layer(CAMetalLayer *host_layer);
+extern void silica_host_submit_range(void *at);
+extern void silica_host_submit_queued(u64 at, u64 end);
 struct host_msg {
     mach_msg_header_t h;
     mach_msg_body_t body;
@@ -11626,7 +11626,7 @@ int main(int argc, char **argv)
 {
     @autoreleasepool {
         if (argc < 2 || bootstrap_look_up(bootstrap_port, argv[1], &client)) {
-            fprintf(stderr, "winmac_metal_host: no library to serve\n");
+            fprintf(stderr, "silica_metal_host: no library to serve\n");
             return 1;
         }
         // Gone with the game.
@@ -11645,7 +11645,7 @@ int main(int argc, char **argv)
 
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) {
-            fprintf(stderr, "winmac_metal_host: no Metal device\n");
+            fprintf(stderr, "silica_metal_host: no Metal device\n");
             return 1;
         }
         CAMetalLayer *layer = nil;
@@ -11659,7 +11659,7 @@ int main(int argc, char **argv)
                 struct host_rmsg r;
                 kern_return_t kr = mach_msg(&r.m.h, MACH_RCV_MSG, 0, sizeof r, me, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
                 if (kr) {
-                    fprintf(stderr, "winmac_metal_host: receive: %s\n", mach_error_string(kr));
+                    fprintf(stderr, "silica_metal_host: receive: %s\n", mach_error_string(kr));
                     return 1;
                 }
                 struct host_msg *m = &r.m;
@@ -11678,7 +11678,7 @@ int main(int argc, char **argv)
                         // encodes while the others make objects.
                         for (u64 l = 0; l < n; l++)
                             lane_queue[l] = dispatch_queue_create_with_target(
-                                "winmac.lane", DISPATCH_QUEUE_SERIAL,
+                                "silica.lane", DISPATCH_QUEUE_SERIAL,
                                 dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
                     }
                     say(HOST_CALLS, 0, 0, at != 0, 0, 0, 0);
@@ -11686,7 +11686,7 @@ int main(int argc, char **argv)
                 }
                 case HOST_STATUS: {
                     mach_vm_address_t at = map_entry(m->port.name, m->a);
-                    if (at) winmac_host_status((void *)(uintptr_t)at);
+                    if (at) silica_host_status((void *)(uintptr_t)at);
                     say(HOST_STATUS, 0, 0, at != 0, 0, 0, 0);
                     break;
                 }
@@ -11695,7 +11695,7 @@ int main(int argc, char **argv)
                     break;
                 case HOST_SUBMIT_RANGE: {
                     mach_vm_address_t at = map_entry(m->port.name, m->a);
-                    if (at) winmac_host_submit_range((void *)(uintptr_t)at);
+                    if (at) silica_host_submit_range((void *)(uintptr_t)at);
                     say(HOST_SUBMIT_RANGE, 0, 0, at != 0, 0, 0, 0);
                     break;
                 }
@@ -11704,7 +11704,7 @@ int main(int argc, char **argv)
                     if (!lanes) break;
                     dispatch_async(lane_queue[0], ^{
                         @autoreleasepool {
-                            winmac_host_submit_queued(at, end);
+                            silica_host_submit_queued(at, end);
                         }
                     });
                     break;
@@ -11722,7 +11722,7 @@ int main(int argc, char **argv)
                             mach_port_t out = MACH_PORT_NULL;
                             u64 out_size = 0;
                             if (req == atomic_load_explicit(&c->req, memory_order_acquire))
-                                c->status = winmac_host_run((uint32_t)c->entry, c->bytes ? c->args : NULL, in,
+                                c->status = silica_host_run((uint32_t)c->entry, c->bytes ? c->args : NULL, in,
                                                              in_size, in_off, &out, &out_size);
                             else if (in)
                                 mach_port_deallocate(mach_task_self(), in);
@@ -11756,13 +11756,13 @@ int main(int argc, char **argv)
                     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
                     layer.opaque = YES;
                     layer.anchorPoint = CGPointZero;
-                    if (getenv("WINMAC_METAL_DISPLAY_SYNC") && !strcmp(getenv("WINMAC_METAL_DISPLAY_SYNC"), "0"))
+                    if (getenv("SILICA_METAL_DISPLAY_SYNC") && !strcmp(getenv("SILICA_METAL_DISPLAY_SYNC"), "0"))
                         layer.displaySyncEnabled = NO;
                     fit(layer, m->a, m->b, m->c);
                     context = [CAContext contextWithCGSConnection:CGSMainConnectionID() options:@{}];
                     context.layer = layer;
                     [CATransaction flush];
-                    winmac_host_layer(layer);
+                    silica_host_layer(layer);
                     say(HOST_ATTACH, 0, 0, context ? context.contextId : 0, 0, 0, 0);
                     break;
                 case HOST_RESIZE:

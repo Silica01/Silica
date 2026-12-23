@@ -7,13 +7,13 @@ fn main() {
     let llvm = env::var("CARGO_CFG_TARGET_ABI").as_deref() == Ok("llvm");
     if gnu && llvm {
         // lld in MinGW mode delay-loads by name, like MSVC's /DELAYLOAD.
-        println!("cargo:rustc-link-arg-cdylib=-Wl,--delayload=winmac-probe-delayed.dll");
+        println!("cargo:rustc-link-arg-cdylib=-Wl,--delayload=silica-probe-delayed.dll");
     } else if gnu {
         // MinGW's linker has no /DELAYLOAD, so dlltool makes a delay-import
         // library for the one delay-loaded DLL instead.
         let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-        let def = out.join("winmac-probe-delayed.def");
-        std::fs::write(&def, "LIBRARY winmac-probe-delayed.dll\nEXPORTS\nWinMacProbeDelayed\n").unwrap();
+        let def = out.join("silica-probe-delayed.def");
+        std::fs::write(&def, "LIBRARY silica-probe-delayed.dll\nEXPORTS\nSilicaProbeDelayed\n").unwrap();
         let status = Command::new("x86_64-w64-mingw32-dlltool")
             .arg("-d")
             .arg(&def)
@@ -25,7 +25,7 @@ fn main() {
         println!("cargo:rustc-link-search=native={}", out.display());
         println!("cargo:rerun-if-changed=build.rs");
     } else {
-        println!("cargo:rustc-link-arg-cdylib=/DELAYLOAD:winmac-probe-delayed.dll");
+        println!("cargo:rustc-link-arg-cdylib=/DELAYLOAD:silica-probe-delayed.dll");
         println!("cargo:rustc-link-lib=delayimp");
     }
 }

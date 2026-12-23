@@ -1,12 +1,14 @@
-# WinMac
+# Silica
 
-![WinMac: a program window above the layers WinMac, Wine with D3DMetal, Metal and Apple Silicon](docs/images/banner.svg)
+Silica is a modified version of an earlier GPL-3.0-or-later project; see [NOTICE](NOTICE).
+
+![Silica: a program window above the layers Silica, Wine with D3DMetal, Metal and Apple Silicon](docs/images/banner.svg)
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-**WinMac** is a compatibility layer that runs an Xbox Series title on Apple Silicon Macs, from files you supply. The layer is a Windows program that runs under CrossOver Wine (x86-64 code through Rosetta 2). GPU work goes through WinMac's own **native Metal backend** (with Metal hardware ray tracing for replacement shaders you supply), or through Apple's D3DMetal.
+**Silica** is a compatibility layer that runs an Xbox Series title on Apple Silicon Macs, from files you supply. The layer is a Windows program that runs under CrossOver Wine (x86-64 code through Rosetta 2). GPU work goes through Silica's own **native Metal backend** (with Metal hardware ray tracing for replacement shaders you supply), or through Apple's D3DMetal.
 
-**This repository contains no game files, code or assets.** You need your own copy of the title. WinMac is not affiliated with or endorsed by any developer, publisher or platform holder. See [NOTICE](NOTICE).
+**This repository contains no game files, code or assets.** You need your own copy of the title. Silica is not affiliated with or endorsed by any developer, publisher or platform holder. See [NOTICE](NOTICE).
 
 ---
 
@@ -35,18 +37,18 @@
 ## Quick start
 
 1. **Get Apple's Game Porting Toolkit** `.dmg` from [developer.apple.com](https://developer.apple.com/games/game-porting-toolkit/) (any Apple account) into `~/Downloads`.
-2. **Build everything**: Wine, D3DMetal, WinMac and the Metal bridge. About an hour the first time; finished steps are skipped when you run it again.
+2. **Build everything**: Wine, D3DMetal, Silica and the Metal bridge. About an hour the first time; finished steps are skipped when you run it again.
    ```bash
    ./setup.sh
    ```
-3. **Point WinMac at your copy.** Setup makes `winmac.toml` from `winmac.example.toml`: set `game_dir` in it to your game folder (outside this repository). `tools/macos/winmac.sh config` shows what was read.
+3. **Point Silica at your copy.** Setup makes `silica.toml` from `silica.example.toml`: set `game_dir` in it to your game folder (outside this repository). `tools/macos/silica.sh config` shows what was read.
 4. **Play on the native Metal backend** with the measured defaults:
    ```bash
    tools/macos/repro-native.sh "/path/to/<title executable>.exe"
    ```
    Or keep a log of the session in `bench-logs/<name>.log`:
    ```bash
-   WINMAC_GAME_EXE="/path/to/<title executable>.exe" tools/macos/play-logged.sh mysession
+   SILICA_GAME_EXE="/path/to/<title executable>.exe" tools/macos/play-logged.sh mysession
    ```
 5. **Let the shaders compile, then start again.** The first start translates every shader: 10 minutes or more at 1 to 15 fps, and until they are done some things (water, effects, some objects) may be missing. The frame-rate counter shows `Shaders N left · M done` with an ETA. When it reaches 0, quit and start again: later starts use the cache and run at full speed.
 
@@ -62,28 +64,28 @@ Everything below has a working default; change it only if your Mac or your taste
 
 | What | How | Default |
 |---|---|---|
-| **Settings menu over the game** | **F10** (fn+F10 on a Mac keyboard), or a pad's **View + Menu** together | on (`WINMAC_SETTINGS_MENU=0` turns it off) |
-| **Ray-traced lighting** | Needs tracing replacement shaders, which WinMac does not ship (see [shaders/replace](shaders/replace/README.md)). Without them the launcher runs `RAYS=0`: the translated shaders with the stand-in lighting. With replacements in place rays come on by default and `RAYS=0` turns them off | off (no replacements shipped) |
-| **Global illumination** | `WINMAC_GI_QUALITY=low\|medium\|high\|ultra` (wins over the menu). With rays on, **low makes shadow edges flicker**: keep medium or higher | `settings.ini` (medium with rays) |
-| **Render size** | `WINMAC_UPSCALER_MODE=quality\|balanced\|performance\|ultra performance`, or F10 > Upscaler mode | `settings.ini` (balanced with rays) |
-| **Output resolution** | F10 > Resolution (takes effect at the next start), or `WINMAC_RESOLUTION=1920x1080` | 1280x720 (`repro-native.sh`), 1920x1080 (`play-logged.sh`) |
-| **Frame generation** | F10 > Frame generation (MetalFX, macOS 26 or newer), or `WINMAC_METALFX_FG=0` | on |
-| **Trackpad pressure** | On a Force Touch trackpad the click's pressure is an analog throttle and brake while driving. F10 > Controls, or `WINMAC_TRACKPAD_PRESSURE=0` | on, driving only |
+| **Settings menu over the game** | **F10** (fn+F10 on a Mac keyboard), or a pad's **View + Menu** together | on (`SILICA_SETTINGS_MENU=0` turns it off) |
+| **Ray-traced lighting** | Needs tracing replacement shaders, which Silica does not ship (see [shaders/replace](shaders/replace/README.md)). Without them the launcher runs `RAYS=0`: the translated shaders with the stand-in lighting. With replacements in place rays come on by default and `RAYS=0` turns them off | off (no replacements shipped) |
+| **Global illumination** | `SILICA_GI_QUALITY=low\|medium\|high\|ultra` (wins over the menu). With rays on, **low makes shadow edges flicker**: keep medium or higher | `settings.ini` (medium with rays) |
+| **Render size** | `SILICA_UPSCALER_MODE=quality\|balanced\|performance\|ultra performance`, or F10 > Upscaler mode | `settings.ini` (balanced with rays) |
+| **Output resolution** | F10 > Resolution (takes effect at the next start), or `SILICA_RESOLUTION=1920x1080` | 1280x720 (`repro-native.sh`), 1920x1080 (`play-logged.sh`) |
+| **Frame generation** | F10 > Frame generation (MetalFX, macOS 26 or newer), or `SILICA_METALFX_FG=0` | on |
+| **Trackpad pressure** | On a Force Touch trackpad the click's pressure is an analog throttle and brake while driving. F10 > Controls, or `SILICA_TRACKPAD_PRESSURE=0` | on, driving only |
 | **Mouse look** | Click the window to capture the mouse; **F8** or **Option+Esc** releases it. F10 > Mouse look speed | on |
-| **Frame-rate counter** | F10 > Frame-rate counter, or `WINMAC_METAL_FPS_OVERLAY=0` | on |
-| **16 GB Macs** | `WINMAC_SET=16gb` before the launcher | Macs with 32 GB or less get a Metal budget of 45 % of memory automatically |
+| **Frame-rate counter** | F10 > Frame-rate counter, or `SILICA_METAL_FPS_OVERLAY=0` | on |
+| **16 GB Macs** | `SILICA_SET=16gb` before the launcher | Macs with 32 GB or less get a Metal budget of 45 % of memory automatically |
 
 Examples:
 
 ```bash
 # A smaller render size for more frames:
-WINMAC_UPSCALER_MODE=performance tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+SILICA_UPSCALER_MODE=performance tools/macos/repro-native.sh "/path/to/<title executable>.exe"
 
 # A 16 GB Mac:
-WINMAC_SET=16gb tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+SILICA_SET=16gb tools/macos/repro-native.sh "/path/to/<title executable>.exe"
 ```
 
-A `WINMAC_*` variable you set before a launcher wins over the launcher's default. Every F10 change is saved at once to `settings.ini` beside your saves and is read again at the next start.
+A `SILICA_*` variable you set before a launcher wins over the launcher's default. Every F10 change is saved at once to `settings.ini` beside your saves and is read again at the next start.
 
 ---
 
@@ -104,7 +106,7 @@ A `WINMAC_*` variable you set before a launcher wins over the launcher's default
 | I J K L | Camera from the keyboard |
 | F10 | Settings menu |
 
-`WINMAC_KEYMAP=legacy` brings back the older keyboard layout. Xbox and PlayStation pads work through SDL in Wine: see [docs/macos.md](docs/macos.md).
+`SILICA_KEYMAP=legacy` brings back the older keyboard layout. Xbox and PlayStation pads work through SDL in Wine: see [docs/macos.md](docs/macos.md).
 
 ---
 
@@ -112,14 +114,14 @@ A `WINMAC_*` variable you set before a launcher wins over the launcher's default
 
 | Path | What it is |
 |---|---|
-| `apps/winmac` | The `winmac.exe` program: commands and the run loop |
-| `crates/winmac-loader` | Maps and patches the title's image and starts it |
-| `crates/winmac-hle` | The console runtime: system library stand-ins, input, memory, the settings file |
-| `crates/winmac-gpu` | D3D12.X to PC D3D12, and the native Metal backend in `src/metal/` |
-| `crates/winmac-shader` | The shader recompiler (console GPU shaders to DXIL and Metal) |
-| `crates/winmac-formats` | Texture layouts and codecs |
-| `crates/winmac-game` | What is specific to the supported title build: hooks and settings fields |
-| `crates/winmac-metal-host`, `crates/winmac-metal-proto` | The macOS side of the Metal bridge and its protocol |
+| `apps/silica` | The `silica.exe` program: commands and the run loop |
+| `crates/silica-loader` | Maps and patches the title's image and starts it |
+| `crates/silica-hle` | The console runtime: system library stand-ins, input, memory, the settings file |
+| `crates/silica-gpu` | D3D12.X to PC D3D12, and the native Metal backend in `src/metal/` |
+| `crates/silica-shader` | The shader recompiler (console GPU shaders to DXIL and Metal) |
+| `crates/silica-formats` | Texture layouts and codecs |
+| `crates/silica-game` | What is specific to the supported title build: hooks and settings fields |
+| `crates/silica-metal-host`, `crates/silica-metal-proto` | The macOS side of the Metal bridge and its protocol |
 | `shaders/replace` | The replacement-shader format and heap include (no replacements are shipped) |
 | `tools/macos` | Setup, the Wine build and its patches, launchers, `metal-bridge.sh`, the test runner |
 
@@ -130,7 +132,7 @@ cargo test --workspace
 tools/macos/test-wine.sh --workspace   # GPU tests, under Wine
 ```
 
-One fix per commit, and new behaviour behind a `WINMAC_*` switch. See [DEVELOPING.md](DEVELOPING.md).
+One fix per commit, and new behaviour behind a `SILICA_*` switch. See [DEVELOPING.md](DEVELOPING.md).
 
 ## Licence
 

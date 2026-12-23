@@ -1,6 +1,6 @@
 # Asset policy
 
-WinMac is a compatibility layer. It does not contain the title it runs, and
+Silica is a compatibility layer. It does not contain the title it runs, and
 the repository never carries the title's files.
 
 ## Never committed
@@ -13,22 +13,22 @@ the repository never carries the title's files.
 * logs, screenshots or traces that carry game data (buffer contents, decoded
   strings, asset names in bulk).
 
-You supply your own legally obtained copy of the title. WinMac reads it from
-`game_dir` in `winmac.toml` and writes derived data to `cache_dir`; both live
+You supply your own legally obtained copy of the title. Silica reads it from
+`game_dir` in `silica.toml` and writes derived data to `cache_dir`; both live
 outside the repository.
 
 ## The exception
 
 The repository ships one data file and no shaders made from a title's programs.
 
-* `crates/winmac-formats/src/bcpack-tables.bin`: the BCPack texture format's
+* `crates/silica-formats/src/bcpack-tables.bin`: the BCPack texture format's
   constant tables. Nothing decodes without them and they cannot be derived.
-  `WINMAC_BCPACK_TABLES=<file>` reads another copy instead.
+  `SILICA_BCPACK_TABLES=<file>` reads another copy instead.
 * `shaders/replace/` holds only the replacement-shader format
   (`shaders/replace/README.md`) and a heap layout include. The folder is exempt
   from the static checks so that replacement HLSL a user writes for their own
   use can be built from it (`<hash>.<stage>.hlsl`, with optional `.interface`
-  and `.views` files); WinMac ships none.
+  and `.views` files); Silica ships none.
 
 ## Enforcement
 

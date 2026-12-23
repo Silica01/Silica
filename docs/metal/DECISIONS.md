@@ -35,11 +35,11 @@ Measured with 4 and 8 GiB sections:
 - making it costs about 0.5 ms;
 - the first use costs 0.1–0.5 s once, and later uses about 0.2–0.6 ms.
 
-This avoids what made the `WINMAC_PHYSICAL_TILES` heaps run out of memory on 24 GB.
+This avoids what made the `SILICA_PHYSICAL_TILES` heaps run out of memory on 24 GB.
 
 ### D7, corrected (28 Nov 2026, residency benchmark in RESIDENCY_16GB.md, 16 GB M4)
 - "Not wired" was measured as process RSS, and holds only until the GPU first uses a buffer. After that, the NoCopy section buffers are **wired: +7.0–7.3 GB for 6.99 GB**.
-- Unlike the `WINMAC_PHYSICAL_TILES` heaps, the driver's wiring is reclaimable. Under memory pressure the kernel unwires idle buffers, and the next use wires them again: 100–140 ms for 7 GB, a hitch.
+- Unlike the `SILICA_PHYSICAL_TILES` heaps, the driver's wiring is reclaimable. Under memory pressure the kernel unwires idle buffers, and the next use wires them again: 100–140 ms for 7 GB, a hitch.
 - An `MTLResidencySet` for the canonical section buffers makes first use 5 ms instead of 1 s and avoids the re-wiring, but keeps the 7 GB wired.
 - Plan for M4: one residency set with the section buffers only. Textures and other allocations stay out of it, so the kernel can reclaim them. The budget for the rest is `recommendedMaxWorkingSetSize` minus the sections: about 5.7 GB on 16 GB.
 - To verify inside the Wine process, with real section views.
@@ -80,7 +80,7 @@ Our DXIL SM 6.6 feeds MSC without a new emitter. A direct MSL/AIR emitter only i
 ## D12: textures a shader reaches by indexing the heap stay resident through one queue-attached set, behind a switch (30 Nov 2026)
 D11 declares the textures a table names, per pass. A bindless shader (75 % of the binds in the indoor test scene, COMPATIBILITY.md) reads textures no table names, so nothing can be declared for it per pass. Declaring every texture the heap holds on every encoder was measured (BINDING_SYNC.md, section 10) and rejected: 4,096 textures cost 2.6 ms to finish a render pass, 16,384 cost 33 ms; the indoor test scene's set held 4,315 textures and views (2,200 MiB of textures) and the title runs about 90 passes a frame.
 
-So `WINMAC_METAL_TEXTURE_RESIDENCY=1` (Mac side, read by the PE side only for the census line; off by default) puts the textures the bridge keeps into one `MTLResidencySet` attached to the native queue (`winmac-metal-host/src/residency.rs`):
+So `SILICA_METAL_TEXTURE_RESIDENCY=1` (Mac side, read by the PE side only for the census line; off by default) puts the textures the bridge keeps into one `MTLResidencySet` attached to the native queue (`silica-metal-host/src/residency.rs`):
 - a texture joins when the identity probe keeps it, when a texture view is made for the PE side, or when `MakeTexture` makes one; it leaves on `ForgetTexture`; texture buffer views stay out (they live in their buffer's memory, which `Resident` handles);
 - the changes are committed before each command buffer and in idle moments (changes older than 100 ms), so a command buffer finds a small batch;
 - no ring op: the Mac side decides alone (VERSION stays 17);

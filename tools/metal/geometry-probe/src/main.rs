@@ -1,5 +1,5 @@
 //! Geometry emulation probe: for each vertex shader container given,
-//! builds WinMac's rectangle geometry shader for it, converts both with
+//! builds Silica's rectangle geometry shader for it, converts both with
 //! Metal Shader Converter's emulation on, and tries the mesh pipeline
 //! (object = vertex, mesh = geometry) that `IRRuntimeNewGeometryEmulationPipeline`
 //! builds. Prints what each step did.
@@ -13,7 +13,7 @@ use objc2_metal::{
     MTLCreateSystemDefaultDevice, MTLDataType, MTLDevice, MTLFunctionConstantValues, MTLLibrary, MTLMeshRenderPipelineDescriptor,
     MTLPipelineOption, MTLPixelFormat,
 };
-use winmac_metal_host::msc::{self, NO_ROOT_SIGNATURE, STAGE_GEOMETRY};
+use silica_metal_host::msc::{self, NO_ROOT_SIGNATURE, STAGE_GEOMETRY};
 
 const STAGE_VERTEX: u32 = 1;
 
@@ -22,7 +22,7 @@ fn main() {
     for path in std::env::args().skip(1) {
         let vs = std::fs::read(&path).expect("read");
         println!("== {path} ({} bytes)", vs.len());
-        let gs = match winmac_shader::emit::rectangle_gs(&vs) {
+        let gs = match silica_shader::emit::rectangle_gs(&vs) {
             Ok(g) => g,
             Err(e) => {
                 println!("  rectangle_gs: {e}");

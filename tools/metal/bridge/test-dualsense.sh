@@ -8,13 +8,13 @@ mkdir -p target
 if [ "${1:-}" = --wine ]; then
     out=target/metal-dualsense-test
     sh tools/macos/metal-bridge.sh "$out" "${WINDOWS_CC:-/opt/homebrew/bin/x86_64-w64-mingw32-gcc}" --test-dualsense
-    export WINMAC_GPU=metal WINEDLLPATH="$PWD/$out"
-    export WINMAC_METAL_DLL="Z:$(printf '%s' "$WINEDLLPATH/x86_64-windows/winmac_metal.dll" | tr / '\\')"
-    export WINMAC_MSC_LIB="${WINMAC_MSC_LIB:-$PWD/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib}"
+    export SILICA_GPU=metal WINEDLLPATH="$PWD/$out"
+    export SILICA_METAL_DLL="Z:$(printf '%s' "$WINEDLLPATH/x86_64-windows/silica_metal.dll" | tr / '\\')"
+    export SILICA_MSC_LIB="${SILICA_MSC_LIB:-$PWD/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib}"
     export WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=b"
     test_name=dualsense::tests::scripted_pad_over_wine
     # A misspelled or renamed filter would otherwise succeed with zero tests.
-    if ! tools/macos/test-wine.sh -p winmac-gpu --lib -- --ignored --exact "$test_name" >"$out/result.log"; then
+    if ! tools/macos/test-wine.sh -p silica-gpu --lib -- --ignored --exact "$test_name" >"$out/result.log"; then
         cat "$out/result.log"
         exit 1
     fi
@@ -32,7 +32,7 @@ build_fixture() {
 # Keep concurrent offline runs separate and execute outside synced folders.
 binary=target/test-dualsense
 if [ "$#" -eq 0 ]; then
-    tmp=$(mktemp -d /private/tmp/winmac-pad.XXXXXXXX)
+    tmp=$(mktemp -d /private/tmp/silica-pad.XXXXXXXX)
     binary="$tmp/test"
     trap 'rm -f "$binary" "$tmp/devices" "$tmp/dualsense-volume" "$tmp/guard.log"; rmdir "$tmp"' EXIT
     build_fixture tools/metal/bridge/test-dualsense-volume.m "$tmp/dualsense-volume" -Wno-unused-function
@@ -60,7 +60,7 @@ if [ "${1:-}" = --live ]; then exec target/test-dualsense --live; fi
 if [ "${1:-}" = --live-notch ]; then
     # Give GameController a foreground application of its own. A background
     # Terminal client can receive input while the trigger stays off.
-    tmp=$(mktemp -d "/private/tmp/WinMac-R2.XXXXXXXX")
+    tmp=$(mktemp -d "/private/tmp/Silica-R2.XXXXXXXX")
     trap 'rm -rf "$tmp"' EXIT
     app="$tmp/R2 Comparison.app"
     mkdir -p "$app/Contents/MacOS" target/controller-tests
@@ -68,7 +68,7 @@ if [ "${1:-}" = --live-notch ]; then
     cat >"$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>local.winmac.dualsense.r2</string>
+<key>CFBundleIdentifier</key><string>local.silica.dualsense.r2</string>
 <key>CFBundleName</key><string>R2 Comparison</string>
 <key>CFBundleExecutable</key><string>R2Comparison</string>
 <key>CFBundlePackageType</key><string>APPL</string>

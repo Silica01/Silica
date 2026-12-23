@@ -267,7 +267,7 @@ static Sample exchange(Sample input, double now, bool focused)
     if (trace) {
         static bool prior, crossed;
         if (prepared != prior) {
-            fprintf(stderr, "winmac_metal: DualSense L2 preparation %s packet=%llu L2=%.2f R2=%.2f brake=%s\n",
+            fprintf(stderr, "silica_metal: DualSense L2 preparation %s packet=%llu L2=%.2f R2=%.2f brake=%s\n",
                     prepared ? "on" : "off", (unsigned long long)input.packet, input.triggers[0],
                     input.triggers[1], brake_level ? "on" : "off");
             prior = prepared;
@@ -275,7 +275,7 @@ static Sample exchange(Sample input, double now, bool focused)
         if (!in_vehicle || input.triggers[0] <= 0.05) crossed = false;
         if (in_vehicle && !crossed && input.triggers[0] >= 0.70) {
             crossed = true;
-            fprintf(stderr, "winmac_metal: DualSense L2 crossed 70%% packet=%llu stop=%s\n",
+            fprintf(stderr, "silica_metal: DualSense L2 crossed 70%% packet=%llu stop=%s\n",
                     (unsigned long long)input.packet, !brake_level ? "off" :
                     extended && now >= prepare_until ? "retry" : prepared ? "early" : "brake");
         }
@@ -408,7 +408,7 @@ static void report_feedback(double now, bool flush)
     next = flush ? 0 : now + 1;
     os_unfair_lock_unlock(&lock);
     if (!s.calls && !s.short_pulses && !(s.applied[0] | s.applied[1] | s.applied[2] | s.applied[3])) return;
-    fprintf(stderr, "winmac_metal: DualSense feedback time=%lld connection=%llu grips=%s calls=%u replaced=%u "
+    fprintf(stderr, "silica_metal: DualSense feedback time=%lld connection=%llu grips=%s calls=%u replaced=%u "
             "nonzero=[%u,%u,%u,%u] request_peak=[%llu,%llu,%llu,%llu] output_peak=[%llu,%llu,%llu,%llu] "
             "short_pulses=%u preserve=%d\n",
             (long long)time(NULL), generation, split ? "separate" : "combined", s.calls, s.replaced,
@@ -468,7 +468,7 @@ static void stop_grip(Grip *g)
         // Keep this pair alive without touching a newly connected pad.
         (void)closing;
         (void)pattern;
-        if (error) fprintf(stderr, "winmac_metal: DualSense grip stop failed (%ld)\n", (long)error.code);
+        if (error) fprintf(stderr, "silica_metal: DualSense grip stop failed (%ld)\n", (long)error.code);
         dispatch_group_leave(stops);
     }];
 }
@@ -481,7 +481,7 @@ static void stop_handles(void)
 
 static void handles_failed(NSError *error)
 {
-    fprintf(stderr, "winmac_metal: DualSense %s (%s)\n",
+    fprintf(stderr, "silica_metal: DualSense %s (%s)\n",
             split ? "separate grips unavailable, using combined output" : "grip feedback unavailable",
             error.localizedDescription.UTF8String ?: "no player");
     stop_handles();
@@ -642,7 +642,7 @@ static void vehicle_trigger(GCDualSenseAdaptiveTrigger *button, uint64_t level, 
 {
     if (*previous != notch) {
         *previous = notch;
-        if (trace) fprintf(stderr, "winmac_metal: DualSense vehicle %s %s\n", name, notch ? "on" : "off");
+        if (trace) fprintf(stderr, "silica_metal: DualSense vehicle %s %s\n", name, notch ? "on" : "off");
         if (notch) {
             GCDualSenseAdaptiveTriggerPositionalResistiveStrengths curve = {0};
             curve.values[7] = fminf(1, notch / 65535.f);
@@ -672,11 +672,11 @@ static void left_trigger(GCDualSenseAdaptiveTrigger *button, uint64_t level, uin
     // The controller replies asynchronously. Report each milestone at
     // most once per braking effect, independently of the request log.
     if (!saw_load && button.mode == GCDualSenseAdaptiveTriggerModeFeedback) {
-        if (!saw_mode) fprintf(stderr, "winmac_metal: DualSense L2 brake feedback mode confirmed\n");
+        if (!saw_mode) fprintf(stderr, "silica_metal: DualSense L2 brake feedback mode confirmed\n");
         saw_mode = true;
         if (button.status == GCDualSenseAdaptiveTriggerStatusFeedbackLoadApplied) {
             saw_load = true;
-            fprintf(stderr, "winmac_metal: DualSense L2 brake load reported\n");
+            fprintf(stderr, "silica_metal: DualSense L2 brake load reported\n");
         }
     }
 }
@@ -725,14 +725,14 @@ static void select_pad(NSArray<GCController *> *pads)
     if (controller) {
         release_pad();
         controller = nil;
-        fprintf(stderr, "winmac_metal: DualSense disconnected\n");
+        fprintf(stderr, "silica_metal: DualSense disconnected\n");
     }
     for (GCController *c in pads) {
         if (![c.extendedGamepad isKindOfClass:GCDualSenseGamepad.class]) continue;
         controller = c;
         generation++;
         split = separate_grips(c.haptics.supportedLocalities);
-        fprintf(stderr, "winmac_metal: native DualSense connected (grips %s, light %s)\n",
+        fprintf(stderr, "silica_metal: native DualSense connected (grips %s, light %s)\n",
                 !c.haptics.supportedLocalities.count ? "unavailable" : split ? "separate" : "combined",
                 c.light ? "yes" : "no");
         break;
@@ -873,7 +873,7 @@ static void post_usb(UsbRequest next)
 {
     if (!usb_queue) {
         if (!next.audio) return;
-        usb_queue = dispatch_queue_create("winmac.dualsense.usb", DISPATCH_QUEUE_SERIAL);
+        usb_queue = dispatch_queue_create("silica.dualsense.usb", DISPATCH_QUEUE_SERIAL);
     }
     os_unfair_lock_lock(&stream_lock);
     UsbRequest old = usb_request;
@@ -1003,10 +1003,10 @@ static void shutdown_pad(void)
         dispatch_semaphore_t drained = dispatch_semaphore_create(0);
         dispatch_async(usb_queue, ^{ dispatch_semaphore_signal(drained); });
         if (dispatch_semaphore_wait(drained, deadline))
-            fprintf(stderr, "winmac_metal: DualSense USB stop timed out\n");
+            fprintf(stderr, "silica_metal: DualSense USB stop timed out\n");
     }
     if (pending_stops && dispatch_group_wait(pending_stops, deadline))
-        fprintf(stderr, "winmac_metal: DualSense grip stop timed out\n");
+        fprintf(stderr, "silica_metal: DualSense grip stop timed out\n");
 }
 
 uint32_t wm_dualsense_call(void *args)
@@ -1060,24 +1060,24 @@ uint32_t wm_dualsense_call(void *args)
     }
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        const char *log = getenv("WINMAC_DUALSENSE_TRACE");
+        const char *log = getenv("SILICA_DUALSENSE_TRACE");
         trace = log && !strcmp(log, "1");
-        brake_retry = brake_retry_enabled(getenv("WINMAC_DUALSENSE_EARLY_BRAKE"),
-                                          getenv("WINMAC_DUALSENSE_BRAKE_RETRY"));
-        if (trace && brake_retry) fprintf(stderr, "winmac_metal: DualSense L2 brake retry enabled\n");
-        const char *pulses = getenv("WINMAC_DUALSENSE_PULSES");
+        brake_retry = brake_retry_enabled(getenv("SILICA_DUALSENSE_EARLY_BRAKE"),
+                                          getenv("SILICA_DUALSENSE_BRAKE_RETRY"));
+        if (trace && brake_retry) fprintf(stderr, "silica_metal: DualSense L2 brake retry enabled\n");
+        const char *pulses = getenv("SILICA_DUALSENSE_PULSES");
         wanted.pulses = keep_pulses = pulses && !strcmp(pulses, "1");
-        wanted.light = getenv("WINMAC_DUALSENSE_LIGHT") ? 2 : 0;
+        wanted.light = getenv("SILICA_DUALSENSE_LIGHT") ? 2 : 0;
         tuning_changed = true;
-        const char *routing = getenv("WINMAC_DUALSENSE_SPLIT");
+        const char *routing = getenv("SILICA_DUALSENSE_SPLIT");
         wanted.split = prefer_split = routing && !strcmp(routing, "1");
-        const char *env = getenv("WINMAC_DUALSENSE_SWIPES");
+        const char *env = getenv("SILICA_DUALSENSE_SWIPES");
         wanted.touchpad = env && !strcmp(env, "1") ? 2 : 0;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (stopped) return;
-            const char *volume = getenv("WINMAC_DUALSENSE_USB_VOLUME");
+            const char *volume = getenv("SILICA_DUALSENSE_USB_VOLUME");
             usb_adjust_volume = volume && !strcmp(volume, "1");
-            stream.detail = usb_detail(getenv("WINMAC_DUALSENSE_USB_DETAIL"));
+            stream.detail = usb_detail(getenv("SILICA_DUALSENSE_USB_DETAIL"));
             NSNotificationCenter *center = NSWorkspace.sharedWorkspace.notificationCenter;
             sleep_token = [center addObserverForName:NSWorkspaceWillSleepNotification object:nil
                 queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { suspend_pad(); }];

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds and runs the NoCopy probes. Usage: tools/metal/nocopy-probe/run.sh [align] [remap] [poll]
-# NOCOPY_ARCH=arm64 builds the native form instead of x86_64 (Rosetta, as winmac.exe's dylib runs).
+# NOCOPY_ARCH=arm64 builds the native form instead of x86_64 (Rosetta, as silica.exe's dylib runs).
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 ARCH=${NOCOPY_ARCH:-x86_64}

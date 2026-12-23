@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Builds CodeWeavers' CrossOver Wine (GPL source, published by CodeWeavers)
 # for x86_64 under Rosetta and installs it into target/wine-cx. D3DMetal is
-# made for this Wine, and its memory APIs are new enough for WinMac.
+# made for this Wine, and its memory APIs are new enough for Silica.
 #
 # DEPS names an x86_64 prefix with FreeType, GnuTLS and SDL2, as
 # tools/macos/build-deps.sh builds it.
@@ -15,11 +15,11 @@ set -eu
 VERSION="${CROSSOVER_VERSION:-26.3.0}"
 ROOT="${0:A:h:h:h}"
 PATCHES=("${0:A:h}"/patches/*.patch(N))
-# Off by default: WINMAC_WINE_XBOX_BLE=1 adds winebus's Xbox One S / Elite 2
+# Off by default: SILICA_WINE_XBOX_BLE=1 adds winebus's Xbox One S / Elite 2
 # Bluetooth LE product IDs (0x0b20, 0x0b22), for a pad that connects but gives
 # the game no input. It changes the stamp, so setup.sh rebuilds winebus; a Wine
 # source tree already patched with it needs `rm -rf target/crossover` to drop it.
-[[ ${WINMAC_WINE_XBOX_BLE:-0} == 1 ]] && PATCHES+=("${0:A:h}"/patches-optional/winebus-xbox-ble.patch)
+[[ ${SILICA_WINE_XBOX_BLE:-0} == 1 ]] && PATCHES+=("${0:A:h}"/patches-optional/winebus-xbox-ble.patch)
 # Include SDL2 so setup.sh upgrades Wine installs built without it.
 stamp() { { cat "${PATCHES[@]}" /dev/null; print 'with SDL2'; } | shasum -a 256 | cut -c1-64; }
 if [[ ${1-} == --stamp ]]; then stamp; exit 0; fi
@@ -27,7 +27,7 @@ DEPS_REAL="${DEPS:?set DEPS to an x86_64 prefix with FreeType, GnuTLS and SDL2}"
 # Wine's build splits flags at spaces, and both the project and the deps
 # can live under folders with spaces in their names. Space-free links to
 # them keep every path in the build free of spaces.
-ALIAS="$HOME/Library/Caches/winmac-macos"
+ALIAS="$HOME/Library/Caches/silica-macos"
 mkdir -p "$ALIAS" "$ROOT/target"
 ln -sfn "$ROOT/target" "$ALIAS/target"
 # The deps are copied, and each library's recorded path is pointed at the
@@ -80,8 +80,8 @@ SRC="$WORK/sources/wine"
 # Vulkan. A fallback name lets it compile, and loading it then fails
 # cleanly at run time. D3DMetal does not use Vulkan.
 VK="$SRC/dlls/win32u/vulkan.c"
-if ! grep -q 'winmac-macos fallback' "$VK"; then
-  printf '%s\n' '/* winmac-macos fallback */' '#ifndef SONAME_LIBVULKAN' '#define SONAME_LIBVULKAN "libvulkan.1.dylib"' '#endif' | cat - "$VK" > "$VK.new"
+if ! grep -q 'silica-macos fallback' "$VK"; then
+  printf '%s\n' '/* silica-macos fallback */' '#ifndef SONAME_LIBVULKAN' '#define SONAME_LIBVULKAN "libvulkan.1.dylib"' '#endif' | cat - "$VK" > "$VK.new"
   mv "$VK.new" "$VK"
 fi
 
@@ -154,5 +154,5 @@ else
     install -m 755 "$DEPS/lib/lib$lib.dylib" "$PREFIX/lib/"
   done
 fi
-stamp > "$PREFIX/.winmac-patches"
+stamp > "$PREFIX/.silica-patches"
 echo "installed in $PREFIX"

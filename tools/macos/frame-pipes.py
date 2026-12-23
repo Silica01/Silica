@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Which passes differ between a flashing burst's dark frames and its lit ones, from a run with
-WINMAC_METAL_FRAME_LEVELS=2 WINMAC_PROGRAM_NAMES=1:
+SILICA_METAL_FRAME_LEVELS=2 SILICA_PROGRAM_NAMES=1:
     tools/macos/frame-pipes.py <log> [<from unix s> <to unix s>]
 A burst's dark frame: one whose bloom is under half the median of the 31 frames around it, with a frame beside it that
 has its bloom (those are its lit frames). Per pipeline (or blit target, or a pipeline's instances), the mean count on

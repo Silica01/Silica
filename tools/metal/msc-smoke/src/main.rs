@@ -2,9 +2,9 @@
 //! "Measured: first end-to-end shader"), Mac side:
 //!
 //! 1. a GFX10 compute program (wave32, 64 threads) that reads a raw SRV and writes a raw
-//!    UAV, both taken from a descriptor table, is emitted as DXIL by winmac-shader with the
+//!    UAV, both taken from a descriptor table, is emitted as DXIL by silica-shader with the
 //!    Wine-mode options that matter here (write marks on, 32-lane host waves);
-//! 2. the host root signature winmac-gpu would make for it (pipeline/host.rs:565-690,
+//! 2. the host root signature silica-gpu would make for it (pipeline/host.rs:565-690,
 //!    :1039-1083) is written as MSC's JSON;
 //! 3. `metal-shaderconverter` turns the DXIL into a metallib plus reflection;
 //! 4. `smoke.desc` describes what the PE side needs: the entry point, the threadgroup size,
@@ -17,11 +17,11 @@
 use std::fmt::Write as _;
 use std::process::Command;
 
-use winmac_shader::emit::{HostShader, Options, emit_with};
-use winmac_shader::native::{
+use silica_shader::emit::{HostShader, Options, emit_with};
+use silica_shader::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
-use winmac_shader::{Container, io, ir, resource, structure};
+use silica_shader::{Container, io, ir, resource, structure};
 
 /// The program. s0 is the table's byte offset in the heap (user data 0), so the SRV is heap
 /// slot 1 (table +0x20) and the UAV slot 2 (table +0x40). out[i] = 3 * in[i] + i.
@@ -98,7 +98,7 @@ fn emit(native: &NativeProgram, options: Options) -> Result<HostShader, String> 
     emit_with(&c, native, &p, &st, &io, &res, options).map_err(|e| e.to_string())
 }
 
-/// A root parameter as winmac-gpu declares it, in its order (pipeline/host.rs:565-690).
+/// A root parameter as silica-gpu declares it, in its order (pipeline/host.rs:565-690).
 struct Param {
     /// What the PE side fills: "user_data", "root_cbv:<i>", "memory", "marks"...
     name: String,
@@ -110,7 +110,7 @@ struct Param {
 }
 
 fn params(t: &HostShader) -> Vec<Param> {
-    use winmac_shader::emit::{
+    use silica_shader::emit::{
         MEMORY_SPACE, ROOT_CBV_SPACE, USER_DATA_SPACE, VIEW_MARKS, VIEW_WRITES,
     };
     let mut v = Vec::new();
@@ -199,7 +199,7 @@ fn root_signature_json(ps: &[Param]) -> String {
                 p.dwords, p.space, p.register
             )
         } else {
-            // DATA_VOLATILE, as winmac-gpu declares its root views.
+            // DATA_VOLATILE, as silica-gpu declares its root views.
             format!(
                 "\"Descriptor\": {{ \"Flags\": \"IRRootDescriptorFlagDataVolatile\", \"RegisterSpace\": {}, \"ShaderRegister\": {} }}",
                 p.space, p.register
@@ -401,7 +401,7 @@ const FOLD_WRITE: [u32; 14] = [
 ];
 
 /// The typed-gap programs as the native path translates a typed access: `Options::typed_gap`
-/// (`WINMAC_METAL_TYPED_FOLD=1`), with the Mac options that matter here. The programs are
+/// (`SILICA_METAL_TYPED_FOLD=1`), with the Mac options that matter here. The programs are
 /// [`FOLD_READ`] and [`FOLD_WRITE`]; each is written as `<name>.dxil` with `<name>.desc`, the
 /// root parameters the host root signature declares for it, one per line:
 ///
@@ -409,7 +409,7 @@ const FOLD_WRITE: [u32; 14] = [
 ///   param <constants|cbv|srv|uav> <name> <register> <space> <dwords>
 ///
 /// tools/metal/msc-probes' `fold` probe converts them through Metal Shader Converter and runs
-/// them on texture buffer views folded as `winmac_metal_host::identity::make_buffer_view`
+/// them on texture buffer views folded as `silica_metal_host::identity::make_buffer_view`
 /// folds them.
 fn typed(out: &str) {
     std::fs::create_dir_all(out).unwrap();
@@ -453,7 +453,7 @@ fn typed(out: &str) {
         // The gap is read from the view-stride table, a root SRV (`typed_gap`'s binding).
         assert_eq!(
             t.root_srvs,
-            [winmac_shader::emit::VIEW_STRIDES],
+            [silica_shader::emit::VIEW_STRIDES],
             "{name}: the gap comes from the view-stride table"
         );
         let mut desc = format!("threads {FOLD_THREADS} 1 1\n");

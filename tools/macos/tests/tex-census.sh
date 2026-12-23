@@ -30,7 +30,7 @@ int main(void) {
 OBJC
 /usr/bin/clang -fobjc-arc -framework Foundation -framework Metal -I"$root/tools/metal/bridge" \
     "$tmp/check.m" -o "$tmp/check"
-WINMAC_METAL_MEMLOG=1 "$tmp/check" 2>"$tmp/report"
+SILICA_METAL_MEMLOG=1 "$tmp/check" 2>"$tmp/report"
 test "$(grep -c 'most: 16x32 ' "$tmp/report")" = 2
 test "$(grep -c 'own 1 textures' "$tmp/report")" = 2
 grep -F 'overflow 3 textures' "$tmp/report"

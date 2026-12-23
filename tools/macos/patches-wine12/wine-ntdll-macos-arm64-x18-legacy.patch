@@ -21,7 +21,7 @@ index ae8b13f..9472900 100644
 +/* A loader linked against a macOS SDK older than 13.0 starts with the system's
 + * legacy x18 handling on: x18 is then kept for every thread, and asking for the
 + * newer per-thread switch traps. The switch is left alone in that case. */
-+static const char legacy_x18_marker[] __attribute__((used)) = "winmac-legacy-x18";
++static const char legacy_x18_marker[] __attribute__((used)) = "silica-legacy-x18";
 +static int x18_legacy;
 +
 +/* A loader linked without the x86-64 layout keeps the first 4 GB as one __PAGEZERO

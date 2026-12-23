@@ -2,8 +2,8 @@
 # One timed run of tools/macos/repro-native.sh for comparing settings: it starts the game, lets it run DURATION seconds
 # (the first screens are passed by the key presses play-main-mac.sh sends), stops only the processes it started, and
 # prints the score of the run's 5 s windows.
-#   tools/macos/bench-native.sh <game executable> <tag> [seconds=300] [WINMAC_X=value ...]
-# The log goes to <tag>.log in the checkout's git-ignored bench-logs folder. Build winmac.exe first (cargo build --release -p winmac --target
+#   tools/macos/bench-native.sh <game executable> <tag> [seconds=300] [SILICA_X=value ...]
+# The log goes to <tag>.log in the checkout's git-ignored bench-logs folder. Build silica.exe first (cargo build --release -p silica --target
 # x86_64-pc-windows-gnullvm) or the build time eats the run. Noise between two identical runs is about +-1.5 fps:
 # compare variants only in interleaved pairs (A, B, A, B, ...) with 25 s between runs.
 set -u

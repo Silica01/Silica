@@ -114,7 +114,7 @@ static void light(void)
 {
     if (!controller.light) return;
     unsigned rgb;
-    const char *hex = active_tuning.light == 2 ? getenv("WINMAC_DUALSENSE_LIGHT") : NULL;
+    const char *hex = active_tuning.light == 2 ? getenv("SILICA_DUALSENSE_LIGHT") : NULL;
     if (!light_rgb(active_tuning.light, effects[2], hex, &rgb)) {
         if (colored && old_color) controller.light.color = old_color;
         old_color = nil;

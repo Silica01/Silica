@@ -63,6 +63,6 @@ static bool select_audio(AudioDeviceID id, const atomic_uint *generation, unsign
         IOHIDDeviceClose(pad, kIOHIDOptionsTypeNone);
     }
     CFRelease(pad);
-    fprintf(stderr, "winmac_metal: DualSense USB audio mode request: 0x%08x\n", rc);
+    fprintf(stderr, "silica_metal: DualSense USB audio mode request: 0x%08x\n", rc);
     return rc == kIOReturnSuccess;
 }

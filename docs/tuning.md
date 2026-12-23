@@ -1,16 +1,16 @@
 # Tuning guide
 
-How to set WinMac up for your Mac before the first start, and what to change while you play. Every setting has a working default; this page says what each one trades.
+How to set Silica up for your Mac before the first start, and what to change while you play. Every setting has a working default; this page says what each one trades.
 
 Three places hold settings, and the higher one wins:
 
-1. **Environment variables** you put in front of a launcher (`WINMAC_*`, `RAYS`). They win over everything.
+1. **Environment variables** you put in front of a launcher (`SILICA_*`, `RAYS`). They win over everything.
 2. **The F10 menu** and its file, **`settings.ini`**, beside your saves.
 3. **The launcher's defaults** (`tools/macos/play-main-mac.sh`, `tools/macos/rays.sh`, `tools/macos/repro-native.sh`).
 
 ```bash
 # A variable before the launcher applies to that run only:
-RAYS=0 WINMAC_UPSCALER_MODE=performance tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+RAYS=0 SILICA_UPSCALER_MODE=performance tools/macos/repro-native.sh "/path/to/<title executable>.exe"
 ```
 
 ---
@@ -20,12 +20,12 @@ RAYS=0 WINMAC_UPSCALER_MODE=performance tools/macos/repro-native.sh "/path/to/<t
 | Launcher | Use it for |
 |---|---|
 | `tools/macos/repro-native.sh <exe>` | **Recommended.** Native Metal backend, Series S profile, 1280x720 output (rays on only with replacement shaders in place) |
-| `WINMAC_GAME_EXE=<exe> tools/macos/play-logged.sh <name>` | The same, with a 1920x1080 output and the session's log kept in `bench-logs/<name>.log` (frames over 100 ms are noted) |
+| `SILICA_GAME_EXE=<exe> tools/macos/play-logged.sh <name>` | The same, with a 1920x1080 output and the session's log kept in `bench-logs/<name>.log` (frames over 100 ms are noted) |
 | `tools/macos/play-main-mac.sh <exe>` | Apple's D3DMetal path. No Metal ray tracing |
 
-`WINMAC_CONSOLE=series-x` plays the Series X profile (more memory and GPU load; Series S is the measured one).
+`SILICA_CONSOLE=series-x` plays the Series X profile (more memory and GPU load; Series S is the measured one).
 
-The launchers press Enter on the first screens (20, 30 and 40 s in) so a start reaches the menu by itself. `WINMAC_KEYS=` (empty) turns that off.
+The launchers press Enter on the first screens (20, 30 and 40 s in) so a start reaches the menu by itself. `SILICA_KEYS=` (empty) turns that off.
 
 ---
 
@@ -62,19 +62,19 @@ Each change takes effect at once unless it says otherwise, and is written at onc
 
 ### DualSense page
 
-For the native DualSense (`WINMAC_DUALSENSE=1`, on by default in the launchers). The DualSense's touchpad click with Options opens the menu as View and Menu do. Each row's line below the list says whether a native pad is connected and what a row still needs at start.
+For the native DualSense (`SILICA_DUALSENSE=1`, on by default in the launchers). The DualSense's touchpad click with Options opens the menu as View and Menu do. Each row's line below the list says whether a native pad is connected and what a row still needs at start.
 
 | Option | Values | Notes |
 |---|---|---|
 | Grip vibration | off, 1 to 10 | Both grips. Default 10 |
 | Soft vibration boost | off, light, medium, high | Faint vibrations easier to feel |
-| Short grip pulses | off, on | Keeps brief vibrations that would end between controller updates (`WINMAC_DUALSENSE_PULSES`) |
-| Grip routing | combined, split | Split: low tones left, high tones right (`WINMAC_DUALSENSE_SPLIT`) |
+| Short grip pulses | off, on | Keeps brief vibrations that would end between controller updates (`SILICA_DUALSENSE_PULSES`) |
+| Grip routing | combined, split | Split: low tones left, high tones right (`SILICA_DUALSENSE_SPLIT`) |
 | Trigger vibration | off, 1 to 10 | The title's L2/R2 motor levels. Default 10 |
-| Vehicle resistance | off, 10 % to 40 % | The R2 stop near 70 % in vehicles: the title's stop raised to this strength, or the bridge's own with `WINMAC_DUALSENSE_NOTCH=1`. Default 20 % |
-| Adaptive speed limiter | off, on | Needs `WINMAC_DUALSENSE_NOTCH=1` and `WINMAC_DUALSENSE_SPEED_LIMITER=1` at start; changes the driving controls |
-| Adaptive resistance | off, 1 to 10 | The title's own trigger effects (weapons and the like). Default 5 with `WINMAC_DUALSENSE_EFFECTS=1` |
-| Light bar | system, game, custom, off, blue, red, amber, white | `game` follows the title's colours; `custom` is `WINMAC_DUALSENSE_LIGHT` (RRGGBB) |
+| Vehicle resistance | off, 10 % to 40 % | The R2 stop near 70 % in vehicles: the title's stop raised to this strength, or the bridge's own with `SILICA_DUALSENSE_NOTCH=1`. Default 20 % |
+| Adaptive speed limiter | off, on | Needs `SILICA_DUALSENSE_NOTCH=1` and `SILICA_DUALSENSE_SPEED_LIMITER=1` at start; changes the driving controls |
+| Adaptive resistance | off, 1 to 10 | The title's own trigger effects (weapons and the like). Default 5 with `SILICA_DUALSENSE_EFFECTS=1` |
+| Light bar | system, game, custom, off, blue, red, amber, white | `game` follows the title's colours; `custom` is `SILICA_DUALSENSE_LIGHT` (RRGGBB) |
 | Touchpad | click, map, swipes, both | One finger drags the open map, two pinch; swipes tap the d-pad outside the map. A click is always View |
 
 ### Untested page
@@ -85,15 +85,15 @@ About 80 of the title's quality levels and distances (lighting, shadows, reflect
 
 ## 3. Ray-traced lighting (`RAYS`)
 
-On the native Metal backend the title's own lighting can run on the Mac GPU's ray-tracing hardware: lamps light their own pools, shade is shade, and headlamps throw light where they point. It needs tracing **replacement shaders** for the title's lighting programs, and **WinMac does not ship any** ([shaders/replace](../shaders/replace/README.md) describes the format). Without them the launcher runs as `RAYS=0`.
+On the native Metal backend the title's own lighting can run on the Mac GPU's ray-tracing hardware: lamps light their own pools, shade is shade, and headlamps throw light where they point. It needs tracing **replacement shaders** for the title's lighting programs, and **Silica does not ship any** ([shaders/replace](../shaders/replace/README.md) describes the format). Without them the launcher runs as `RAYS=0`.
 
 | Setting | Effect |
 |---|---|
 | no replacements (the default) | Rays off: the translated shaders with the stand-in lighting (an even fill light, flatter at night). GI and the upscaler follow `settings.ini` |
-| replacements in `shaders/replace` or `WINMAC_SHADER_REPLACE_DIR` | Rays on by default: hardware ray tracing, GI quality medium, upscaler balanced |
+| replacements in `shaders/replace` or `SILICA_SHADER_REPLACE_DIR` | Rays on by default: hardware ray tracing, GI quality medium, upscaler balanced |
 | **`RAYS=0`** | Rays off even with replacements in place, about 2 fps faster |
-| `WINMAC_GI_QUALITY=low\|medium\|high\|ultra` | Global illumination quality. Wins over the menu |
-| `WINMAC_UPSCALER_MODE=...` | Render size. Wins over the menu |
+| `SILICA_GI_QUALITY=low\|medium\|high\|ultra` | Global illumination quality. Wins over the menu |
+| `SILICA_UPSCALER_MODE=...` | Render size. Wins over the menu |
 | `RAYS_PLUS=1` | Adds the replacement programs that do not trace (water, decals and others) |
 
 **Keep GI at medium or higher with rays on.** At `low` the screen probes get too few rays and light and shadow edges flicker from frame to frame near lamps. Medium costs about 6 fps at the same render size; the balanced upscaler wins most of it back.
@@ -103,10 +103,10 @@ Measured on a 24 GB M5 Pro, Series S, standing at night: about 23.5 fps with ray
 To keep your own menu values for GI and the upscaler while rays stay on, set the variables empty:
 
 ```bash
-WINMAC_GI_QUALITY= WINMAC_UPSCALER_MODE= tools/macos/repro-native.sh "<exe>"
+SILICA_GI_QUALITY= SILICA_UPSCALER_MODE= tools/macos/repro-native.sh "<exe>"
 ```
 
-Hardware rays use `WINMAC_METAL_RT_OVERLAP=1` by default. Metal can run consecutive geometry preparation jobs together when they use the same pipeline and write disjoint ranges in the same private buffer. Set `WINMAC_METAL_RT_OVERLAP=0` to restore a barrier between jobs when comparing performance or troubleshooting rendering issues.
+Hardware rays use `SILICA_METAL_RT_OVERLAP=1` by default. Metal can run consecutive geometry preparation jobs together when they use the same pipeline and write disjoint ranges in the same private buffer. Set `SILICA_METAL_RT_OVERLAP=0` to restore a barrier between jobs when comparing performance or troubleshooting rendering issues.
 
 ---
 
@@ -114,39 +114,39 @@ Hardware rays use `WINMAC_METAL_RT_OVERLAP=1` by default. Metal can run consecut
 
 | Variable | Default | Effect |
 |---|---|---|
-| `WINMAC_KEYMAP` | `pc` | `legacy` brings back the older keyboard table |
-| `WINMAC_TRACKPAD_PRESSURE` | `1` | `0` off, `1` while driving, `always` |
-| `WINMAC_TRACKPAD_CURVE` | `0.05,0.4,1` | `<lightest>,<full>,<gamma>`: trigger = lightest + (1 - lightest) × (pressure / full)^gamma. Raise `full` for a firmer press, gamma above 1 for a softer start |
-| `WINMAC_TRACKPAD_DOUBLE_BRAKE` | on | Double click and hold brakes; `WINMAC_TRACKPAD_DOUBLE_MS` is the double-click window (350 ms) |
-| `WINMAC_TRACKPAD_BEHAVIOR` | `generic` | `default`, `accelerator` or `click` for the trackpad's pressure steps |
-| `WINMAC_KEYBOARD_DRIVING` | `1` | W / S as throttle and brake at the wheel |
-| `WINMAC_MOUSE_PAD` | on | `0` turns mouse look off |
-| `WINMAC_MOUSE_SENS`, `WINMAC_MOUSE_DEADZONE` | | Mouse look speed and dead zone |
-| `WINMAC_STEER_RAMP` | on | A / D steering ramps to full lock in about 110 ms; `0` is instant |
-| `WINMAC_STICK_DEADZONE` | `0.15` | A pad's stick dead zone |
-| `WINMAC_PAD_RUMBLE` | `0` | `1` turns pad rumble on (Wine's pads; the native DualSense has its own) |
+| `SILICA_KEYMAP` | `pc` | `legacy` brings back the older keyboard table |
+| `SILICA_TRACKPAD_PRESSURE` | `1` | `0` off, `1` while driving, `always` |
+| `SILICA_TRACKPAD_CURVE` | `0.05,0.4,1` | `<lightest>,<full>,<gamma>`: trigger = lightest + (1 - lightest) × (pressure / full)^gamma. Raise `full` for a firmer press, gamma above 1 for a softer start |
+| `SILICA_TRACKPAD_DOUBLE_BRAKE` | on | Double click and hold brakes; `SILICA_TRACKPAD_DOUBLE_MS` is the double-click window (350 ms) |
+| `SILICA_TRACKPAD_BEHAVIOR` | `generic` | `default`, `accelerator` or `click` for the trackpad's pressure steps |
+| `SILICA_KEYBOARD_DRIVING` | `1` | W / S as throttle and brake at the wheel |
+| `SILICA_MOUSE_PAD` | on | `0` turns mouse look off |
+| `SILICA_MOUSE_SENS`, `SILICA_MOUSE_DEADZONE` | | Mouse look speed and dead zone |
+| `SILICA_STEER_RAMP` | on | A / D steering ramps to full lock in about 110 ms; `0` is instant |
+| `SILICA_STICK_DEADZONE` | `0.15` | A pad's stick dead zone |
+| `SILICA_PAD_RUMBLE` | `0` | `1` turns pad rumble on (Wine's pads; the native DualSense has its own) |
 
 ### DualSense (PlayStation 5 controller)
 
 The DualSense is read natively, over Bluetooth, through Apple's GameController in the Metal bridge (from
-sahib453/WinMac). It needs no Wine HID setting. Pair it in System Settings → Bluetooth before the start. While it is
+the original project). It needs no Wine HID setting. Pair it in System Settings → Bluetooth before the start. While it is
 connected it is the only pad; Wine's copy of it is left out.
 
 | Variable | Default in the launchers | Effect |
 |---|---|---|
-| `WINMAC_DUALSENSE` | `1` | `1` reads one DualSense natively (Metal backend only). `0`: Wine's pad, and the HID reader below |
-| `WINMAC_DUALSENSE_EFFECTS` | `1` | The title's adaptive trigger effects (Adaptive resistance 5) and its light-bar colours |
-| `WINMAC_DUALSENSE_MAP` | `1` | Touchpad gestures on the open map |
-| `WINMAC_DUALSENSE_FEEDBACK` | `1` | `0` turns grip vibration and every trigger effect off |
-| `WINMAC_DUALSENSE_NOTCH` | `0` | `1`: the bridge's own R2 stop in vehicles at 70 % travel; it takes over R2 and L2 in vehicles. `0`: the title's PS5 curves reach the pad, and its R2 driving stop (one zone at 1/8) is raised to Vehicle resistance |
-| `WINMAC_DUALSENSE_BRAKE` | `0` | `1`: the title's heavy-brake L2 curves become an L2 stop. `WINMAC_DUALSENSE_EARLY_BRAKE=1` prepares it between throttle and brake |
-| `WINMAC_DUALSENSE_SPEED_LIMITER` | `0` | With the notch: the adaptive speed limiter and its F10 row |
-| `WINMAC_DUALSENSE_GRIP`, `_TRIGGER`, `_ADAPTIVE`, `_RESISTANCE`, `_BOOST`, `_LIGHT_MODE`, `_TOUCHPAD` | | Start values of the F10 rows above |
-| `WINMAC_DUALSENSE_TRACE` | `0` | `1` logs every title effect sent to the pad |
-| `WINMAC_PROMPTS` | `auto` | `auto`: PlayStation symbols with the native DualSense asked for or a PlayStation pad on HID; `playstation` always; `xbox` the title's own |
+| `SILICA_DUALSENSE` | `1` | `1` reads one DualSense natively (Metal backend only). `0`: Wine's pad, and the HID reader below |
+| `SILICA_DUALSENSE_EFFECTS` | `1` | The title's adaptive trigger effects (Adaptive resistance 5) and its light-bar colours |
+| `SILICA_DUALSENSE_MAP` | `1` | Touchpad gestures on the open map |
+| `SILICA_DUALSENSE_FEEDBACK` | `1` | `0` turns grip vibration and every trigger effect off |
+| `SILICA_DUALSENSE_NOTCH` | `0` | `1`: the bridge's own R2 stop in vehicles at 70 % travel; it takes over R2 and L2 in vehicles. `0`: the title's PS5 curves reach the pad, and its R2 driving stop (one zone at 1/8) is raised to Vehicle resistance |
+| `SILICA_DUALSENSE_BRAKE` | `0` | `1`: the title's heavy-brake L2 curves become an L2 stop. `SILICA_DUALSENSE_EARLY_BRAKE=1` prepares it between throttle and brake |
+| `SILICA_DUALSENSE_SPEED_LIMITER` | `0` | With the notch: the adaptive speed limiter and its F10 row |
+| `SILICA_DUALSENSE_GRIP`, `_TRIGGER`, `_ADAPTIVE`, `_RESISTANCE`, `_BOOST`, `_LIGHT_MODE`, `_TOUCHPAD` | | Start values of the F10 rows above |
+| `SILICA_DUALSENSE_TRACE` | `0` | `1` logs every title effect sent to the pad |
+| `SILICA_PROMPTS` | `auto` | `auto`: PlayStation symbols with the native DualSense asked for or a PlayStation pad on HID; `playstation` always; `xbox` the title's own |
 
-Without the native path (`WINMAC_DUALSENSE=0`, or not on Metal) a PlayStation pad is read from Wine's HID
-(`WINMAC_DS_TRIGGERS`, `WINMAC_DS_TRIGGER_STRENGTH`, `WINMAC_DS_LIGHTBAR`); that needs the Wine prefix's raw HID
+Without the native path (`SILICA_DUALSENSE=0`, or not on Metal) a PlayStation pad is read from Wine's HID
+(`SILICA_DS_TRIGGERS`, `SILICA_DS_TRIGGER_STRENGTH`, `SILICA_DS_LIGHTBAR`); that needs the Wine prefix's raw HID
 (`DisableHidraw` unset), which `setup-arm64.sh` turns off. USB haptics, the controller speaker and the USB volume
 guard of upstream are not built.
 
@@ -158,7 +158,7 @@ The pressure throttle reads which seat the player is in, for the one supported b
 
 | Mac | What to do |
 |---|---|
-| 16 GB | `WINMAC_SET=16gb` (reads `tools/macos/sets/16gb.txt`: unused textures given up near the device's working set with `WINMAC_METAL_GOVERNOR=1`, shader containers kept on disk). Use 1280x720 and the performance upscaler mode |
+| 16 GB | `SILICA_SET=16gb` (reads `tools/macos/sets/16gb.txt`: unused textures given up near the device's working set with `SILICA_METAL_GOVERNOR=1`, shader containers kept on disk). Use 1280x720 and the performance upscaler mode |
 | 24 GB | Nothing; the launcher sets a Metal budget of 45 % of memory and logs memory every 5 s |
 | 32 GB | Nothing; as 24 GB |
 | 48 GB and more | Nothing. If runs slow down partway, see [SLOW-RUNS.md](SLOW-RUNS.md) for the wire limit |
@@ -167,9 +167,9 @@ If memory is tight or textures turn to coloured noise:
 
 | Variable | Effect |
 |---|---|
-| `WINMAC_METAL_TEX_MIP_DROP=0..3` | Leaves out the finest levels of large textures (saves memory, less sharp). Default 0 |
-| `WINMAC_METAL_BUDGET_GB=<n>` | Above this the device gives empty heaps back at once |
-| `WINMAC_METAL_GOVERNOR=1` | Frees unused textures when the device nears its working set, and refuses a settings change that resets the frame with less than 1.5 GiB of room. The `16gb` set turns it on (`0` turns it off). Its line once a minute says how much of the use is outside the residency set: that part is counted, and no pass can free it |
+| `SILICA_METAL_TEX_MIP_DROP=0..3` | Leaves out the finest levels of large textures (saves memory, less sharp). Default 0 |
+| `SILICA_METAL_BUDGET_GB=<n>` | Above this the device gives empty heaps back at once |
+| `SILICA_METAL_GOVERNOR=1` | Frees unused textures when the device nears its working set, and refuses a settings change that resets the frame with less than 1.5 GiB of room. The `16gb` set turns it on (`0` turns it off). Its line once a minute says how much of the use is outside the residency set: that part is counted, and no pass can free it |
 
 ---
 
@@ -177,26 +177,26 @@ If memory is tight or textures turn to coloured noise:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `WINMAC_FIDELITYFX_METALFX` | `temporal` | `spatial`, `bilinear`, or `0` for the title's own upscaler |
-| `WINMAC_METALFX_FG` | `1` | MetalFX frame generation; `0` off |
-| `WINMAC_METALFX_FG_CLEAN` | `1` | Motion-vector clean-up for frame generation |
-| `WINMAC_METALFX_PREMAKE` | `1` | Makes the MetalFX temporal scaler the last run used again at the start, on a thread of its own (its key: `metalfx-temporal.key` in the shader cache folder), so the world's first upscale takes it instead of making one. Making it held that frame 270-378 ms on a 16 GB M5; with it the world's first frame took 206 ms instead of 665 ms. `0` off |
-| `WINMAC_METALFX_SYNC_INIT` | off | `1`: the temporal scaler compiles its upscaler as it is made (in the frame that first upscales). Off: MetalFX compiles it in the background and upscales the first few frames more simply meanwhile |
-| `WINMAC_SLEEP_DIRECT` | on for native Metal | For sound that stutters while the CPU is busy. Wine yields before every `Sleep`, and on macOS a yield with every core busy can hold a thread back for a 10 ms scheduler quantum: the title's mixer paces its 5.33 ms blocks with `Sleep(2)`, which then took exactly 10 ms again and again. `1`: a timed `Sleep` of any of the title's threads waits without the yield, and `Sleep(0)` on its audio threads returns at once. `0`: Wine's own `Sleep`. `audio`: its audio threads only (the mixer's pacing thread is not one of them, so this was not enough). With 12 busy processes beside the game on an M5 Pro the mixer made 178 blocks a second on average (101.8 at worst) without it and 187.5 (186.0 at worst) with `1`. `WINMAC_FRAME_WAITS=1` shows the sleeps: `asked` and `latest ... over` |
-| `WINMAC_AUDIO_ECORES` | `1` | Audio threads on the efficiency cores (the Darwin background band; macOS refuses a QoS on Wine threads), so the frame threads keep the performance cores. `1`: the decoding workers (`apu-worker`, `dsp-worker`, `xma-decoder`); `all`: every audio thread, the mixer too; `0` off. Wins over `WINMAC_AUDIO_PRIORITY` for those threads. One pair on a 24 GB M5 Pro (ARM64 Wine, uncapped, FG off): mean fps the same within noise, minimum 18.9 -> 21.9 fps, hitches 9 -> 2, sound clear. `all` is not measured: if sound crackles, go back to `1`. The log shows `WINMAC_AUDIO_ECORES: audio thread on the efficiency cores` once per thread (`band` 0: set) |
-| `WINMAC_METAL_RETINA` | `1` | Draws at the display's own pixels. `0` if you get a black window |
-| `WINMAC_METAL_PRESENT_FILTER` | `nearest` | `linear` or `metalfx` scaling to the window |
-| `WINMAC_METAL_FPS_OVERLAY` | on | `0` hides the counter; `WINMAC_METAL_HUD_SCALE=1..6` sizes it. Row 1 shows CPU %, RAM footprint, and macOS thermal pressure `HEAT 0–4` (`0` nominal, `1` moderate, `2` heavy where GPU clocks may throttle, `3` trapping, `4` sleeping; transitions are logged as `winmac_metal: thermal pressure level N (<name>)`) |
-| `WINMAC_METAL_NO_APP_NAP` | `1` | Keeps macOS App Nap away from the game's process only |
-| `WINMAC_F16_LEAN` | `1` | Shorter exact f16 roundings in the translator: nearest-even narrowing by an f32 addition, fused `v_fma_f16` through a round-to-odd sum. The same bits, fewer instructions (its own shader cache key). Upstream measured GPU 30.4 -> 27.6 ms a frame on a 24 GB M5 Pro. `0` turns it off |
-| `WINMAC_WINE_ARM64` | off | `1`: run on native ARM64 macOS Wine 12 + `arm64ec-pc-windows-msvc` instead of Rosetta CrossOver Wine. Requires the ARM64 Wine build, standalone Metal Shader Converter, and ARM64EC SDK ([macos-arm64.md](macos-arm64.md)) |
-| `WINMAC_ARM64_TRANSLATOR` | `auto` (when `WINMAC_WINE_ARM64=1`) | Selects the default ARM64 Wine prefix when `WINEPREFIX` is unset: `crossarch` (`wineprefix-arm64-play-crossarch`), `fex` (`wineprefix-arm64-play`), or `auto` (prefers CrossArchitecture.framework when `libcrossarchitecture.dll` is installed) |
+| `SILICA_FIDELITYFX_METALFX` | `temporal` | `spatial`, `bilinear`, or `0` for the title's own upscaler |
+| `SILICA_METALFX_FG` | `1` | MetalFX frame generation; `0` off |
+| `SILICA_METALFX_FG_CLEAN` | `1` | Motion-vector clean-up for frame generation |
+| `SILICA_METALFX_PREMAKE` | `1` | Makes the MetalFX temporal scaler the last run used again at the start, on a thread of its own (its key: `metalfx-temporal.key` in the shader cache folder), so the world's first upscale takes it instead of making one. Making it held that frame 270-378 ms on a 16 GB M5; with it the world's first frame took 206 ms instead of 665 ms. `0` off |
+| `SILICA_METALFX_SYNC_INIT` | off | `1`: the temporal scaler compiles its upscaler as it is made (in the frame that first upscales). Off: MetalFX compiles it in the background and upscales the first few frames more simply meanwhile |
+| `SILICA_SLEEP_DIRECT` | on for native Metal | For sound that stutters while the CPU is busy. Wine yields before every `Sleep`, and on macOS a yield with every core busy can hold a thread back for a 10 ms scheduler quantum: the title's mixer paces its 5.33 ms blocks with `Sleep(2)`, which then took exactly 10 ms again and again. `1`: a timed `Sleep` of any of the title's threads waits without the yield, and `Sleep(0)` on its audio threads returns at once. `0`: Wine's own `Sleep`. `audio`: its audio threads only (the mixer's pacing thread is not one of them, so this was not enough). With 12 busy processes beside the game on an M5 Pro the mixer made 178 blocks a second on average (101.8 at worst) without it and 187.5 (186.0 at worst) with `1`. `SILICA_FRAME_WAITS=1` shows the sleeps: `asked` and `latest ... over` |
+| `SILICA_AUDIO_ECORES` | `1` | Audio threads on the efficiency cores (the Darwin background band; macOS refuses a QoS on Wine threads), so the frame threads keep the performance cores. `1`: the decoding workers (`apu-worker`, `dsp-worker`, `xma-decoder`); `all`: every audio thread, the mixer too; `0` off. Wins over `SILICA_AUDIO_PRIORITY` for those threads. One pair on a 24 GB M5 Pro (ARM64 Wine, uncapped, FG off): mean fps the same within noise, minimum 18.9 -> 21.9 fps, hitches 9 -> 2, sound clear. `all` is not measured: if sound crackles, go back to `1`. The log shows `SILICA_AUDIO_ECORES: audio thread on the efficiency cores` once per thread (`band` 0: set) |
+| `SILICA_METAL_RETINA` | `1` | Draws at the display's own pixels. `0` if you get a black window |
+| `SILICA_METAL_PRESENT_FILTER` | `nearest` | `linear` or `metalfx` scaling to the window |
+| `SILICA_METAL_FPS_OVERLAY` | on | `0` hides the counter; `SILICA_METAL_HUD_SCALE=1..6` sizes it. Row 1 shows CPU %, RAM footprint, and macOS thermal pressure `HEAT 0–4` (`0` nominal, `1` moderate, `2` heavy where GPU clocks may throttle, `3` trapping, `4` sleeping; transitions are logged as `silica_metal: thermal pressure level N (<name>)`) |
+| `SILICA_METAL_NO_APP_NAP` | `1` | Keeps macOS App Nap away from the game's process only |
+| `SILICA_F16_LEAN` | `1` | Shorter exact f16 roundings in the translator: nearest-even narrowing by an f32 addition, fused `v_fma_f16` through a round-to-odd sum. The same bits, fewer instructions (its own shader cache key). Upstream measured GPU 30.4 -> 27.6 ms a frame on a 24 GB M5 Pro. `0` turns it off |
+| `SILICA_WINE_ARM64` | off | `1`: run on native ARM64 macOS Wine 12 + `arm64ec-pc-windows-msvc` instead of Rosetta CrossOver Wine. Requires the ARM64 Wine build, standalone Metal Shader Converter, and ARM64EC SDK ([macos-arm64.md](macos-arm64.md)) |
+| `SILICA_ARM64_TRANSLATOR` | `auto` (when `SILICA_WINE_ARM64=1`) | Selects the default ARM64 Wine prefix when `WINEPREFIX` is unset: `crossarch` (`wineprefix-arm64-play-crossarch`), `fex` (`wineprefix-arm64-play`), or `auto` (prefers CrossArchitecture.framework when `libcrossarchitecture.dll` is installed) |
 
-**Textures packed in BCPack.** Many of the title's textures are stored in Microsoft's BCPack format. WinMac unpacks them with the format's constant tables, built in (`crates/winmac-formats/src/bcpack-tables.bin`). `WINMAC_BCPACK_TABLES=<file>` reads another copy of the tables instead (a macOS or `Z:\...` path); you should not need it.
+**Textures packed in BCPack.** Many of the title's textures are stored in Microsoft's BCPack format. Silica unpacks them with the format's constant tables, built in (`crates/silica-formats/src/bcpack-tables.bin`). `SILICA_BCPACK_TABLES=<file>` reads another copy of the tables instead (a macOS or `Z:\...` path); you should not need it.
 
-Shader cache: the first start, and the first start after an update that changes the translator, translates every shader again: 10 minutes or more at 1 to 15 fps, with things such as water missing until their shaders are done. Quit when the counter's `Shaders N left` reaches 0 and start again. `WINMAC_METAL_CACHE=<folder>` moves the cache; `WINMAC_METAL_NO_CACHE=1` bypasses it.
+Shader cache: the first start, and the first start after an update that changes the translator, translates every shader again: 10 minutes or more at 1 to 15 fps, with things such as water missing until their shaders are done. Quit when the counter's `Shaders N left` reaches 0 and start again. `SILICA_METAL_CACHE=<folder>` moves the cache; `SILICA_METAL_NO_CACHE=1` bypasses it.
 
-Compiled pipelines are kept in one archive per kind (`pipelines-compute.metallib`, `-render`, `-mesh`, `-mesh2` in the cache folder, `WINMAC_METAL_ARCHIVE_SPLIT`, on unless `0`). The single `pipelines.metallib` of before failed its first save at loading in every run (`expecting 'fragment' stage`), and every pipeline added before that save was then gone from it: each start found about 950 of 5,500 pipelines, none of the 1,468 compute ones, and compiled the rest again, among them a screen pass the world's first frame waited 2-9 s for. Split, a start finds about 4,380 (all compute ones); the render kind still fails that first save, so the render pipelines made while loading (about 420) are compiled again each start. `WINMAC_METAL_ARCHIVE_PROBE=1` (log only) looks each added pipeline up again at once, notes the first missed descriptors, and names the render pipeline a failed save names. The old `pipelines.metallib` is no longer read.
+Compiled pipelines are kept in one archive per kind (`pipelines-compute.metallib`, `-render`, `-mesh`, `-mesh2` in the cache folder, `SILICA_METAL_ARCHIVE_SPLIT`, on unless `0`). The single `pipelines.metallib` of before failed its first save at loading in every run (`expecting 'fragment' stage`), and every pipeline added before that save was then gone from it: each start found about 950 of 5,500 pipelines, none of the 1,468 compute ones, and compiled the rest again, among them a screen pass the world's first frame waited 2-9 s for. Split, a start finds about 4,380 (all compute ones); the render kind still fails that first save, so the render pipelines made while loading (about 420) are compiled again each start. `SILICA_METAL_ARCHIVE_PROBE=1` (log only) looks each added pipeline up again at once, notes the first missed descriptors, and names the render pipeline a failed save names. The old `pipelines.metallib` is no longer read.
 
 ---
 
@@ -205,7 +205,7 @@ Compiled pipelines are kept in one archive per kind (`pipelines-compute.metallib
 The F10 menu writes `settings.ini` beside the saves:
 
 ```
-<Wine prefix>/drive_c/users/crossover/AppData/Local/winmac/data/<title id>/settings.ini
+<Wine prefix>/drive_c/users/crossover/AppData/Local/silica/data/<title id>/settings.ini
 ```
 
 The default prefix is `target/wineprefix-play` (set `WINEPREFIX` to use another). You can edit the file by hand with the game closed. Example:
@@ -242,10 +242,10 @@ A value the option does not take is reported in the log and ignored. Environment
 |---|---|
 | Input stops right after an update, or the trackpad does nothing | Build the Metal bridge again (`sh tools/macos/metal-bridge.sh target/metal <mingw compiler>`). A bridge older than the program reads the wrong fields |
 | A crash some seconds into the start after an update | The same: rebuild the bridge |
-| Skin or other surfaces in one flat colour, `BCPack requests fail` in the log | The BCPack tables did not load: unset `WINMAC_BCPACK_TABLES`, or check the file it names (section 6) |
+| Skin or other surfaces in one flat colour, `BCPack requests fail` in the log | The BCPack tables did not load: unset `SILICA_BCPACK_TABLES`, or check the file it names (section 6) |
 | Very slow first minutes | Shaders are being translated; watch the counter's `Shaders N left` |
 | Shadow edges flicker at night | GI quality is low; set it to medium |
-| Black window | `WINMAC_METAL_RETINA=0` |
+| Black window | `SILICA_METAL_RETINA=0` |
 | Runs slow down after hours of play | App Nap or the wire limit: see [SLOW-RUNS.md](SLOW-RUNS.md) |
 | A pad is not seen | [macos.md](macos.md), game controllers |
 

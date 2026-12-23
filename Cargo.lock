@@ -602,6 +602,180 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "silica"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "memchr",
+ "mimalloc",
+ "silica-core",
+ "silica-game",
+ "silica-gpu",
+ "silica-hle",
+ "silica-loader",
+ "silica-pe",
+ "silica-shader",
+ "tracing",
+ "walkdir",
+]
+
+[[package]]
+name = "silica-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "silica-deflate"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "miniz_oxide",
+]
+
+[[package]]
+name = "silica-formats"
+version = "0.1.0"
+
+[[package]]
+name = "silica-game"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "miniz_oxide",
+ "silica-core",
+ "silica-formats",
+ "silica-loader",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+]
+
+[[package]]
+name = "silica-gpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "miniz_oxide",
+ "rayon",
+ "silica-formats",
+ "silica-gpu",
+ "silica-metal-proto",
+ "silica-pipeline",
+ "silica-shader",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
+name = "silica-hle"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide",
+ "opus-pure",
+ "silica-deflate",
+ "silica-formats",
+ "silica-game",
+ "silica-gpu",
+ "silica-loader",
+ "silica-opus",
+ "silica-pe",
+ "tempfile",
+ "tracing",
+ "windows",
+ "windows-core",
+ "windows-sys",
+]
+
+[[package]]
+name = "silica-loader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "iced-x86",
+ "silica-core",
+ "silica-pe",
+ "tempfile",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+]
+
+[[package]]
+name = "silica-metal-host"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "block2",
+ "dispatch2",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+ "silica-metal-proto",
+]
+
+[[package]]
+name = "silica-metal-proto"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
+name = "silica-opus"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "opus-pure",
+]
+
+[[package]]
+name = "silica-pe"
+version = "0.1.0"
+dependencies = [
+ "object",
+ "thiserror",
+]
+
+[[package]]
+name = "silica-pipeline"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "silica-core",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "silica-shader"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide",
+ "silica-metal-host",
+ "silica-metal-proto",
+ "thiserror",
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
 name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -931,180 +1105,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
 dependencies = [
  "windows-link",
-]
-
-[[package]]
-name = "winmac"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "memchr",
- "mimalloc",
- "tracing",
- "walkdir",
- "winmac-core",
- "winmac-game",
- "winmac-gpu",
- "winmac-hle",
- "winmac-loader",
- "winmac-pe",
- "winmac-shader",
-]
-
-[[package]]
-name = "winmac-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde",
- "tempfile",
- "thiserror",
- "toml",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "winmac-deflate"
-version = "0.1.0"
-dependencies = [
- "cc",
- "miniz_oxide",
-]
-
-[[package]]
-name = "winmac-formats"
-version = "0.1.0"
-
-[[package]]
-name = "winmac-game"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "miniz_oxide",
- "thiserror",
- "tracing",
- "windows-sys",
- "winmac-core",
- "winmac-formats",
- "winmac-loader",
-]
-
-[[package]]
-name = "winmac-gpu"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "miniz_oxide",
- "rayon",
- "tempfile",
- "tracing",
- "tracing-subscriber",
- "windows",
- "windows-sys",
- "winmac-formats",
- "winmac-gpu",
- "winmac-metal-proto",
- "winmac-pipeline",
- "winmac-shader",
-]
-
-[[package]]
-name = "winmac-hle"
-version = "0.1.0"
-dependencies = [
- "miniz_oxide",
- "opus-pure",
- "tempfile",
- "tracing",
- "windows",
- "windows-core",
- "windows-sys",
- "winmac-deflate",
- "winmac-formats",
- "winmac-game",
- "winmac-gpu",
- "winmac-loader",
- "winmac-opus",
- "winmac-pe",
-]
-
-[[package]]
-name = "winmac-loader"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "iced-x86",
- "tempfile",
- "thiserror",
- "tracing",
- "windows-sys",
- "winmac-core",
- "winmac-pe",
-]
-
-[[package]]
-name = "winmac-metal-host"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "block2",
- "dispatch2",
- "objc2",
- "objc2-foundation",
- "objc2-metal",
- "winmac-metal-proto",
-]
-
-[[package]]
-name = "winmac-metal-proto"
-version = "0.1.0"
-dependencies = [
- "windows",
- "windows-sys",
-]
-
-[[package]]
-name = "winmac-opus"
-version = "0.1.0"
-dependencies = [
- "cc",
- "opus-pure",
-]
-
-[[package]]
-name = "winmac-pe"
-version = "0.1.0"
-dependencies = [
- "object",
- "thiserror",
-]
-
-[[package]]
-name = "winmac-pipeline"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "tempfile",
- "tracing",
- "winmac-core",
-]
-
-[[package]]
-name = "winmac-shader"
-version = "0.1.0"
-dependencies = [
- "miniz_oxide",
- "thiserror",
- "windows",
- "windows-sys",
- "winmac-metal-host",
- "winmac-metal-proto",
 ]
 
 [[package]]

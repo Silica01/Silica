@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Per-program GPU time from a run log with WINMAC_METAL_GPU_TIMES=2 (the bridge's 5 s "by pipeline" lines),
+"""Per-program GPU time from a run log with SILICA_METAL_GPU_TIMES=2 (the bridge's 5 s "by pipeline" lines),
 over the last N windows: ms per 5 s window and per dispatch, for the programs named (hash prefixes).
     gputimes.py <log> [windows=24] [hash ...]"""
 import re
@@ -13,7 +13,7 @@ want = args or ['8bbcbda6', '776d835d', '940c2635', 'be6ce5d8', '922e1d0e']
 handles = {}
 for m in re.finditer(r'compute pipeline made handle=(0x[0-9a-f]+) shaders=\[compute ([0-9a-f]+)', log):
     handles[m.group(1)] = m.group(2)
-direct = set(re.findall(r'WINMAC_DIRECT_MSL: compute program fnv ([0-9a-f]+)', log))
+direct = set(re.findall(r'SILICA_DIRECT_MSL: compute program fnv ([0-9a-f]+)', log))
 fnv = dict(re.findall(r'compute pipeline (0x[0-9a-f]+) dxil \d+ bytes fnv ([0-9a-f]+)', log))
 rows = {}
 for m in re.finditer(r'by pipeline (0x[0-9a-f]+): ([\d.]+) ms \(exclusive [\d.]+\) in \d+ encoders .*?, (\d+) dispatches', log):

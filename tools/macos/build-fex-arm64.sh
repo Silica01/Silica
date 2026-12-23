@@ -2,13 +2,13 @@
 # Reproducibly builds the verified `hadron-plus-perf` FEX ARM64EC translator
 # (`libarm64ecfex.dll`) and native ARM64 macOS Unix helpers (`libarm64ecfex.so`,
 # `libwow64fex.so`) from clean upstream FEX + the 5 `hadron/` macOS patches +
-# 14 verified non-codegen `FEX-darwin` patches + WinMac's FEX patches.
+# 14 verified non-codegen `FEX-darwin` patches + Silica's FEX patches.
 #
 # Never touches `build/local/source`, `*.orig`, or `build/hadron-only`.
 set -eu
 
 ROOT="${0:A:h:h:h}"
-ALIAS="$HOME/Library/Caches/winmac-macos-arm64"
+ALIAS="$HOME/Library/Caches/silica-macos-arm64"
 mkdir -p "$ALIAS" "$ROOT/target"
 ln -sfn "$ROOT/target" "$ALIAS/target"
 
@@ -16,7 +16,7 @@ FEX_DARWIN="${FEX_DARWIN:-$ALIAS/target/fex-darwin-src}"
 OUT="$FEX_DARWIN/build/hadron-plus-perf"
 SRC="$OUT/source"
 FILTERED_DIR="$OUT/patches-filtered"
-LLVM_MINGW="${LLVM_MINGW:-${WINMAC_LLVM_MINGW:-$ALIAS/target/llvm-mingw}}"
+LLVM_MINGW="${LLVM_MINGW:-${SILICA_LLVM_MINGW:-$ALIAS/target/llvm-mingw}}"
 BREW="${BREW:-/opt/homebrew}"
 JOBS="$(sysctl -n hw.ncpu)"
 
@@ -70,7 +70,7 @@ if [[ ! -f $SRC/Source/Common/cpp-optparse/CMakeLists.txt ]]; then
         Source/Common/cpp-optparse
 fi
 
-# 3. Apply the 5 hadron/ + 14 verified non-codegen local/ patches + WinMac perf patch.
+# 3. Apply the 5 hadron/ + 14 verified non-codegen local/ patches + Silica perf patch.
 #    0041 and 0043 touch WOW64/Module.cpp context from skipped WOW64 patches, so
 #    strip Source/Windows/WOW64/ file diffs into $FILTERED_DIR first.
 mkdir -p "$FILTERED_DIR"

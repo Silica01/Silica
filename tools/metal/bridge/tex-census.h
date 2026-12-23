@@ -1,4 +1,4 @@
-// The private textures alive now, by shape (WINMAC_METAL_MEMLOG, which the launch scripts set): a line a minute with
+// The private textures alive now, by shape (SILICA_METAL_MEMLOG, which the launch scripts set): a line a minute with
 // the groups holding the most bytes and the groups that grew most since the last line. `say_memory`'s "by kind" line
 // has the heaps' sums; this one says what is in them, so a pool that only grows can be traced to what it holds.
 // A texture is counted when the bridge makes it and uncounted when Metal frees it (a note object tied to it).
@@ -8,11 +8,11 @@ static struct tex_census_group tex_census[TEX_CENSUS_MAX];
 static int tex_census_n;
 static os_unfair_lock tex_census_lock = OS_UNFAIR_LOCK_INIT;
 
-@interface WinmacTexNote : NSObject
+@interface SilicaTexNote : NSObject
 @property (nonatomic) int group;
 @property (nonatomic) long long bytes;
 @end
-@implementation WinmacTexNote
+@implementation SilicaTexNote
 - (void)dealloc
 {
     os_unfair_lock_lock(&tex_census_lock);
@@ -25,7 +25,7 @@ static os_unfair_lock tex_census_lock = OS_UNFAIR_LOCK_INIT;
 static int tex_census_on(void)
 {
     static int v = -1;
-    if (v < 0) v = getenv("WINMAC_METAL_MEMLOG") != NULL;
+    if (v < 0) v = getenv("SILICA_METAL_MEMLOG") != NULL;
     return v;
 }
 
@@ -37,7 +37,7 @@ static void tex_census_note(id<MTLTexture> t, int pooled)
     struct tex_census_group g = { (uint32_t)t.width, (uint32_t)t.height, (uint32_t)t.depth, (uint32_t)t.arrayLength, (uint32_t)t.mipmapLevelCount,
                                   (uint32_t)t.pixelFormat, (uint32_t)t.usage, (uint32_t)(pooled != 0), 0, 0, 0, 0 };
     long long bytes = (long long)t.allocatedSize;
-    WinmacTexNote *note = [WinmacTexNote new];
+    SilicaTexNote *note = [SilicaTexNote new];
     os_unfair_lock_lock(&tex_census_lock);
     int i = 0;
     for (; i < tex_census_n && i < TEX_CENSUS_MAX - 1; i++) if (memcmp(&tex_census[i], &g, 8 * sizeof(uint32_t)) == 0) break;
@@ -55,11 +55,11 @@ static void tex_census_note(id<MTLTexture> t, int pooled)
 static void tex_census_line(const char *what, const struct tex_census_group *g, int overflow)
 {
     if (overflow) {
-        fprintf(stderr, "winmac_metal: texture census %s: every shape past the table's %d: alive %lld (%+lld), %.1f MiB, made %lld\n",
+        fprintf(stderr, "silica_metal: texture census %s: every shape past the table's %d: alive %lld (%+lld), %.1f MiB, made %lld\n",
                 what, TEX_CENSUS_MAX - 1, g->count, g->count - g->last, g->bytes / 1048576.0, g->made);
         return;
     }
-    fprintf(stderr, "winmac_metal: texture census %s: %ux%u depth %u layers %u levels %u format %u usage 0x%x %s: alive %lld (%+lld), %.1f MiB, made %lld\n",
+    fprintf(stderr, "silica_metal: texture census %s: %ux%u depth %u layers %u levels %u format %u usage 0x%x %s: alive %lld (%+lld), %.1f MiB, made %lld\n",
             what, g->w, g->h, g->depth, g->layers, g->levels, g->format, g->usage,
             !g->pooled ? "own" : (g->usage & MTLTextureUsageRenderTarget) ? "rt heap" : "tex heap",
             g->count, g->count - g->last, g->bytes / 1048576.0, g->made);
@@ -86,10 +86,10 @@ static void tex_census_say(void)
         count[k] += copy[i].count;
         bytes[k] += copy[i].bytes;
     }
-    fprintf(stderr, "winmac_metal: texture census: %d shapes; tex heap %lld textures %.2f GiB, rt heap %lld textures %.2f GiB, own %lld textures %.2f GiB\n",
+    fprintf(stderr, "silica_metal: texture census: %d shapes; tex heap %lld textures %.2f GiB, rt heap %lld textures %.2f GiB, own %lld textures %.2f GiB\n",
             named, count[0], bytes[0] / 1073741824.0, count[1], bytes[1] / 1073741824.0, count[2], bytes[2] / 1073741824.0);
     if (named < n) {
-        fprintf(stderr, "winmac_metal: texture census: overflow %lld textures %.2f GiB across all pools\n",
+        fprintf(stderr, "silica_metal: texture census: overflow %lld textures %.2f GiB across all pools\n",
                 copy[named].count, copy[named].bytes / 1073741824.0);
     }
     // The eight groups with the most bytes, then the six that grew most since the last line.

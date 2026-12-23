@@ -1,10 +1,10 @@
-// What sahib453/WinMac's Metal 4 command path (mtl4-cmd-state.h, mtl4-cmd-submit.h, from its 9f4adbb) takes from
+// What the original project's Metal 4 command path (mtl4-cmd-state.h, mtl4-cmd-submit.h, from its 9f4adbb) takes from
 // its own bridge and this bridge does not have. Included right before those files.
 //
 // Copied from upstream's metal-bridge.sh: the argument binding cache, the indirect fence choice and the clamp sizing.
 // Stubbed: upstream's frame generation pass capture, projection and UI split (this bridge's frame generation works
 // from the temporal upscale alone), its frame pacing, its ambient depth cache and its GPU timestamps on the Metal 4
-// queue (WINMAC_METAL_GPU_TIMES stays a Metal 3 tool here).
+// queue (SILICA_METAL_GPU_TIMES stays a Metal 3 tool here).
 
 #ifndef K_RESOLVE
 #define K_RESOLVE 43    // upstream only: this bridge's library never sends it
@@ -17,14 +17,14 @@ static int ct_on(void);
 static int mtl4_fx_enabled(void); // mtl4-fx.h, after mtl4-cmd-state.h, which asks it first
 
 
-// --- Binding cache (upstream WINMAC_BIND_REUSE) ---
+// --- Binding cache (upstream SILICA_BIND_REUSE) ---
 
 static int bindings_enabled(void)
 {
     static dispatch_once_t once;
     static int enabled;
     dispatch_once(&once, ^{
-        const char *setting = getenv("WINMAC_BIND_REUSE");
+        const char *setting = getenv("SILICA_BIND_REUSE");
         enabled = setting && !strcmp(setting, "1");
     });
     return enabled;
@@ -71,13 +71,13 @@ static inline u64 clamp_bytes(const u64 *o, int mode)
 static inline void pace_residency(id<MTLResidencySet> set) { [set commit]; }
 static inline void commit_timed(id<MTLCommandBuffer> cb) { [cb commit]; }
 
-// --- GPU timestamps on the Metal 4 queue (WINMAC_METAL_GPU_TIMES=1..4, as on Metal 3) ---
+// --- GPU timestamps on the Metal 4 queue (SILICA_METAL_GPU_TIMES=1..4, as on Metal 3) ---
 
 static inline int gt_env_level(void)
 {
     static int level = -1;
     if (level < 0) {
-        const char *e = getenv("WINMAC_METAL_GPU_TIMES");
+        const char *e = getenv("SILICA_METAL_GPU_TIMES");
         level = e ? atoi(e) : 0;
         if (level < 0) level = 0;
     }

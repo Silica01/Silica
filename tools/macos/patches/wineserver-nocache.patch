@@ -2,8 +2,8 @@ wineserver: unbuffered files are opened with F_NOCACHE on macOS.
 
 Wine ignores FILE_NO_INTERMEDIATE_BUFFERING for ordinary reads, so a file
 opened with FILE_FLAG_NO_BUFFERING still fills the unified buffer cache.
-WinMac's storage emulation opens the title's streamed archives that way
-(WINMAC_DSTORAGE_NOCACHE=1) so that tens of GB read while driving do not
+Silica's storage emulation opens the title's streamed archives that way
+(SILICA_DSTORAGE_NOCACHE=1) so that tens of GB read while driving do not
 press on a 16 GB Mac's memory. Alignment is not enforced, as before.
 
 --- a/server/fd.c	2026-12-11 15:08:37

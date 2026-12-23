@@ -19,7 +19,7 @@ die() { print -P "%F{red}error:%f $*" >&2; exit 1; }
 
 seeded_rosetta_cache=0
 
-# Copy-on-write seed a fresh ARM64 prefix's WinMac cache from an existing
+# Copy-on-write seed a fresh ARM64 prefix's Silica cache from an existing
 # Rosetta prefix (target/wineprefix-play) so DXIL shaders/ and
 # early-pipelines.txt start warm without extra disk usage on APFS. On
 # already-populated ARM64 prefixes, never overwrite shaders/ or metal/, and
@@ -27,15 +27,15 @@ seeded_rosetta_cache=0
 seed_cache_from_rosetta() {
   local pfx="$1"
   local rosetta_pfx="${2:-$ROOT/target/wineprefix-play}"
-  [[ ${WINMAC_ARM64_SEED_CACHE:-1} != 0 ]] || return 0
+  [[ ${SILICA_ARM64_SEED_CACHE:-1} != 0 ]] || return 0
   [[ -d $rosetta_pfx/drive_c/users ]] || return 0
 
   local src="" cand=""
-  local preferred="$rosetta_pfx/drive_c/users/${USER}/AppData/Local/winmac/cache"
+  local preferred="$rosetta_pfx/drive_c/users/${USER}/AppData/Local/silica/cache"
   if [[ -d $preferred/shaders || -d $preferred/metal || -s $preferred/early-pipelines.txt ]]; then
     src="$preferred"
   else
-    for cand in "$rosetta_pfx"/drive_c/users/*/AppData/Local/winmac/cache(N/); do
+    for cand in "$rosetta_pfx"/drive_c/users/*/AppData/Local/silica/cache(N/); do
       [[ $cand == */Public/AppData/* ]] && continue
       if [[ -d $cand/shaders || -d $cand/metal || -s $cand/early-pipelines.txt ]]; then
         src="$cand"
@@ -53,7 +53,7 @@ seed_cache_from_rosetta() {
       break
     done
   fi
-  local dst="$dst_user/AppData/Local/winmac/cache"
+  local dst="$dst_user/AppData/Local/silica/cache"
 
   # Shader data, Metal archives and pipeline history can warm independently.
   # Only seed empty directories. Never copy the entire Rosetta cache.
@@ -91,7 +91,7 @@ seed_cache_from_rosetta() {
   fi
 }
 
-[[ ${WINMAC_SETUP_ARM64_SOURCE_ONLY:-0} != 1 ]] || return 0
+[[ ${SILICA_SETUP_ARM64_SOURCE_ONLY:-0} != 1 ]] || return 0
 
 # 1. Machine and OS checks.
 [[ $(uname -m) == arm64 ]] || die "this needs an Apple Silicon Mac (M1 or newer)"
@@ -102,7 +102,7 @@ fi
 xcode-select -p > /dev/null 2>&1 || die "Xcode Command Line Tools are missing. Install them with: xcode-select --install"
 command -v brew > /dev/null || die "Homebrew is missing. Install it from https://brew.sh and run tools/macos/setup-arm64.sh again"
 
-ALIAS="$HOME/Library/Caches/winmac-macos-arm64"
+ALIAS="$HOME/Library/Caches/silica-macos-arm64"
 mkdir -p "$ALIAS" "$ROOT/target"
 ln -sfn "$ROOT/target" "$ALIAS/target"
 WINE_DIR="$ALIAS/target/wine-arm64"
@@ -136,7 +136,7 @@ LLVM_MINGW_TAR="llvm-mingw-${LLVM_MINGW_VER}-ucrt-macos-universal.tar.xz"
 LLVM_MINGW_URL="https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VER}/${LLVM_MINGW_TAR}"
 LLVM_MINGW_SHA="cbf33e0d169989c45f250c01e22f6db85471def1c53474a9b408419de2f2e4fa"
 
-LLVM_MINGW="${WINMAC_LLVM_MINGW:-}"
+LLVM_MINGW="${SILICA_LLVM_MINGW:-}"
 if [[ -z $LLVM_MINGW ]]; then
   for cand in "$ROOT/target/llvm-mingw" "$ALIAS/target/llvm-mingw"; do
     [[ -x $cand/bin/arm64ec-w64-mingw32-clang ]] && { LLVM_MINGW="$cand"; break; }
@@ -164,15 +164,15 @@ if [[ -z $LLVM_MINGW || ! -x $LLVM_MINGW/bin/arm64ec-w64-mingw32-clang ]]; then
 else
   say "llvm-mingw already installed at $LLVM_MINGW"
 fi
-export LLVM_MINGW WINMAC_LLVM_MINGW="$LLVM_MINGW"
+export LLVM_MINGW SILICA_LLVM_MINGW="$LLVM_MINGW"
 
 # 4. Microsoft ARM64EC CRT + Windows 11 SDK import libraries.
 say "checking Microsoft ARM64EC SDK import libraries"
 "$ROOT/tools/macos/fetch-arm64ec-sdk.sh"
 
 # 5. Standalone Apple Metal Shader Converter (arm64/universal), or local CrossOver Preview's fat copy.
-MSC_LIB="${WINMAC_MSC_LIB:-/usr/local/lib/libmetalirconverter.dylib}"
-if [[ -z ${WINMAC_MSC_LIB:-} ]] && { [[ ! -f $MSC_LIB ]] || ! file -bL "$MSC_LIB" 2>/dev/null | head -n 1 | grep -q 'arm64'; }; then
+MSC_LIB="${SILICA_MSC_LIB:-/usr/local/lib/libmetalirconverter.dylib}"
+if [[ -z ${SILICA_MSC_LIB:-} ]] && { [[ ! -f $MSC_LIB ]] || ! file -bL "$MSC_LIB" 2>/dev/null | head -n 1 | grep -q 'arm64'; }; then
   for cx_app in "/Applications/CrossOver Preview.app" "$HOME/Applications/CrossOver Preview.app"; do
     cx_msc="$cx_app/Contents/SharedSupport/CrossOver/lib/apple_gptk/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
     if [[ -f $cx_msc ]] && file -bL "$cx_msc" 2>/dev/null | head -n 1 | grep -q 'arm64'; then
@@ -202,7 +202,7 @@ say "Metal Shader Converter (arm64) ready at $MSC_LIB"
 # 6. Build and sign native ARM64 Wine 12 + FEX (using a drop-in signed wine.app loader if
 # available, else auto-detecting your Apple Development identity & provisioning profile).
 WINE_APP="$WINE_DIR/lib/wine/aarch64-unix/wine.app"
-if [[ ${WINMAC_REBUILD_WINE:-0} != 1 && -x $WINE_DIR/bin/wine && -x $WINE_APP/Contents/MacOS/wine ]] &&
+if [[ ${SILICA_REBUILD_WINE:-0} != 1 && -x $WINE_DIR/bin/wine && -x $WINE_APP/Contents/MacOS/wine ]] &&
    codesign --verify --deep "$WINE_APP" > /dev/null 2>&1 &&
    WINEDEBUG=-all "$WINE_APP/Contents/MacOS/wine" --version > /dev/null 2>&1; then
   say "native ARM64 Wine 12 already built and signed at $WINE_DIR"
@@ -210,8 +210,8 @@ else
   # 6a. Check for a drop-in pre-signed/notarized wine.app loader (no Apple Developer account needed).
   signed_loader="${WINE_SIGNED_LOADER:-}"
   if [[ -z $signed_loader ]]; then
-    if [[ -d "$HOME/.config/winmac-macos/wine.app" ]]; then
-      signed_loader="$HOME/.config/winmac-macos/wine.app"
+    if [[ -d "$HOME/.config/silica-macos/wine.app" ]]; then
+      signed_loader="$HOME/.config/silica-macos/wine.app"
     else
       loader_zips=("$HOME"/Downloads/wine-arm64-loader*.zip(Nom))
       if (( ${#loader_zips} )); then
@@ -229,9 +229,9 @@ else
   fi
 
   # No loader of the user's own: fetch the signed one (tools/macos/fetch-arm64-loader.sh), so that nobody
-  # has to sign anything. WINMAC_ARM64_LOADER_FETCH=0, or a profile given
+  # has to sign anything. SILICA_ARM64_LOADER_FETCH=0, or a profile given
   # in WINE_PROVISIONING_PROFILE, skips this and goes on to self-signing.
-  if [[ -z $signed_loader && -z ${WINE_PROVISIONING_PROFILE:-} && ${WINMAC_ARM64_LOADER_FETCH:-1} != 0 ]]; then
+  if [[ -z $signed_loader && -z ${WINE_PROVISIONING_PROFILE:-} && ${SILICA_ARM64_LOADER_FETCH:-1} != 0 ]]; then
     say "fetching a signed ARM64 Wine loader"
     if fetched="$(bash "$ROOT/tools/macos/fetch-arm64-loader.sh")"; then
       signed_loader="${fetched##*$'\n'}"
@@ -292,7 +292,7 @@ if explicit_prof:
     cands.append(explicit_prof)
 else:
     for pat in (
-        os.path.expanduser("~/.config/winmac-macos/*.provisionprofile"),
+        os.path.expanduser("~/.config/silica-macos/*.provisionprofile"),
         os.path.expanduser("~/Downloads/*.provisionprofile"),
         os.path.expanduser("~/Library/MobileDevice/Provisioning Profiles/*.provisionprofile"),
         os.path.expanduser("~/Library/Developer/Xcode/UserData/Provisioning Profiles/*.provisionprofile"),
@@ -346,9 +346,9 @@ PY
     match_info="$(match_profile)"
 
     # 6c. No usable profile: let Xcode make one with the paid team signed in to it
-    # (tools/macos/provision-arm64-loader.sh; App ID com.winmac.wine.<team id>), then
-    # look again. Only with WINMAC_AUTO_PROVISION=1 (it registers an App ID and this Mac on the team); a profile given explicitly is never replaced.
-    if [[ $match_info != OK$'\t'* && -z ${WINE_PROVISIONING_PROFILE:-} && ${WINMAC_AUTO_PROVISION:-0} == 1 ]] &&
+    # (tools/macos/provision-arm64-loader.sh; App ID com.silica.wine.<team id>), then
+    # look again. Only with SILICA_AUTO_PROVISION=1 (it registers an App ID and this Mac on the team); a profile given explicitly is never replaced.
+    if [[ $match_info != OK$'\t'* && -z ${WINE_PROVISIONING_PROFILE:-} && ${SILICA_AUTO_PROVISION:-0} == 1 ]] &&
        "$ROOT/tools/macos/provision-arm64-loader.sh"; then
       match_info="$(match_profile)"
     fi
@@ -386,7 +386,7 @@ PY
         esac
         print
         print -P "  %F{cyan}Option 1 (no Apple Developer account needed):%f Drop-in pre-signed/notarized wine.app"
-        print "    Place a notarized ARM64 wine.app at ~/.config/winmac-macos/wine.app (or wine-arm64-loader.zip in ~/Downloads),"
+        print "    Place a notarized ARM64 wine.app at ~/.config/silica-macos/wine.app (or wine-arm64-loader.zip in ~/Downloads),"
         print "    or re-run with:  WINE_SIGNED_LOADER=/path/to/wine.app tools/macos/setup-arm64.sh"
         print
         print -P "  %F{cyan}Option 2 (self-sign with your own Apple Developer account):%f"
@@ -396,10 +396,10 @@ PY
         print "    1. In Xcode -> Settings -> Accounts -> Manage Certificates, ensure an 'Apple Development' cert is installed"
         print "    2. Open https://developer.apple.com/account/resources/devices/list -> '+' -> register this Mac:"
         print "         Provisioning UDID: ${UDID:-<run: system_profiler SPHardwareDataType | grep 'Provisioning UDID'>}"
-        print "    3. Open Identifiers -> '+' -> App IDs -> App -> enter an Explicit Bundle ID (e.g. com.yourname.winmac.wine)"
+        print "    3. Open Identifiers -> '+' -> App IDs -> App -> enter an Explicit Bundle ID (e.g. com.yourname.silica.wine)"
         print "       and tick 'Cross-Architecture Support' under Additional Capabilities -> Continue -> Register"
         print "    4. Open Profiles -> '+' -> macOS App Development -> pick that App ID, your Apple Development cert, and this Mac"
-        print "    5. Download the .provisionprofile into ~/Downloads (or ~/.config/winmac-macos/) and run tools/macos/setup-arm64.sh again"
+        print "    5. Download the .provisionprofile into ~/Downloads (or ~/.config/silica-macos/) and run tools/macos/setup-arm64.sh again"
         exit 1
         ;;
     esac
@@ -479,7 +479,7 @@ fi
 configure_prefix() {
   local pfx="$1" emulator="$2"
   WINEDEBUG=-all "$WINE_APP/Contents/MacOS/wine" --version > /dev/null 2>&1 \
-    || die "native ARM64 wine.app failed to start (macOS AMFI rejects mismatched signing cert/provisioning profile; re-run with WINMAC_REBUILD_WINE=1)"
+    || die "native ARM64 wine.app failed to start (macOS AMFI rejects mismatched signing cert/provisioning profile; re-run with SILICA_REBUILD_WINE=1)"
   mkdir -p "$pfx"
   local wine_env=(
     WINEPREFIX="$pfx"
@@ -508,46 +508,46 @@ else
   warn "FEX is ready now. To upgrade to Apple CrossArchitecture.framework later, download Game Porting Toolkit 4.0 beta 4+ from https://developer.apple.com/download/all/?q=game%20porting%20toolkit into ~/Downloads and re-run tools/macos/setup-arm64.sh."
 fi
 
-# 9. Build native ARM64 Metal bridge and verify arm64ec winmac.exe starts under ARM64 Wine.
-bridge_dll="$ROOT/target/metal-arm64/aarch64-windows/winmac_metal.dll"
-bridge_so="$ROOT/target/metal-arm64/aarch64-unix/winmac_metal.so"
+# 9. Build native ARM64 Metal bridge and verify arm64ec silica.exe starts under ARM64 Wine.
+bridge_dll="$ROOT/target/metal-arm64/aarch64-windows/silica_metal.dll"
+bridge_so="$ROOT/target/metal-arm64/aarch64-unix/silica_metal.so"
 if [[ ! -f $bridge_dll || ! -f $bridge_so || tools/macos/metal-bridge.sh -nt $bridge_so || tools/metal/bridge/arm64-wine.h -nt $bridge_so ]]; then
   say "building the native ARM64 Metal bridge"
-  WINMAC_BRIDGE_ARCH=arm64 sh tools/macos/metal-bridge.sh "$ROOT/target/metal-arm64" "$LLVM_MINGW/bin/arm64ec-w64-mingw32-clang" \
+  SILICA_BRIDGE_ARCH=arm64 sh tools/macos/metal-bridge.sh "$ROOT/target/metal-arm64" "$LLVM_MINGW/bin/arm64ec-w64-mingw32-clang" \
     || die "the ARM64 Metal bridge failed to build"
 else
   say "native ARM64 Metal bridge already up to date"
 fi
 fsr_noted="$(cat "$ROOT/target/metal-fsr4/fsr4-root" 2>/dev/null || true)"
-fsr_root="${WINMAC_FSR4_ROOT:-${fsr_noted:-$HOME/Library/Application Support/fsr4-native-macos}}"
-fsr_arm64_dll="$ROOT/target/metal-arm64-fsr4/aarch64-windows/winmac_metal.dll"
+fsr_root="${SILICA_FSR4_ROOT:-${fsr_noted:-$HOME/Library/Application Support/fsr4-native-macos}}"
+fsr_arm64_dll="$ROOT/target/metal-arm64-fsr4/aarch64-windows/silica_metal.dll"
 if [[ -d $fsr_root/src && -d $fsr_root/build/fsr412_native_1080 ]] &&
    [[ ! -f $fsr_arm64_dll || tools/macos/metal-bridge.sh -nt $fsr_arm64_dll || tools/macos/fsr4/build.sh -nt $fsr_arm64_dll ]]; then
   say "building the native ARM64 FSR 4 Metal bridge"
-  WINMAC_BRIDGE_ARCH=arm64 WINMAC_FSR4_ROOT="$fsr_root" WINMAC_BUILD_FSR4=1 \
+  SILICA_BRIDGE_ARCH=arm64 SILICA_FSR4_ROOT="$fsr_root" SILICA_BUILD_FSR4=1 \
     sh tools/macos/metal-bridge.sh "$ROOT/target/metal-arm64-fsr4" "$LLVM_MINGW/bin/arm64ec-w64-mingw32-clang" \
     && printf '%s\n' "$fsr_root" > "$ROOT/target/metal-arm64-fsr4/fsr4-root" \
     || warn "the ARM64 FSR 4 bridge failed to build; MetalFX temporal upscales until sh tools/macos/fsr4/install.sh succeeds"
 fi
 
-say "building and smoke-testing WinMac (arm64ec-pc-windows-msvc)"
-[[ -f winmac.toml ]] || cp winmac.example.toml winmac.toml
-version_out=$(WINMAC_WINE_ARM64=1 WINMAC_GPU=metal WINMAC_MSC_LIB="$MSC_LIB" WINMAC_LLVM_MINGW="$LLVM_MINGW" tools/macos/winmac.sh --version) || {
+say "building and smoke-testing Silica (arm64ec-pc-windows-msvc)"
+[[ -f silica.toml ]] || cp silica.example.toml silica.toml
+version_out=$(SILICA_WINE_ARM64=1 SILICA_GPU=metal SILICA_MSC_LIB="$MSC_LIB" SILICA_LLVM_MINGW="$LLVM_MINGW" tools/macos/silica.sh --version) || {
   [[ -n "$version_out" ]] && print -r -- "$version_out" >&2
-  die "WinMac failed to build or start under native ARM64 Wine. Run: WINMAC_WINE_ARM64=1 WINMAC_GPU=metal tools/macos/winmac.sh --version"
+  die "Silica failed to build or start under native ARM64 Wine. Run: SILICA_WINE_ARM64=1 SILICA_GPU=metal tools/macos/silica.sh --version"
 }
 
 print
 print -P "%F{green}ARM64 setup finished.%f ($version_out)"
 if (( has_crossarch )); then
-  print "Translator: Apple CrossArchitecture.framework (set WINMAC_ARM64_TRANSLATOR=fex to use FEX instead)."
+  print "Translator: Apple CrossArchitecture.framework (set SILICA_ARM64_TRANSLATOR=fex to use FEX instead)."
 else
   print "Translator: FEX-darwin (drop GPTK 4.0 beta 4+ .dmg in ~/Downloads and re-run setup-arm64.sh for CrossArchitecture)."
 fi
 print "Start the title on Native ARM64 Wine + Native Metal with:"
-print "  WINMAC_WINE_ARM64=1 tools/macos/repro-native.sh \"/path/to/<the game's executable>.exe\""
+print "  SILICA_WINE_ARM64=1 tools/macos/repro-native.sh \"/path/to/<the game's executable>.exe\""
 if (( seeded_rosetta_cache )); then
-  print "Tip: run 'WINMAC_WINE_ARM64=1 tools/macos/winmac.sh prebuild' (or System -> Prepare recent pipelines in WinMac.app) to pre-compile ARM64 Metal pipeline archives from the seeded Rosetta list."
+  print "Tip: run 'SILICA_WINE_ARM64=1 tools/macos/silica.sh prebuild' (or System -> Prepare recent pipelines in Silica.app) to pre-compile ARM64 Metal pipeline archives from the seeded Rosetta list."
 elif [[ -d $ROOT/target/wineprefix-play ]]; then
-  print "Tip: to share caches live between Rosetta and ARM64, set WINMAC_CACHE_DIR to a folder outside this checkout and point both at the same universal WINMAC_MSC_LIB (see docs/macos-arm64.md)."
+  print "Tip: to share caches live between Rosetta and ARM64, set SILICA_CACHE_DIR to a folder outside this checkout and point both at the same universal SILICA_MSC_LIB (see docs/macos-arm64.md)."
 fi

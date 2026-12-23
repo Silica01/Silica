@@ -1,10 +1,10 @@
-winemac: export macdrv_functions Metal-view table for WinMac's Metal bridge.
+winemac: export macdrv_functions Metal-view table for Silica's Metal bridge.
 
 Exposes the 10-entry macdrv_functions table (init_display_devices,
 get_win_data, release_win_data, get_cocoa_window, create_metal_device,
 release_metal_device, view_create_metal_view, view_get_metal_layer,
 view_release_metal_view, on_main_thread) on both arm64 and x86_64 macOS so
-winmac_metal.so can attach a CAMetalLayer to a Wine HWND without CrossOver.
+silica_metal.so can attach a CAMetalLayer to a Wine HWND without CrossOver.
 
 Like Wine, this patch is under the LGPL 2.1 or later.
 --- a/dlls/winemac.drv/Makefile.in
@@ -21,7 +21,7 @@ Like Wine, this patch is under the LGPL 2.1 or later.
 +++ b/dlls/winemac.drv/metal_bridge.c
 @@ -0,0 +1,121 @@
 +/*
-+ * Mac graphics driver Metal-view hooks for WinMac's Metal bridge
++ * Mac graphics driver Metal-view hooks for Silica's Metal bridge
 + *
 + * This library is free software; you can redistribute it and/or
 + * modify it under the terms of the GNU Lesser General Public
@@ -43,20 +43,20 @@ Like Wine, this patch is under the LGPL 2.1 or later.
 +
 +extern void OnMainThread(dispatch_block_t block);
 +
-+struct winmac_macdrv_win_data
++struct silica_macdrv_win_data
 +{
 +    HWND hwnd;                    /* offset 0 */
 +    void *cocoa_window;           /* offset 8 */
 +    void *cocoa_view;             /* offset 16 */
-+    void *client_cocoa_view;      /* offset 24 (read by winmac_metal.so) */
++    void *client_cocoa_view;      /* offset 24 (read by silica_metal.so) */
 +    struct macdrv_win_data *orig; /* offset 32 */
 +};
 +
 +struct macdrv_functions_t
 +{
 +    void (*macdrv_init_display_devices)(BOOL);
-+    struct winmac_macdrv_win_data *(*get_win_data)(HWND hwnd);
-+    void (*release_win_data)(struct winmac_macdrv_win_data *data);
++    struct silica_macdrv_win_data *(*get_win_data)(HWND hwnd);
++    void (*release_win_data)(struct silica_macdrv_win_data *data);
 +    void *(*macdrv_get_cocoa_window)(HWND hwnd, BOOL require_on_screen);
 +    void *(*macdrv_create_metal_device)(void);
 +    void (*macdrv_release_metal_device)(void *d);
@@ -71,12 +71,12 @@ Like Wine, this patch is under the LGPL 2.1 or later.
 +    TRACE("%d - no-op\n", p1);
 +}
 +
-+static struct winmac_macdrv_win_data *my_get_win_data(HWND hwnd)
++static struct silica_macdrv_win_data *my_get_win_data(HWND hwnd)
 +{
 +    struct client_surface *client_surface;
 +    struct macdrv_client_surface *surface;
 +    struct macdrv_win_data *data;
-+    struct winmac_macdrv_win_data *out;
++    struct silica_macdrv_win_data *out;
 +
 +    client_surface = macdrv_CreateClientSurface(hwnd, 0, FALSE);
 +    if (!client_surface) return NULL;
@@ -102,14 +102,14 @@ Like Wine, this patch is under the LGPL 2.1 or later.
 +    out->client_cocoa_view = surface->cocoa_view;
 +    /* Detach from data->client_view so macdrv_surface_flush() does not hide our
 +     * Metal view on GDI WM_ERASEBKGND/WM_PAINT flushes (e.g. entering fullscreen),
-+     * since winmac_metal.so presents directly to CAMetalLayer without calling
++     * since silica_metal.so presents directly to CAMetalLayer without calling
 +     * client_surface_present(). */
 +    data->client_view = NULL;
 +    out->orig = data;
 +    return out;
 +}
 +
-+static void my_release_win_data(struct winmac_macdrv_win_data *data)
++static void my_release_win_data(struct silica_macdrv_win_data *data)
 +{
 +    if (!data) return;
 +    release_win_data(data->orig);

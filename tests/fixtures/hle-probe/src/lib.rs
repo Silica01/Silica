@@ -1,5 +1,5 @@
 //! A stand-in for a title, written by us. It imports from DLLs that do not
-//! exist on a PC, which is exactly the situation winmac-loader handles.
+//! exist on a PC, which is exactly the situation silica-loader handles.
 //! Loaded normally, this DLL would fail with "module not found".
 
 use std::ffi::c_void;
@@ -12,13 +12,13 @@ unsafe extern "system" {
     fn XGameRuntimeInitialize() -> i32;
 }
 
-#[link(name = "winmac-probe-missing", kind = "raw-dylib")]
+#[link(name = "silica-probe-missing", kind = "raw-dylib")]
 unsafe extern "system" {
-    fn WinMacProbeNotImplemented(x: u64) -> u64;
+    fn SilicaProbeNotImplemented(x: u64) -> u64;
 }
 
 // A DLL the "title" ships; the test supplies a renamed copy of version.dll.
-#[link(name = "winmac-probe-title", kind = "raw-dylib")]
+#[link(name = "silica-probe-title", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetFileVersionInfoSizeW(path: *const u16, handle: *mut u32) -> u32;
 }
@@ -26,14 +26,14 @@ unsafe extern "system" {
 // Delay-loaded (see build.rs): bound through the delay-load table.
 #[cfg_attr(
     any(target_env = "msvc", target_abi = "llvm"),
-    link(name = "winmac-probe-delayed", kind = "raw-dylib")
+    link(name = "silica-probe-delayed", kind = "raw-dylib")
 )]
 #[cfg_attr(
     all(target_env = "gnu", not(target_abi = "llvm")),
     link(name = "probe_delayed", kind = "static")
 )]
 unsafe extern "system" {
-    fn WinMacProbeDelayed() -> u32;
+    fn SilicaProbeDelayed() -> u32;
 }
 
 #[link(name = "kernel32")]
@@ -74,13 +74,13 @@ pub extern "system" fn probe_title() -> u32 {
 /// A delay-loaded console API.
 #[unsafe(no_mangle)]
 pub extern "system" fn probe_delayed() -> u32 {
-    unsafe { WinMacProbeDelayed() }
+    unsafe { SilicaProbeDelayed() }
 }
 
 /// Nobody implements this one: it must land in an unimplemented-import stub.
 #[unsafe(no_mangle)]
 pub extern "system" fn probe_missing() -> u64 {
-    unsafe { WinMacProbeNotImplemented(42) }
+    unsafe { SilicaProbeNotImplemented(42) }
 }
 
 static TLS_THREAD_STARTS: AtomicU32 = AtomicU32::new(0);

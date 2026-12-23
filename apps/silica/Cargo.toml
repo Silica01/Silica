@@ -1,0 +1,43 @@
+[package]
+name = "silica"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+silica-core.workspace = true
+silica-pe.workspace = true
+silica-loader.workspace = true
+silica-hle.workspace = true
+silica-gpu.workspace = true
+silica-shader = { workspace = true, features = ["host"] }
+silica-game.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+tracing.workspace = true
+mimalloc = { workspace = true, optional = true }
+
+[features]
+# Rust's heap in mimalloc in place of Wine's Windows heap (SILICA_MIMALLOC=0 builds without).
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "silica-core/diagnostics",
+    "silica-hle/diagnostics",
+    "silica-loader/diagnostics",
+    "silica-shader/diagnostics",
+]
+# mac: the counting allocator alone (silica_gpu::heap_count): the Rust heap's
+# bytes, size classes and largest call sites in the log every 30 s.
+heap-count = []
+
+[lints]
+workspace = true

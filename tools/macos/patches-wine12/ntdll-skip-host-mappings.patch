@@ -10,7 +10,7 @@ Like Wine, this patch is under the LGPL 2.1 or later.
              step == 0)
              break;
 +#ifdef __APPLE__
-+        /* winmac-macos: memory the host mapped outside Wine (Metal's, for
++        /* silica-macos: memory the host mapped outside Wine (Metal's, for
 +         * one) looks free to Wine, which stepped through it one granule at a
 +         * time. Skip past the mapping that is in the way. */
 +        {

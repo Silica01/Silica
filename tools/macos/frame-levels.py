@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Counts flashes in a run's log from the game's own frames (WINMAC_METAL_FRAME_LEVELS=1):
+"""Counts flashes in a run's log from the game's own frames (SILICA_METAL_FRAME_LEVELS=1):
     tools/macos/frame-levels.py <log> [<from unix s> <to unix s>] [-v]
 Per frame the bridge logs the mean grey level and the pixels at 250+ (a lamp's bloom) of the presented picture. Each is
 held against the median of the 31 frames around it:

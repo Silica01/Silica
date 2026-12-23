@@ -13,17 +13,17 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
-winmac-core = { path = "crates/winmac-core" }
-winmac-pe = { path = "crates/winmac-pe" }
-winmac-loader = { path = "crates/winmac-loader" }
-winmac-hle = { path = "crates/winmac-hle" }
-winmac-gpu = { path = "crates/winmac-gpu" }
-winmac-shader = { path = "crates/winmac-shader" }
-winmac-formats = { path = "crates/winmac-formats" }
-winmac-pipeline = { path = "crates/winmac-pipeline" }
-winmac-game = { path = "crates/winmac-game" }
-winmac-deflate = { path = "crates/winmac-deflate" }
-winmac-opus = { path = "crates/winmac-opus" }
+silica-core = { path = "crates/silica-core" }
+silica-pe = { path = "crates/silica-pe" }
+silica-loader = { path = "crates/silica-loader" }
+silica-hle = { path = "crates/silica-hle" }
+silica-gpu = { path = "crates/silica-gpu" }
+silica-shader = { path = "crates/silica-shader" }
+silica-formats = { path = "crates/silica-formats" }
+silica-pipeline = { path = "crates/silica-pipeline" }
+silica-game = { path = "crates/silica-game" }
+silica-deflate = { path = "crates/silica-deflate" }
+silica-opus = { path = "crates/silica-opus" }
 
 # External crates
 anyhow = "1.0.104"
@@ -47,7 +47,7 @@ tempfile = "3.27.0"
 rayon = "1.12"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
-# The winmac binary's global allocator (MIT; Microsoft's mimalloc, built from C source with
+# The silica binary's global allocator (MIT; Microsoft's mimalloc, built from C source with
 # the target's C compiler, no malloc override), as vodka uses.
 mimalloc = { version = "0.1.52", default-features = false }
 
@@ -66,14 +66,14 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Across crates: every title call enters `winmac-hle` and crosses into
-# `winmac-gpu`, and without this nothing is inlined over that line (vodka
+# Across crates: every title call enters `silica-hle` and crosses into
+# `silica-gpu`, and without this nothing is inlined over that line (vodka
 # builds the same way).
 lto = "fat"
 codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p winmac --features diagnostics`),
+# feature (`cargo build --profile diag -p silica --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"

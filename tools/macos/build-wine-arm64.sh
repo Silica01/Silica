@@ -33,7 +33,7 @@ validate_signed_loader() {
     local src="$1" app=""
     [[ -e $src ]] || { echo "WINE_SIGNED_LOADER not found: $src" >&2; return 1; }
     if [[ -f $src && $src == *.zip ]]; then
-        LOADER_TMP="$(mktemp -d /tmp/winmac-wine-loader.XXXXXX)"
+        LOADER_TMP="$(mktemp -d /tmp/silica-wine-loader.XXXXXX)"
         ditto -x -k "$src" "$LOADER_TMP" || { echo "could not extract $src" >&2; return 1; }
         app="$(find "$LOADER_TMP" -maxdepth 3 -name 'wine.app' -type d | head -1 || true)"
         [[ -n $app ]] || { echo "no wine.app found inside $src" >&2; return 1; }
@@ -78,7 +78,7 @@ if not has_true("com.apple.developer.cross-architecture-support"):
     print(f"wine.app is missing com.apple.developer.cross-architecture-support entitlement: {app}", file=sys.stderr)
     sys.exit(1)
 if hardened and not has_true("com.apple.security.cs.disable-library-validation"):
-    print(f"hardened-runtime wine.app must include com.apple.security.cs.disable-library-validation so it can load local ntdll.so and winmac_metal.so: {app}", file=sys.stderr)
+    print(f"hardened-runtime wine.app must include com.apple.security.cs.disable-library-validation so it can load local ntdll.so and silica_metal.so: {app}", file=sys.stderr)
     sys.exit(1)
 if hardened:
     if not (has_true("com.apple.security.cs.allow-jit") or has_true("com.apple.security.cs.disable-executable-page-protection")):
@@ -153,7 +153,7 @@ if not any(s in prof_sha1s for s in sha1s):
 PY
 fi
 
-ALIAS="$HOME/Library/Caches/winmac-macos-arm64"
+ALIAS="$HOME/Library/Caches/silica-macos-arm64"
 mkdir -p "$ALIAS" "$ROOT/target"
 ln -sfn "$ROOT/target" "$ALIAS/target"
 
@@ -162,7 +162,7 @@ OBJ="$ALIAS/target/wine-arm64-build"
 PREFIX="$ALIAS/target/wine-arm64"
 WINE_ARM64_REF="${WINE_ARM64_REF:-wine-12.0-rc1}"
 WINE_ARM64_REPO="${WINE_ARM64_REPO:-https://gitlab.winehq.org/wine/wine.git}"
-LLVM_MINGW="${LLVM_MINGW:-${WINMAC_LLVM_MINGW:-$ALIAS/target/llvm-mingw}}"
+LLVM_MINGW="${LLVM_MINGW:-${SILICA_LLVM_MINGW:-$ALIAS/target/llvm-mingw}}"
 FEX_OUT="$ALIAS/target/fex-darwin-src/build/hadron-plus-perf"
 BREW="${BREW:-/opt/homebrew}"
 JOBS="$(sysctl -n hw.ncpu)"
@@ -187,13 +187,13 @@ fi
 if (( ${#PATCHES} )); then
     PATCHES_SHA="$(cat "${PATCHES[@]}" | shasum -a 256 | awk '{print $1}')"
     LAST_PATCH="${PATCHES[-1]}"
-    if [[ -f $SRC/.winmac-patches-sha && $(<"$SRC/.winmac-patches-sha") == "$PATCHES_SHA" ]]; then
+    if [[ -f $SRC/.silica-patches-sha && $(<"$SRC/.silica-patches-sha") == "$PATCHES_SHA" ]]; then
         :
-    elif [[ ! -f $SRC/.winmac-patches-sha ]] &&
+    elif [[ ! -f $SRC/.silica-patches-sha ]] &&
          patch -d "$SRC" -p1 -R -f -s --dry-run < "$LAST_PATCH" > /dev/null 2>&1; then
-        print -r -- "$PATCHES_SHA" > "$SRC/.winmac-patches-sha"
+        print -r -- "$PATCHES_SHA" > "$SRC/.silica-patches-sha"
     else
-        if [[ -f $SRC/.winmac-patches-sha && -d $SRC/.git ]]; then
+        if [[ -f $SRC/.silica-patches-sha && -d $SRC/.git ]]; then
             echo "patch set changed; resetting $SRC before re-applying"
             git -C "$SRC" reset --hard -q
             git -C "$SRC" clean -fdq
@@ -207,7 +207,7 @@ if (( ${#PATCHES} )); then
             echo "applying ${p:t}"
             patch -d "$SRC" -p1 -f -s < "$p"
         done
-        print -r -- "$PATCHES_SHA" > "$SRC/.winmac-patches-sha"
+        print -r -- "$PATCHES_SHA" > "$SRC/.silica-patches-sha"
     fi
 fi
 
