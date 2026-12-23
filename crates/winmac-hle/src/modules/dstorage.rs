@@ -1874,7 +1874,49 @@ fn writable_protection(protect: u32) -> bool {
         && matches!(base, PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
 }
 
+/// `WINMAC_DSTORAGE_FAST_CHECK`: `1` asks the kernel whether a destination is writable (`winmac_gpu::memory_writable`)
+/// and Wine only when it says no or does not know; `verify` asks both and counts where they differ; unset or `0`
+/// Wine alone. Ten workers asking Wine for every request wait for each other and for all of the title's memory calls
+/// (23 Dec: most of the workers' waits in two samples of a hitch).
+fn fast_check() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("WINMAC_DSTORAGE_FAST_CHECK").unwrap_or_default().trim() {
+        "" | "0" => 0,
+        "verify" => 2,
+        _ => 1,
+    })
+}
+
 fn destination_state(at: usize, len: usize) -> Destination {
+    static FAST: AtomicU64 = AtomicU64::new(0);
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    static DIFFER: AtomicU64 = AtomicU64::new(0);
+    let mode = fast_check();
+    if mode == 0 {
+        return queried_state(at, len);
+    }
+    let known = winmac_gpu::memory_writable(at, len) == Some(true);
+    if known {
+        FAST.fetch_add(1, Ordering::Relaxed);
+    }
+    let state = if known && mode == 1 { Destination::Writable } else { queried_state(at, len) };
+    if known && !matches!(state, Destination::Writable) {
+        DIFFER.fetch_add(1, Ordering::Relaxed);
+    }
+    let asked = ASKED.fetch_add(1, Ordering::Relaxed) + 1;
+    if asked >= 1024 && asked.is_power_of_two() {
+        tracing::info!(
+            asked,
+            without_wine = FAST.load(Ordering::Relaxed),
+            differ = DIFFER.load(Ordering::Relaxed),
+            "dstorage: destination checks (WINMAC_DSTORAGE_FAST_CHECK)"
+        );
+    }
+    state
+}
+
+/// [`destination_state`] as Wine has it.
+fn queried_state(at: usize, len: usize) -> Destination {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let end = at.saturating_add(len.max(1));
     let (mut cursor, mut closed) = (at, Vec::new());
@@ -2066,6 +2108,82 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    /// `len` bytes of fresh committed memory of Wine's.
+    fn committed(len: usize) -> usize {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        // SAFETY: a fresh allocation.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        at
+    }
+
+    /// The kernel's answer never says writable where Wine says otherwise. Needs the bridge (`WINMAC_METAL_DLL`).
+    #[test]
+    fn the_kernel_knows_a_writable_destination() {
+        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, MEM_RELEASE, PAGE_READONLY, VirtualFree, VirtualProtect};
+        let at = committed(16 * PAGE);
+        let Some(fresh) = winmac_gpu::memory_writable(at, 16 * PAGE) else {
+            assert!(std::env::var_os("WINMAC_METAL_DLL").is_none(), "the bridge gave no answer for Wine's memory");
+            println!("no bridge: skipped");
+            return;
+        };
+        assert!(fresh);
+        let known = |at, len| winmac_gpu::memory_writable(at, len);
+        let mut old = 0;
+        // SAFETY: our own allocation, changed and freed here.
+        unsafe {
+            assert_ne!(VirtualProtect((at + 4 * PAGE) as *const c_void, PAGE, PAGE_READONLY, &mut old), 0);
+            assert_eq!(known(at, 4 * PAGE), Some(true));
+            assert_eq!(known(at, 4 * PAGE + 1), Some(false), "one byte into the read-only page");
+            assert_eq!(known(at + 4 * PAGE, 8), Some(false));
+            assert_eq!(known(at + 5 * PAGE, 11 * PAGE), Some(true));
+            assert!(matches!(destination_state(at + 3 * PAGE, 3 * PAGE), Destination::ReadOnly(r) if r[0].0 == at + 4 * PAGE));
+            assert_ne!(VirtualFree((at + 8 * PAGE) as *mut c_void, PAGE, MEM_DECOMMIT), 0);
+            assert_ne!(known(at + 8 * PAGE, 8), Some(true), "decommitted");
+            assert!(matches!(destination_state(at + 7 * PAGE, 2 * PAGE), Destination::Missing));
+            assert_ne!(VirtualFree(at as *mut c_void, 0, MEM_RELEASE), 0);
+            assert_ne!(known(at, 8), Some(true), "freed");
+        }
+    }
+
+    /// The time of a check by ten threads at once, of small destinations at the start of a 4 GiB block, as Wine
+    /// answers and as the kernel does. `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn checks_side_by_side() {
+        const BLOCK: usize = 4 << 30;
+        let at = committed(BLOCK);
+        for (name, ask) in [
+            ("wine", (|at, len| matches!(queried_state(at, len), Destination::Writable)) as fn(usize, usize) -> bool),
+            ("kernel", |at, len| winmac_gpu::memory_writable(at, len) == Some(true)),
+        ] {
+            for threads in [1usize, 10] {
+                let (mut all, started) = (Vec::new(), Instant::now());
+                std::thread::scope(|s| {
+                    let hands: Vec<_> = (0..threads)
+                        .map(|t| {
+                            s.spawn(move || {
+                                (0..400usize)
+                                    .map(|i| {
+                                        let begun = Instant::now();
+                                        assert!(ask(at + (t * 400 + i) * PAGE, 48 << 10));
+                                        begun.elapsed()
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    hands.into_iter().for_each(|h| all.extend(h.join().unwrap()));
+                });
+                let wall = started.elapsed();
+                all.sort();
+                println!("{name:6} {threads:2} threads: median {:?}, 99 % {:?}, longest {:?}, all {wall:?}", all[all.len() / 2], all[all.len() * 99 / 100], all[all.len() - 1]);
+            }
+        }
+        // SAFETY: our own allocation.
+        unsafe { windows_sys::Win32::System::Memory::VirtualFree(at as *mut c_void, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+    }
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.

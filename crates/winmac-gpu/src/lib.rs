@@ -517,6 +517,11 @@ pub fn efficiency_thread_qos() -> (bool, i32, i64, i64) {
     metal::bridge::efficiency_thread_qos()
 }
 
+/// Whether `[at, at + len)` is mapped and writable, without Wine's memory lock; `None`: Wine must be asked.
+pub fn memory_writable(at: usize, len: usize) -> Option<bool> {
+    metal::bridge::memory_writable(at, len)
+}
+
 /// `WINMAC_BACKGROUND_ECORES=1`: the calling background worker at utility QoS (efficiency cores first).
 pub fn background_thread_qos() -> bool {
     metal::bridge::background_thread_qos()

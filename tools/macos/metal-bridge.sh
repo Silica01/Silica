@@ -122,7 +122,7 @@ typedef uint64_t u64;
 static void mtl4_slow_note(const char *where, u64 commit_ns, double ks, double ke, double gs, double ge);
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 34
+#define ABI 35
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -10811,6 +10811,36 @@ static NTSTATUS vm_detach(void *p)
     return 0;
 }
 
+// 28: whether `[at, at + len)` can be written, as the kernel has it, asked without Wine's process-wide memory lock
+// (VirtualQuery holds it while it walks to the end of the region). `answer` 1: every page is mapped and writable;
+// 0: some page is not; 2: mapped by something else than Wine (`tag`, a VM_MEMORY_* of a framework or malloc), so
+// Wine must be asked: an address the title gave back may be the host's by now.
+struct memory_writable_args { u64 at, len, answer, tag; };
+static NTSTATUS memory_writable(void *p)
+{
+    struct memory_writable_args *a = p;
+    mach_vm_address_t cur = (mach_vm_address_t)a->at, end = cur + (mach_vm_address_t)(a->len ? a->len : 1);
+    a->answer = 0;
+    a->tag = 0;
+    natural_t depth = 0;
+    while (cur < end) {
+        mach_vm_address_t start = cur;
+        mach_vm_size_t size = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (mach_vm_region_recurse(mach_task_self(), &start, &size, &depth, (vm_region_recurse_info_t)&info, &count) != KERN_SUCCESS)
+            return 0;
+        if (start > cur || size == 0) return 0; // a hole
+        if (info.is_submap) { depth++; continue; }
+        if (!(info.protection & VM_PROT_WRITE)) return 0;
+        if (info.user_tag != 0) { a->answer = 2; a->tag = info.user_tag; return 0; }
+        cur = start + size;
+        depth = 0;
+    }
+    a->answer = 1;
+    return 0;
+}
+
 // 26: the Mac's memory counters (hw.memsize, kern.memorystatus_level, vm.compressor_bytes_used, vm.swapusage).
 struct host_memory_args { u64 ok, total, level, has_compressor, compressor, has_swap, swap; };
 static NTSTATUS host_memory(void *p)
@@ -10842,7 +10872,7 @@ static NTSTATUS host_memory(void *p)
 
 // The native host's side of the entries (WINMAC_METAL_HOST=1): each entry's
 // argument struct, copied to the host's call page and back.
-#define ENTRIES 28
+#define ENTRIES 29
 static const u64 entry_arg_bytes[ENTRIES] = {
     sizeof(struct init_args), 0, sizeof(struct layer_args), sizeof(struct present_args), sizeof(struct wrap_args),
     sizeof(struct release_args), sizeof(struct pipeline_args), sizeof(struct submit_args), sizeof(struct wait_args),
@@ -10851,7 +10881,8 @@ static const u64 entry_arg_bytes[ENTRIES] = {
     sizeof(struct buffer_view_args), sizeof(struct new_buffer_args), sizeof(struct resident_args),
     sizeof(struct panel_args), sizeof(struct thread_qos_args), sizeof(struct memory_args), sizeof(struct placed_args),
     sizeof(struct structure_args), sizeof(struct poll_mouse_args), sizeof(struct vm_remap_args),
-    sizeof(struct vm_detach_args), sizeof(struct host_memory_args), sizeof(struct wm_dualsense)};
+    sizeof(struct vm_detach_args), sizeof(struct host_memory_args), sizeof(struct wm_dualsense),
+    sizeof(struct memory_writable_args)};
 
 // Runs `entry` in the host on a copy of its arguments and copies them back.
 // `in` (moved) is a memory entry the host maps for the call, `in_size` bytes,
@@ -11387,6 +11418,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
 #else
     wm_dualsense_call,
 #endif
+    memory_writable,
 };
 _Static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ENTRIES, "one name per entry");
 
