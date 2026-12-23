@@ -525,6 +525,7 @@ struct ControlBar: View {
     @ObservedObject var settings: LauncherSettings
     @ObservedObject var runner: GameRunner
     @ObservedObject var setup: SetupRunner
+    @ObservedObject var updater: Updater
     @Binding var workshop: Bool
     @Binding var setupShown: Bool
 
@@ -580,7 +581,7 @@ struct ControlBar: View {
                 BarItem(name: tr("Technik", "Advanced", "Avancé"), value: settings.metal4 ? "Metal 4" : "Metal 3",
                         note: settings.gpuTimes ? tr("Messlauf an", "measuring run on", "mesure activée") : tr("Schalter und Läufe", "switches and runs", "options et parties"), active: workshop) { setupShown = false; workshop.toggle() }
                     .padding(.trailing, 14)
-                StartButton(title: startTitle, running: runner.running || setup.running || setupBlocked, hasGame: !settings.gameFolder.isEmpty || !setup.state.ready) {
+                StartButton(title: startTitle, running: runner.running || setup.running || setupBlocked || updater.state == .updating, hasGame: !settings.gameFolder.isEmpty || !setup.state.ready) {
                     guard setup.state.ready else {
                         workshop = false
                         if setupShown { setup.start() } else { setupShown = true }
@@ -655,6 +656,7 @@ struct Workshop: View {
     @ObservedObject var settings: LauncherSettings
     @ObservedObject var runner: GameRunner
     @Binding var shown: Bool
+    @ObservedObject var updater: Updater
     let openSetup: () -> Void
     @Local private var logs: [URL] = []
 
@@ -673,10 +675,13 @@ struct Workshop: View {
                               detail: tr("Schreibt alle 5 Sekunden die Zeiten pro Shader und Durchgang ins Log.", "Writes the times per shader and pass to the log every 5 seconds.", "Écrit toutes les 5 secondes dans le journal les temps par shader et par passe."), on: $settings.gpuTimes)
                 }
                 .disabled(runner.running)
-                HStack(spacing: 22) {
-                    LinkButton(title: tr("Einrichtung", "Setup", "Installation"), action: openSetup)
-                    LinkButton(title: tr("Silica-Ordner zeigen", "Show Silica folder", "Afficher le dossier Silica")) { NSWorkspace.shared.activateFileViewerSelecting([repoRoot]) }
-                    LinkButton(title: tr("Startskript zeigen", "Show start script", "Afficher le script")) { NSWorkspace.shared.activateFileViewerSelecting([startScript]) }
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 22) {
+                        LinkButton(title: tr("Einrichtung", "Setup", "Installation"), action: openSetup)
+                        LinkButton(title: tr("Silica-Ordner zeigen", "Show Silica folder", "Afficher le dossier Silica")) { NSWorkspace.shared.activateFileViewerSelecting([repoRoot]) }
+                        LinkButton(title: tr("Startskript zeigen", "Show start script", "Afficher le script")) { NSWorkspace.shared.activateFileViewerSelecting([startScript]) }
+                    }
+                    UpdateLink(updater: updater, blocked: runner.running)
                 }
             }
             .frame(width: 470, alignment: .leading)
@@ -776,15 +781,17 @@ struct LauncherView: View {
     @StateObject private var settings = LauncherSettings()
     @StateObject private var runner: GameRunner
     @StateObject private var setup: SetupRunner
+    @StateObject private var updater: Updater
     @Local private var workshop: Bool
     @Local private var setupShown: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(runner: GameRunner? = nil, setup: SetupRunner? = nil, workshop: Bool = false) {
+    init(runner: GameRunner? = nil, setup: SetupRunner? = nil, updater: Updater? = nil, workshop: Bool = false) {
         let setup = setup ?? SetupRunner()
         _setup = StateObject(wrappedValue: setup)
         _setupShown = Local(initialValue: !setup.state.ready && !workshop)
         _runner = StateObject(wrappedValue: runner ?? GameRunner())
+        _updater = StateObject(wrappedValue: updater ?? Updater())
         _workshop = Local(initialValue: workshop)
     }
 
@@ -793,21 +800,26 @@ struct LauncherView: View {
             Theme.ink
             ArtView().frame(width: Theme.width, height: Theme.artHeight).clipped()
                 .overlay(alignment: .topTrailing) {
-                    LanguagePicker(language: $settings.language).padding(.top, 36).padding(.trailing, 28)
+                    HStack(spacing: 12) {
+                        UpdateButton(updater: updater, blocked: runner.running || setup.running)
+                        LanguagePicker(language: $settings.language)
+                    }
+                    .padding(.top, 36).padding(.trailing, 28)
                 }
             if workshop {
-                Workshop(settings: settings, runner: runner, shown: $workshop) { workshop = false; setupShown = true }
+                Workshop(settings: settings, runner: runner, shown: $workshop, updater: updater) { workshop = false; setupShown = true }
                     .transition(reduceMotion ? .opacity : .move(edge: .bottom))
             }
             if setupShown {
                 SetupPage(settings: settings, setup: setup, shown: $setupShown)
                     .transition(reduceMotion ? .opacity : .move(edge: .bottom))
             }
-            ControlBar(settings: settings, runner: runner, setup: setup, workshop: $workshop, setupShown: $setupShown)
+            ControlBar(settings: settings, runner: runner, setup: setup, updater: updater, workshop: $workshop, setupShown: $setupShown)
                 .frame(maxHeight: .infinity, alignment: .bottom)
         }
         .animation(.easeOut(duration: 0.28), value: workshop)
         .animation(.easeOut(duration: 0.28), value: setupShown)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await updater.check() } }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in setup.stop() }
         .ignoresSafeArea()
         .frame(width: Theme.width, height: Theme.height)

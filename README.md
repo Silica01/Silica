@@ -35,7 +35,7 @@ Open the Terminal, paste this line and press Return:
 curl -fsSL https://raw.githubusercontent.com/Silica01/Silica/main/install.sh | zsh
 ```
 
-It downloads Silica to `~/Silica`, builds the launcher into `~/Applications` and opens it. The launcher's setup page shows what is still missing (two free downloads from Apple need your own sign-in), builds everything with one click and lets you choose your game folder. It needs about 20 GB of free space, and building takes a while. The same line brings Silica up to date later.
+It downloads Silica to `~/Silica`, builds the launcher into `~/Applications` and opens it. The launcher's setup page shows what is still missing (two free downloads from Apple need your own sign-in), builds everything with one click and lets you choose your game folder. It needs about 20 GB of free space, and building takes a while. When there is a newer version, the launcher shows an update button; the same line works for that too.
 
 On macOS 15 or 26, or without the launcher, use the steps below.
 

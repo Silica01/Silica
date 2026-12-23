@@ -11,7 +11,7 @@ let package = Package(
             name: "SilicaLauncher",
             path: ".",
             exclude: ["build.sh", "Artwork.swift"],
-            sources: ["GameLauncher.swift", "Setup.swift"]
+            sources: ["GameLauncher.swift", "Setup.swift", "Update.swift"]
         )
     ],
     swiftLanguageModes: [.v5]

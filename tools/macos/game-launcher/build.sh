@@ -7,9 +7,11 @@ root="$(cd "$src/../../.." && pwd)"   # the checkout the app starts
 dest="${1:-$HOME/Desktop}"
 app="$dest/Silica Launcher.app"
 work="$src/../../../target/game-launcher"
+# What the update button compares with the repository.
+commit="$(git -C "$root" rev-parse HEAD 2>/dev/null || true)"
 mkdir -p "$work" "$app/Contents/MacOS" "$app/Contents/Resources"
 export CLANG_MODULE_CACHE_PATH="$work/cache"
-swiftc -target arm64-apple-macosx15.0 -O -parse-as-library "$src/GameLauncher.swift" "$src/Setup.swift" -o "$work/SilicaLauncher"
+swiftc -target arm64-apple-macosx15.0 -O -parse-as-library "$src/GameLauncher.swift" "$src/Setup.swift" "$src/Update.swift" -o "$work/SilicaLauncher"
 mv -f "$work/SilicaLauncher" "$app/Contents/MacOS/SilicaLauncher"
 # The background and the icon are drawn here by Artwork.swift. SILICA_LAUNCHER_ICON=<png> picks another icon.
 swiftc -target arm64-apple-macosx15.0 -O "$src/Artwork.swift" -o "$work/artwork"
@@ -36,6 +38,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>SilicaRoot</key><string>$root</string>
+    <key>SilicaCommit</key><string>$commit</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
 </dict>
 </plist>
