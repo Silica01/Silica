@@ -251,6 +251,7 @@ fn shown(opt: &Opt, pick: Pick) -> String {
         Some(i) => look::capital(opt.def.choices[i].text),
         None => match (opt.def.target.layer_default(), opt.title) {
             (Some("launcher's"), _) => "Launcher's choice".to_owned(),
+            (None, _) if let Some(v) = opt.start => format!("Launcher's choice ({})", opt.number(v)),
             (Some("The title's"), _) | (None, None) => "Game's own".to_owned(),
             (Some(ours), _) => format!("Default ({ours})"),
             (None, Some(v)) => format!("Game's own ({})", opt.number(v)),

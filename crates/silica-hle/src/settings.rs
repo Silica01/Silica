@@ -57,6 +57,9 @@ struct Opt {
     /// The environment's value, when a variable fixes the option: its text
     /// and the number.
     env: Option<(String, f64)>,
+    /// The launcher's value while the file leaves the option at default;
+    /// unlike `env` the menu can change it ([`start`]).
+    start: Option<f64>,
 }
 
 impl Opt {
@@ -66,6 +69,7 @@ impl Opt {
             .as_ref()
             .map(|e| e.1)
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
+            .or(self.start)
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -86,6 +90,7 @@ impl Opt {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
+            None if let Some(v) = self.start => format!("launcher ({})", self.number(v)),
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
@@ -162,6 +167,20 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .iter()
         .position(|c| (c.value - n).abs() < 1e-4)
         .map(Some)
+}
+
+/// `SILICA_DRAW_SCALE_START` (the start script's, from the Mac's memory):
+/// where "Object detail distance" stands until the file or the menu gives it
+/// a value. `SILICA_DRAW_SCALE` fixes it instead.
+fn start(s: &Setting) -> Option<f64> {
+    if s.key != "lod_scale" {
+        return None;
+    }
+    start_value(&std::env::var("SILICA_DRAW_SCALE_START").ok()?)
+}
+
+fn start_value(text: &str) -> Option<f64> {
+    text.trim().parse::<f64>().ok().filter(|v| (0.2..=4.0).contains(v))
 }
 
 /// The environment's value for `s`, if a variable fixes it.
@@ -374,6 +393,7 @@ pub fn load(path: PathBuf, drawn: bool) {
             queued: None,
             title: None,
             env: env(def),
+            start: start(def),
         })
         .collect();
     for line in file.strays() {
@@ -421,8 +441,13 @@ pub fn load(path: PathBuf, drawn: bool) {
                 .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
         })
         .collect();
+    let started: Vec<String> = opts
+        .iter()
+        .filter(|o| o.env.is_none() && o.wanted.is_none())
+        .filter_map(|o| o.start.map(|v| format!("{}={}", o.def.key, o.number(v))))
+        .collect();
     println!(
-        "settings       {}: {}{}",
+        "settings       {}: {}{}{}",
         path.display(),
         if set.is_empty() {
             "every option at default (the title's own values)".to_owned()
@@ -438,6 +463,11 @@ pub fn load(path: PathBuf, drawn: bool) {
             String::new()
         } else {
             format!("; fixed by the environment: {}", fixed.join(", "))
+        },
+        if started.is_empty() {
+            String::new()
+        } else {
+            format!("; the launcher's until changed in the menu: {}", started.join(", "))
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
@@ -750,7 +780,7 @@ pub unsafe fn asking(manager: usize) {
         };
         o.running = pick;
         if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.start).or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
@@ -792,7 +822,7 @@ fn thread() -> String {
 /// Every option as a new file has it, with nothing hooked.
 #[cfg(test)]
 fn blank_state() -> State {
-    let blank = |def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None };
+    let blank = |def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None, start: None };
     State {
         path: PathBuf::new(),
         file: file::File::parse(""),
@@ -809,7 +839,27 @@ fn blank_state() -> State {
 mod tests {
     use std::sync::atomic::{AtomicU8, Ordering};
 
-    use super::{lod_hold, lod_say};
+    use super::{blank_state, lod_hold, lod_say, start_value};
+
+    /// The launcher's start value holds until the option is given one, and
+    /// a variable that fixes the option wins over both.
+    #[test]
+    fn a_start_value_gives_way_to_the_file_and_to_the_environment() {
+        assert_eq!(start_value(" 0.7 "), Some(0.7));
+        for bad in ["", "far", "0", "9", "NaN"] {
+            assert_eq!(start_value(bad), None, "{bad}");
+        }
+        let mut s = blank_state();
+        let o = s.opts.iter_mut().find(|o| o.def.key == "lod_scale").expect("the option");
+        assert_eq!(o.written(), None);
+        o.start = Some(0.7);
+        assert_eq!(o.written(), Some(0.7));
+        assert_eq!(o.text(None), "launcher (0.7)");
+        o.running = o.def.choices.iter().position(|c| c.value == 1.5);
+        assert_eq!(o.written(), Some(1.5));
+        o.env = Some(("1".to_owned(), 1.0));
+        assert_eq!(o.written(), Some(1.0));
+    }
 
     /// The hold writes only when the title's value
     /// differs from what was asked for: an equal value and a run with

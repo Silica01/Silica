@@ -177,6 +177,7 @@ If memory is tight or textures turn to coloured noise:
 
 | Variable | Default | Effect |
 |---|---|---|
+| `SILICA_DRAW_SCALE_START` | `0.7` below 32 GB, else unset | Where "Object detail distance" in the F10 menu starts: lower shows far things later and saves GPU time and memory. The menu and `settings.ini` win over it. `SILICA_DRAW_SCALE` (0.2 to 1.5) fixes the value for a run instead, and the menu then cannot change it |
 | `SILICA_FIDELITYFX_METALFX` | `temporal` | `spatial`, `bilinear`, or `0` for the title's own upscaler |
 | `SILICA_METALFX_FG` | `1` | MetalFX frame generation; `0` off |
 | `SILICA_METALFX_FG_CLEAN` | `1` | Motion-vector clean-up for frame generation |

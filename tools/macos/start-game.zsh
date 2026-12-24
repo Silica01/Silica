@@ -286,14 +286,16 @@ export SILICA_METAL_SHADOW_REFRESH=${SILICA_METAL_SHADOW_REFRESH:-shown}
 export SILICA_METAL_BUFFER_CACHE=${SILICA_METAL_BUFFER_CACHE:-1}
 # Streamed mip levels kept for the next look: 320 MiB in place of 128 (less texture pop-in, up to 192 MB more memory).
 [ "$SILICA_SET" = 32gb ] || export SILICA_KEPT_MIPS_MB=${SILICA_KEPT_MIPS_MB:-160}   # the 32gb set has its own
-# World detail drawn to 0.7 of the title's distance: far things appear later. Wins over "Object detail distance" in
-# the F10 menu; empty (SILICA_DRAW_SCALE=) leaves it to the menu.
-# 17 Dec: briefly off for compute rays, back to 0.7 with the stand-in lighting.
 # 22 Dec: colour targets without pixel-format views, so the M5 compresses them losslessly (picture unchanged). It learns
 # which targets the title views in another format: the first run of 5 minutes or more only watches, later ones save.
 # In-game gain not measured yet, so off; the launcher app has a switch for it. 1 turns it on.
 export SILICA_METAL_TEX_COMPRESS=${SILICA_METAL_TEX_COMPRESS:-0}
-export SILICA_DRAW_SCALE=${SILICA_DRAW_SCALE-0.7}
+# Below 32 GB, world detail starts at 0.7 of the title's distance (far things appear later); from 32 GB on it is the
+# title's own. "Object detail distance" in the F10 menu changes it on every Mac. SILICA_DRAW_SCALE=<0.2 to 1.5> fixes it
+# for one run, and the menu then cannot.
+if [ "$(sysctl -n hw.memsize)" -lt 34359738368 ]; then
+    export SILICA_DRAW_SCALE_START=${SILICA_DRAW_SCALE_START-0.7}
+fi
 # A submission that has been encoded for 2 ms is committed up to the next pass or barrier and goes on in a new command
 # buffer, so the GPU starts while the rest is encoded (13 Dec Metal System Trace: ~2/3 of the GPU's idle time was
 # waiting for the encoding of the big submissions). One off/on pair standing (runs 2123, 2129): 23.3 -> 24.3 fps,
