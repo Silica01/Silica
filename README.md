@@ -41,6 +41,8 @@ On macOS 15 or 26, or without the launcher, use the steps below.
 
 **Tried it?** [Tell us how it runs or what went wrong](https://github.com/Silica01/Silica/issues/new/choose). The forms ask for your Mac, the settings and the log.
 
+**Questions, or want to share your results?** Join the [Silica server on Discord](https://discord.gg/vgKuZRHGtu).
+
 ---
 
 ## Requirements
