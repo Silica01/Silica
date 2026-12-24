@@ -723,22 +723,31 @@ impl Metal {
             crate::live::answered(slot, args.value, args.ok != 0);
         }
         for change in crate::overlay::mac::changes(size.0 as u32, size.1 as u32) {
+            use crate::overlay::mac::Shown;
+            let place = PanelArgs { slot: change.place, place: change.place, ..Default::default() };
             let mut args = match &change.picture {
-                Some((width, height, pixels, inset)) => PanelArgs {
+                Some(Shown::Pixels { width, height, pixels, inset }) => PanelArgs {
                     op: 0,
-                    slot: change.place,
                     width: u64::from(*width),
                     height: u64::from(*height),
                     pitch: u64::from(*width) * 4,
                     pixels: pixels.as_ptr() as u64,
-                    place: change.place,
                     inset: u64::from(*inset),
-                    ..Default::default()
+                    ..place
                 },
-                None => PanelArgs { op: 1, slot: change.place, ..Default::default() },
+                Some(Shown::Commands { width, height, canvas, scale }) => PanelArgs {
+                    op: 3,
+                    width: u64::from(*width),
+                    height: u64::from(*height),
+                    pitch: canvas.commands().len() as u64,
+                    pixels: canvas.commands().as_ptr() as u64,
+                    value: (f64::from(*scale) * 65536.0) as u64,
+                    ..place
+                },
+                None => PanelArgs { op: 1, ..place },
             };
-            // SAFETY: the entry's struct; the pixels live until the call
-            // returns, and the bridge copies them into its texture.
+            // SAFETY: the entry's struct; the pixels or commands live until the
+            // call returns, and the bridge keeps a texture of its own.
             unsafe { self.bridge.call(Call::Panel, &mut args) };
         }
     }

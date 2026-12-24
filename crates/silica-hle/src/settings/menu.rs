@@ -3,7 +3,7 @@
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
 //! gives the buttons held at each of its polls). While it is open, and
 //! until everything is let go after it closes, the title is given no pad
-//! or keyboard input. Drawn by `silica_gpu::overlay`.
+//! or keyboard input. `super::look` draws it, over `silica_gpu::overlay`.
 //!
 //! mac: a pad's View and Menu buttons together toggle it too
 //! (`crate::modules::gameinput`).
@@ -11,9 +11,10 @@
 use std::time::{Duration, Instant};
 
 use silica_game::settings::{Page, When};
-use silica_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
+use silica_gpu::overlay;
 
-use super::{Pick, QUEUED, State, file, save, state};
+use super::look::{self, Detail, Line, VISIBLE, View};
+use super::{Opt, Pick, QUEUED, State, save, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -30,17 +31,6 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
-
-const COLUMNS: u16 = 76;
-/// Options shown at once; the list scrolls past them.
-const VISIBLE: usize = 14;
-const LABEL_AT: u16 = 2;
-const VALUE_AT: u16 = 34;
-const WHEN_AT: u16 = 60;
-/// Rows of the selected option's description.
-const ABOUT_ROWS: usize = 2;
-/// Rows of when its change takes effect.
-const EFFECT_ROWS: usize = 2;
 
 #[derive(Default)]
 pub(super) struct Menu {
@@ -66,7 +56,7 @@ pub(super) struct Menu {
 // two were left at 2, and paging to the third page panicked on the input thread, which stopped all input (9 Dec 2026).
 const PAGES: [Page; 4] = [Page::Picture, Page::Controls, Page::DualSense, Page::Untested];
 
-/// A page's name in the menu's title row.
+/// A page's name on its tab.
 fn page_name(page: Page) -> &'static str {
     match page {
         Page::Picture => "Picture",
@@ -74,26 +64,6 @@ fn page_name(page: Page) -> &'static str {
         Page::DualSense => "DualSense",
         Page::Untested => "Untested",
     }
-}
-
-/// The title row's tabs: each page's name, the one shown in brackets, from `column` on.
-fn tabs(page: usize) -> Vec<(u16, String, bool)> {
-    let texts: Vec<(String, bool)> = PAGES
-        .iter()
-        .enumerate()
-        .map(|(i, p)| if i == page { (format!("[{}]", page_name(*p)), true) } else { (format!(" {} ", page_name(*p)), false) })
-        .collect();
-    // Right-aligned in the panel; each tab takes its text and 2 columns.
-    let width: u16 = texts.iter().map(|(t, _)| t.len() as u16 + 2).sum();
-    let mut column = COLUMNS.saturating_sub(width).max(12);
-    texts
-        .into_iter()
-        .map(|(text, on)| {
-            let at = column;
-            column += text.len() as u16 + 2;
-            (at, text, on)
-        })
-        .collect()
 }
 
 /// The options of page `page`, by index into the state's.
@@ -275,171 +245,89 @@ fn change(s: &mut State, o: usize, to: Pick) {
     );
 }
 
-/// Words of `text` in lines of at most `width` characters.
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines = vec![String::new()];
-    for word in text.split_whitespace() {
-        let line = lines.last_mut().expect("one line at least");
-        if !line.is_empty() && line.len() + 1 + word.len() > width {
-            lines.push(word.to_owned());
-        } else {
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            line.push_str(word);
-        }
-    }
-    lines
-}
-
-fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
-    Span {
-        column,
-        text: text.into(),
-        tone,
+/// `pick` of `opt` as the menu says it: left at default, whose value it is.
+fn shown(opt: &Opt, pick: Pick) -> String {
+    match pick {
+        Some(i) => look::capital(opt.def.choices[i].text),
+        None => match (opt.def.target.layer_default(), opt.title) {
+            (Some("launcher's"), _) => "Launcher's choice".to_owned(),
+            (Some("The title's"), _) | (None, None) => "Game's own".to_owned(),
+            (Some(ours), _) => format!("Default ({ours})"),
+            (None, Some(v)) => format!("Game's own ({})", opt.number(v)),
+        },
     }
 }
 
-fn row(band: Band, spans: Vec<Span>) -> Row {
-    Row { band, spans }
-}
-
-fn rule() -> Row {
-    row(Band::Rule, Vec::new())
-}
-
-fn when_text(when: When) -> (&'static str, Tone) {
-    match when {
-        When::Now => ("now", Tone::Now),
-        When::Reset => ("now, resets", Tone::Now),
-        When::Start(_) => ("next start", Tone::Later),
+/// The option the cursor is on, explained.
+fn detail(s: &State, opt: &Opt) -> Detail {
+    let when = opt.when(s.live);
+    let now = matches!(when, When::Now | When::Reset);
+    let fixed = opt.env.as_ref().zip(opt.def.env);
+    let warning = s.menu.note.is_some() || fixed.is_some() || (s.manager.is_none() && opt.def.target.in_block());
+    let note = if s.manager.is_none() && opt.def.target.in_block() {
+        "No hooks for this build: the game's settings are not changed.".to_owned()
+    } else if let Some(note) = &s.menu.note {
+        note.clone()
+    } else if let Some(((text, _), var)) = fixed {
+        format!("Fixed by {var}={text} in the environment; the value here is not used.")
+    } else if opt.wanted != opt.running && !now {
+        format!("This run: {}.", shown(opt, opt.running))
+    } else {
+        super::ours_status(opt.def.target)
+    };
+    Detail {
+        label: opt.def.label,
+        about: opt.def.about,
+        values: (0..=opt.def.choices.len()).map(|i| shown(opt, pick(i))).collect(),
+        set: index(opt.wanted),
+        edit: s.menu.edit,
+        now,
+        effect: match when {
+            When::Now => String::new(),
+            When::Reset => "The game makes its picture anew, which takes a moment.".to_owned(),
+            When::Start(why) => look::capital(why),
+        },
+        note,
+        warning,
     }
 }
 
-/// The panel for the menu as it stands, shown from the next present.
-fn show(s: &State) {
+/// The menu as it stands.
+fn view(s: &State) -> View {
     let page = s.menu.page;
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
-    let mut rows = Vec::new();
-    let mut title = vec![span(1, "Settings", Tone::Heading)];
-    for (column, text, on) in tabs(page) {
-        title.push(span(column, text, if on { Tone::Value } else { Tone::Dim }));
-    }
-    rows.push(row(Band::Title, title));
-    let about_page = match PAGES[page] {
-        Page::Picture => "Read in the title's code.",
-        Page::Untested => "Read by the title; their effect on this host is not known.",
-        Page::Controls => "Keyboard, mouse and trackpad; changes take effect at once.",
-        Page::DualSense => "The native DualSense; changes take effect at once.",
-    };
-    rows.push(row(
-        Band::Plain,
-        vec![
-            span(1, about_page, Tone::Dim),
-            span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
-        ],
-    ));
-    rows.push(rule());
-    for slot in 0..VISIBLE {
-        let Some(&o) = list.get(top + slot) else {
-            rows.push(row(Band::Plain, Vec::new()));
-            continue;
-        };
+    let lines = list.iter().skip(top).take(VISIBLE).map(|&o| {
         let opt = &s.opts[o];
-        let selected = top + slot == at;
-        let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
-        match (&opt.env, s.menu.edit.filter(|_| selected)) {
-            (Some((text, _)), _) => {
-                spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
-                spans.push(span(WHEN_AT, "environment", Tone::Fixed));
-            }
-            (None, Some(e)) => {
-                spans.push(span(
-                    VALUE_AT,
-                    format!("< {} >", opt.text(pick(e))),
-                    Tone::Value,
-                ));
-                let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
-            }
-            (None, None) => {
-                spans.push(span(VALUE_AT, opt.text(opt.wanted), Tone::Value));
-                let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
-            }
+        Line {
+            label: opt.def.label,
+            value: opt.env.as_ref().map_or_else(|| shown(opt, opt.wanted), |(text, _)| format!("{text} (fixed)")),
+            own: opt.wanted.is_some(),
+            fixed: opt.env.is_some(),
+            waiting: opt.env.is_none() && opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_)),
         }
-        rows.push(row(
-            if selected {
-                Band::Selected
-            } else {
-                Band::Plain
-            },
-            spans,
-        ));
-    }
-    rows.push(rule());
-    let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(o.def.about, (COLUMNS - 2) as usize));
-    about.resize(ABOUT_ROWS, String::new());
-    for line in about.into_iter().take(ABOUT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
-    }
-    let (effect, effect_tone, state_line) = match selected {
-        Some(o) => match (&o.env, o.def.env) {
-            (Some((text, _)), Some(var)) => (
-                format!("Fixed by {var}={text} in the environment; the file's value is not used."),
-                Tone::Fixed,
-                String::new(),
-            ),
-            _ => {
-                let when = o.when(s.live);
-                let tone = if matches!(when, When::Now | When::Reset) {
-                    Tone::Now
-                } else {
-                    Tone::Later
-                };
-                let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
-                    format!("This run: {}.", o.text(o.running))
-                } else {
-                    super::ours_status(o.def.target)
-                };
-                (file::when(when), tone, running)
-            }
-        },
-        None => (String::new(), Tone::Dim, String::new()),
-    };
-    let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
-    effect.resize(EFFECT_ROWS, String::new());
-    for line in effect.into_iter().take(EFFECT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
-    }
-    let line = s.menu.note.clone().unwrap_or(state_line);
-    rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
-    if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
-        let last = rows.len() - 1;
-        rows[last] = row(
-            Band::Plain,
-            vec![span(
-                1,
-                "No hooks for this build: the title's settings are not changed.",
-                Tone::Fixed,
-            )],
-        );
-    }
-    rows.push(rule());
-    let hints = if s.menu.edit.is_some() {
-        "Left/Right choose   A/Enter set   B/Esc cancel"
-    } else {
-        "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide"
-    };
-    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel {
-        columns: COLUMNS,
-        rows,
     });
+    View {
+        tabs: PAGES.iter().map(|p| page_name(*p)).collect(),
+        page,
+        about: match PAGES[page] {
+            Page::Picture => "What the picture looks like and costs",
+            Page::Controls => "Keyboard, mouse and trackpad",
+            Page::DualSense => "Sony's pad, over Bluetooth or a cable",
+            Page::Untested => "The game reads these; what they do here is not known",
+        },
+        lines: lines.collect(),
+        top,
+        at,
+        count: list.len(),
+        detail: list.get(at).map(|&o| detail(s, &s.opts[o])),
+    }
+}
+
+/// Shows the menu as it stands from the next present on.
+fn show(s: &State) {
+    overlay::show(look::draw(&view(s)));
 }
 
 #[cfg(test)]
@@ -447,20 +335,34 @@ mod page_tests {
     use super::*;
 
     #[test]
-    fn every_page_has_its_tab_and_its_slots() {
+    fn every_page_has_its_slots() {
         let menu = Menu::default();
         assert_eq!(menu.cursor.len(), PAGES.len());
         assert_eq!(menu.top.len(), PAGES.len());
+    }
+
+    /// Every page with every option as a new file has them, and the last option's values while one is chosen. With
+    /// `SILICA_MENU_DUMP=<folder>` the commands are written there, for tools/metal/bridge/test-panel-draw.m.
+    #[test]
+    fn every_page_draws() {
+        let mut s = super::super::blank_state();
         for page in 0..PAGES.len() {
-            let tabs = tabs(page);
-            assert_eq!(tabs.len(), PAGES.len());
-            // The bracketed tab is the page shown, by its own name.
-            let (_, text, on) = &tabs[page];
-            assert!(*on && text.contains(page_name(PAGES[page])), "page {page}: {text}");
-            assert_eq!(tabs.iter().filter(|t| t.2).count(), 1);
-            // The row fits the panel, after "Settings".
-            let (at, text, _) = tabs.last().unwrap();
-            assert!(at + text.len() as u16 <= COLUMNS && tabs[0].0 > 10);
+            let list = on_page(&s, page);
+            assert!(!list.is_empty(), "{}", page_name(PAGES[page]));
+            for edit in [None, Some(1)] {
+                s.menu.page = page;
+                s.menu.edit = edit;
+                s.menu.cursor[page] = if edit.is_some() { list.len() - 1 } else { 0 };
+                s.menu.top[page] = s.menu.cursor[page].saturating_sub(VISIBLE - 1);
+                let v = view(&s);
+                assert!(v.lines.len() <= VISIBLE && v.at >= v.top && v.at < v.top + v.lines.len());
+                let canvas = look::draw(&v);
+                assert!(canvas.commands().contains(v.detail.as_ref().unwrap().label));
+                if let Ok(folder) = std::env::var("SILICA_MENU_DUMP") {
+                    let name = format!("{folder}/{}-{}.txt", page_name(PAGES[page]), if edit.is_some() { "edit" } else { "list" });
+                    std::fs::write(name, canvas.commands()).unwrap();
+                }
+            }
         }
     }
 }

@@ -1813,7 +1813,7 @@ static NTSTATUS make_layer(void *p)
 // The present pass: a full-screen triangle that samples the plane at the
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
 // an optional live FPS HUD pill (disable with SILICA_METAL_FPS_OVERLAY=0).
-static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline;
+static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline, panel_opaque_pipeline;
 // SILICA_METAL_PRESENT_MERGE (on unless 0): the nearest present and the UI overlay drawn by one pass
 // (present_overlay_fragment) instead of a second, blended full-screen pass.
 static id<MTLRenderPipelineState> present_overlay_pipeline;
@@ -1988,7 +1988,7 @@ static NSString *const PRESENT_SOURCE = @
     "fragment float4 panel_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "    uint2 at = min(uint2(v.uv), size - 1);\n"
-    "    return float4(plane.read(at).rgb, 1);\n"
+    "    return plane.read(at);\n"
     "}\n";
 
 // What the environment asks for; the settings menu changes `fps_overlay_on` while the title runs (entry 18).
@@ -2335,8 +2335,11 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     fps_hud_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     // The layer's own panels (entry 18): the counter's rectangle, a texture's texels in it.
     d.fragmentFunction = [library newFunctionWithName:@"panel_fragment"];
-    d.colorAttachments[0].blendingEnabled = NO;
+    // Premultiplied, so that a panel's round corners and its shadow lie over the picture.
+    d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
     panel_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    d.colorAttachments[0].blendingEnabled = NO;
+    panel_opaque_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     return present_pipeline;
 }
 
@@ -2745,11 +2748,14 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 //   op 0: the picture of place `slot` (`width` x `height`, rows `pitch` bytes apart at `pixels`), put at `place` (0 the
 //         middle, 1 the top left corner, 2 the middle of the top), `inset` pixels in from the edges there.
 //   op 1: place `slot` shows nothing.
+//   op 3: as op 0, but drawn here (panel-draw.h) from the commands at `pixels`, `pitch` bytes of them, `value` / 65536
+//         pixels to a point; its corners let the picture through.
 //   op 2: option `slot` becomes `value`; `value` returns what it is now and `ok` whether this Mac has it.
 //         0: MetalFX frame interpolation (0 off, 1 on, 2 as SILICA_METALFX_FG says);
 //         1: the frame-rate counter (0 off, 1 on, 2 as SILICA_METAL_FPS_OVERLAY says);
 //         2: the present filter (0 nearest, 1 linear, 2 MetalFX spatial, 3 as SILICA_METAL_PRESENT_FILTER says);
 //         3: frame interpolation's mended motion vectors and real camera (0 off, 1 on, 2 as SILICA_METALFX_FG_CLEAN says).
+#include "panel-draw.h"
 #define PANELS 3
 static os_unfair_lock panel_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLTexture> panel_tex[PANELS];
@@ -2763,7 +2769,10 @@ static NTSTATUS panel(void *p)
     struct panel_args *a = p;
     a->ok = 0;
     @autoreleasepool {
-        if (a->op == 0 && a->slot < PANELS && device && a->width && a->height && a->pixels && a->pitch >= a->width * 4) {
+        int commands = a->op == 3;
+        if ((commands || (a->op == 0 && a->pitch >= a->width * 4)) && a->slot < PANELS && device && a->width && a->height && a->pixels) {
+            NSMutableData *drawn = commands ? panel_draw(HOST_IN(a->pixels), a->pitch, a->width, a->height, a->value / 65536.0) : nil;
+            if (commands && !drawn) return 0;
             MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                          width:a->width height:a->height mipmapped:NO];
             d.usage = MTLTextureUsageShaderRead;
@@ -2772,7 +2781,7 @@ static NTSTATUS panel(void *p)
             id<MTLTexture> t = [device newTextureWithDescriptor:d];
             if (!t) return 0;
             [t replaceRegion:MTLRegionMake2D(0, 0, a->width, a->height) mipmapLevel:0
-                   withBytes:HOST_IN(a->pixels) bytesPerRow:a->pitch];
+                   withBytes:commands ? drawn.bytes : HOST_IN(a->pixels) bytesPerRow:commands ? a->width * 4 : a->pitch];
             id<MTLTexture> old_panel = nil;
             os_unfair_lock_lock(&panel_lock);
             old_panel = panel_tex[a->slot];
@@ -2828,7 +2837,7 @@ static NTSTATUS panel(void *p)
 // The panels shown, over the picture in `target`: the counter's vertex program places each by its rectangle.
 static void draw_panels(id<MTLRenderCommandEncoder> encoder, id<MTLTexture> target)
 {
-    if (!panel_pipeline) return;
+    if (!panel_pipeline || !panel_opaque_pipeline) return;
     id<MTLTexture> snap[PANELS];
     u64 pplace[PANELS], pinset[PANELS];
     int shown = 0;
@@ -2858,7 +2867,7 @@ static void draw_panels(id<MTLRenderCommandEncoder> encoder, id<MTLTexture> targ
         u.rect[3] = h;
         u.inv_target[0] = tw > 0.0f ? 1.0f / tw : 0.0f;
         u.inv_target[1] = th > 0.0f ? 1.0f / th : 0.0f;
-        [encoder setRenderPipelineState:panel_pipeline];
+        [encoder setRenderPipelineState:i < PANELS ? panel_pipeline : panel_opaque_pipeline];
         [encoder setVertexBytes:&u length:sizeof u atIndex:0];
         [encoder setFragmentTexture:t atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
@@ -11240,8 +11249,8 @@ static int host_forward(uint32_t entry, void *p, NTSTATUS *status)
             back = !a->write;
         } else {
             struct panel_args *a = p;
-            pe = a->op == 0 ? a->pixels : 0;
-            len = a->pitch * a->height;
+            pe = a->op == 0 || a->op == 3 ? a->pixels : 0;
+            len = a->op == 3 ? a->pitch : a->pitch * a->height;
         }
         if (!pe || !len) return host_call(entry, p, status);
         u64 size, off;
@@ -11497,7 +11506,8 @@ so_tmp="$so.tmp.$$"
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/silica_metal.so -o "$so_tmp" \
     -iquote "$(dirname "$0")/../metal/bridge" -I"$bridge" "$controller" $usb_flags \
     -framework CoreAudio -framework GameController -framework CoreHaptics \
-    -x objective-c "$src" "$@" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
+    -x objective-c "$src" "$@" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit \
+    -framework CoreGraphics -framework CoreText
 codesign -s - -f "$so_tmp" 2>/dev/null
 mv -f "$so_tmp" "$so"
 rm -rf "$so_tmp.dSYM"

@@ -22,6 +22,7 @@
 //! (`silica_game::settings::When::Reset`).
 
 mod file;
+mod look;
 mod menu;
 pub mod scale;
 mod sweep;
@@ -786,6 +787,22 @@ pub unsafe fn asking(manager: usize) {
 /// The calling thread, for the log.
 fn thread() -> String {
     format!("{:?}", std::thread::current().id())
+}
+
+/// Every option as a new file has it, with nothing hooked.
+#[cfg(test)]
+fn blank_state() -> State {
+    let blank = |def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None };
+    State {
+        path: PathBuf::new(),
+        file: file::File::parse(""),
+        opts: SETTINGS.iter().map(blank).collect(),
+        menu: menu::Menu::default(),
+        drawn: true,
+        manager: None,
+        live: false,
+        applied: false,
+    }
 }
 
 #[cfg(test)]

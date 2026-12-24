@@ -4,13 +4,18 @@
 //! the middle of the top; neither is on this line yet), each shown and
 //! hidden on its own. A drawn panel reaches the screen through [`mac`].
 //!
-//! A panel is opaque. It is drawn into pixels on the processor once per
-//! change of its content, at the size of the window's drawable, and every
+//! The menu is described as shapes and text ([`Canvas`]), which the bridge
+//! draws with the Mac's own type; the other panels are rows of text on a
+//! grid, drawn here with our own glyphs and opaque. Either is drawn into
+//! pixels on the processor once per change of its content, at the size of the window's drawable, and every
 //! picture presented while it shows has it drawn over it, the pictures
 //! frame generation makes too. With none shown, the present reads two
 //! flags and nothing else is done; nothing runs on the recording threads.
 
+mod canvas;
 mod font;
+
+pub use canvas::{Align, Canvas, Face, Ink, Start};
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -94,11 +99,19 @@ enum Place {
 
 const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
 
+/// What a place shows: rows of text drawn here, or a description the
+/// bridge draws.
+#[derive(Debug, Clone)]
+enum Content {
+    Rows(Panel),
+    Drawn(Canvas),
+}
+
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
 struct Slot {
     shown: AtomicBool,
-    panel: Mutex<Option<(u64, Panel)>>,
+    panel: Mutex<Option<(u64, Content)>>,
 }
 
 static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
@@ -109,7 +122,7 @@ static SHOWN: AtomicBool = AtomicBool::new(false);
 static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
-fn put(place: Place, panel: Panel) {
+fn put(place: Place, panel: Content) {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
@@ -124,10 +137,10 @@ fn take_away(place: Place) {
     SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
 }
 
-/// Shows `panel` in the middle from the next present on, in place of the
+/// Shows `canvas` in the middle from the next present on, in place of the
 /// one shown there.
-pub fn show(panel: Panel) {
-    put(Place::Middle, panel);
+pub fn show(canvas: Canvas) {
+    put(Place::Middle, Content::Drawn(canvas));
 }
 
 /// Shows no panel in the middle from the next present on.
@@ -139,7 +152,7 @@ pub fn hide() {
 /// of the one shown there.
 #[allow(dead_code)] // the performance panel and pipeline progress are not on this line yet
 pub(crate) fn show_in_corner(panel: Panel) {
-    put(Place::Corner, panel);
+    put(Place::Corner, Content::Rows(panel));
 }
 
 /// Shows no panel in the corner from the next present on.
@@ -152,7 +165,7 @@ pub(crate) fn hide_corner() {
 /// place of the one shown there.
 #[allow(dead_code)] // the performance panel and pipeline progress are not on this line yet
 pub(crate) fn show_at_top(panel: Panel) {
-    put(Place::Top, panel);
+    put(Place::Top, Content::Rows(panel));
 }
 
 /// Shows no panel at the top from the next present on.
@@ -170,11 +183,9 @@ pub(crate) fn shown() -> bool {
 /// pixel of space on either side and below it.
 const CELL_W: u32 = 12;
 const GLYPH_H: u32 = 18;
-/// Rows' heights before scaling, and the panel's margin.
-const ROW_H: u32 = 26;
+/// Rows' heights before scaling.
 const TITLE_H: u32 = 34;
 const RULE_H: u32 = 12;
-const MARGIN: u32 = 20;
 
 /// How a panel is drawn: the scale of its pixels, and its spacing before
 /// scaling.
@@ -186,19 +197,12 @@ struct Look {
     margin: u32,
     /// A plain row's height.
     row: u32,
-    /// A line around the panel.
-    border: bool,
 }
 
 impl Look {
-    /// The settings menu's, at a whole scale.
-    fn menu(scale: u32) -> Look {
-        Look { scale: scale as f32, margin: MARGIN, row: ROW_H, border: true }
-    }
-
-    /// The corner panel's: closer set, with no line around it.
+    /// The corner's and the top's panel.
     fn corner(scale: f32) -> Look {
-        Look { scale, margin: 12, row: 22, border: false }
+        Look { scale, margin: 12, row: 22 }
     }
 
     /// A length before scaling, in the picture's pixels.
@@ -207,22 +211,20 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
-const MARK: [u8; 3] = [238, 241, 246];
+// The launcher's colours (tools/macos/game-launcher, `Theme`).
+const BACKGROUND: [u8; 3] = [27, 3, 45];
+const TITLE_BAND: [u8; 3] = [46, 16, 71];
+const SELECTED_BAND: [u8; 3] = [46, 16, 71];
+const RULE: [u8; 3] = [74, 40, 104];
+const MARK: [u8; 3] = [255, 244, 234];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [238, 241, 246],
-        Tone::Text => [214, 220, 230],
-        Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
-        Tone::Fixed => [228, 182, 100],
-        Tone::Now => [132, 204, 148],
-        Tone::Later => [212, 170, 112],
+        Tone::Heading | Tone::Text => [255, 244, 234],
+        Tone::Dim => [199, 176, 227],
+        Tone::Value | Tone::Fixed => [255, 176, 64],
+        Tone::Now => [150, 220, 170],
+        Tone::Later => [255, 110, 160],
         Tone::Rgb(colour) => colour,
     }
 }
@@ -261,16 +263,12 @@ fn panel_scale_override() -> Option<u32> {
     })
 }
 
-/// The largest whole scale at which the menu's panel fits the output, from
-/// `SILICA_PANEL_SCALE` (when set) or one for each 1080 rows of it; 0 if it
-/// does not fit at 1.
-fn scale(panel: &Panel, width: u32, height: u32) -> u32 {
-    let (w, h) = size(panel, &Look::menu(1));
-    let mut s = panel_scale_override().unwrap_or_else(|| (height / 1080).max(1));
-    while s > 0 && (w * s > width || h * s > height) {
-        s -= 1;
-    }
-    s
+/// The scale the menu is drawn at: `SILICA_PANEL_SCALE` (when set), or the
+/// output's height over 1080 with a floor that keeps its text readable;
+/// never more than fits the output.
+fn scale(canvas: &Canvas, width: u32, height: u32) -> f32 {
+    let wanted = panel_scale_override().map_or_else(|| (height as f32 / 1080.0).max(0.85), |s| s as f32);
+    wanted.min(width as f32 / canvas.width).min(height as f32 / canvas.height)
 }
 
 /// A panel drawn: `width` x `height` pixels, RGB, rows top to bottom.
@@ -300,12 +298,6 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             }
         }
     };
-    if look.border {
-        fill(0, 0, width, one, BORDER);
-        fill(0, height - one, width, height, BORDER);
-        fill(0, 0, one, height, BORDER);
-        fill(width - one, 0, width, height, BORDER);
-    }
     let mut y = top(panel, &look);
     // Text, drawn once the bands are down: column, top before scaling, the
     // glyphs' size (1, or 2 for a head row's first span), text, colour.
@@ -498,21 +490,12 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
     }
 }
 
-/// The panel to draw at `place`: its number, its picture and the look it
-/// was drawn with (`look_of` gives it, or none if the panel does not fit),
-/// unless it is the one numbered `drawn`. Drawn outside the place's lock,
-/// which [`show`] takes.
-fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look>) -> Option<(u64, Picture, Look)> {
-    let (number, panel) = {
-        let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
-        let (number, panel) = panel.as_ref()?;
-        if *number == drawn {
-            return None;
-        }
-        (*number, panel.clone())
-    };
-    let look = look_of(&panel)?;
-    Some((number, raster(&panel, look), look))
+/// What to draw at `place` and its number, unless it is the one numbered
+/// `drawn`. A copy: drawing it is not done under the place's lock, which
+/// [`show`] takes.
+fn content(place: Place, drawn: u64) -> Option<(u64, Content)> {
+    let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
+    panel.as_ref().filter(|(number, _)| *number != drawn).cloned()
 }
 
 /// mac: the drawn panels for the native Metal backend, whose bridge draws
@@ -525,7 +508,7 @@ pub(crate) mod mac {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, scale, size};
+    use super::{Canvas, Content, Look, PLACES, SLOTS, Texel, content, encode, raster, scale, size};
 
     /// A place's panel as the bridge has it: the drawable it was drawn
     /// for, the number of the panel, and whether the bridge shows one.
@@ -555,10 +538,17 @@ pub(crate) mod mac {
     /// What the bridge is to be told about one place.
     pub(crate) struct Change {
         pub(crate) place: u64,
-        /// The picture to show there (width, height, rows of BGRA8 with no
-        /// space between them) and how far in from the edges; `None`:
-        /// nothing shows there any more.
-        pub(crate) picture: Option<(u32, u32, Vec<u8>, u32)>,
+        /// `None`: nothing shows there any more.
+        pub(crate) picture: Option<Shown>,
+    }
+
+    /// A panel as the bridge gets it.
+    pub(crate) enum Shown {
+        /// Rows of BGRA8 with no space between them, put `inset` pixels in
+        /// from the edges.
+        Pixels { width: u32, height: u32, pixels: Vec<u8>, inset: u32 },
+        /// A description to draw at `scale` pixels to a point.
+        Commands { width: u32, height: u32, canvas: Canvas, scale: f32 },
     }
 
     /// Whether a present has anything to ask [`changes`] for.
@@ -591,26 +581,33 @@ pub(crate) mod mac {
                 }
                 continue;
             }
-            let look_of = |panel: &Panel| match place {
-                Place::Middle => {
-                    let s = scale(panel, width, height);
-                    (s > 0).then(|| Look::menu(s))
-                }
-                Place::Corner | Place::Top => {
-                    let look = Look::corner(corner_scale(height));
-                    let (w, h) = size(panel, &look);
-                    (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
-                }
-            };
-            if let Some((number, picture, look)) = picture(place, d.number, look_of) {
-                let pitch = picture.width as usize * Texel::Bgra8.bytes();
-                let mut pixels = vec![0u8; pitch * picture.height as usize];
-                // SAFETY: the buffer is `pitch` bytes a row for the picture's rows.
-                unsafe { encode(&picture, Texel::Bgra8, pixels.as_mut_ptr(), pitch) };
-                let inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
+            let picture = content(place, d.number).and_then(|(number, content)| {
+                let shown = match content {
+                    Content::Drawn(canvas) => {
+                        let scale = scale(&canvas, width, height);
+                        let px = |v: f32| (v * scale).round() as u32;
+                        Shown::Commands { width: px(canvas.width), height: px(canvas.height), canvas, scale }
+                    }
+                    Content::Rows(panel) => {
+                        let look = Look::corner(corner_scale(height));
+                        let (w, h) = size(&panel, &look);
+                        if look.px(w + 2 * CORNER_INSET) > width || look.px(h + 2 * CORNER_INSET) > height {
+                            return None;
+                        }
+                        let picture = raster(&panel, look);
+                        let pitch = picture.width as usize * Texel::Bgra8.bytes();
+                        let mut pixels = vec![0u8; pitch * picture.height as usize];
+                        // SAFETY: the buffer is `pitch` bytes a row for the picture's rows.
+                        unsafe { encode(&picture, Texel::Bgra8, pixels.as_mut_ptr(), pitch) };
+                        Shown::Pixels { width: picture.width, height: picture.height, pixels, inset: look.px(CORNER_INSET) }
+                    }
+                };
+                Some((number, shown))
+            });
+            if let Some((number, picture)) = picture {
                 d.number = number;
                 d.sent = true;
-                out.push(Change { place: place as u64, picture: Some((picture.width, picture.height, pixels, inset)) });
+                out.push(Change { place: place as u64, picture: Some(picture) });
             }
             any |= d.sent;
         }

@@ -66,7 +66,9 @@ ARM64** setup, not the one `./setup.sh` makes, so it needs its own setup (about 
    stops with instructions when something is missing. The app's log of it is `target/setup.log`.
 4. **Updates:** when `main` on GitHub is newer than the commit the app was built from, an update button appears at the top
    right ("Check for updates" on the Advanced page looks at once). It runs `git pull --ff-only`, builds the app again and
-   reopens it; the next start of the game builds Silica and the Metal bridge again, so that start takes longer. It
+   reopens it; the next start of the game builds Silica and the Metal bridge again, so that start takes longer. With
+   FSR 4 installed, run `tools/macos/setup-arm64.sh` (or "Check again" on the setup page) after an update: it builds the
+   FSR 4 bridge again, and MetalFX upscales until then. It
    stops when files in the checkout were changed by hand; the app's build log is `target/update.log`. An app from before
    the button existed gets it by running the `curl` line once more.
 
