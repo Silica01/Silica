@@ -160,7 +160,7 @@ The pressure throttle reads which seat the player is in, for the one supported b
 |---|---|
 | 16 GB | `SILICA_SET=16gb` (reads `tools/macos/sets/16gb.txt`: unused textures given up near the device's working set with `SILICA_METAL_GOVERNOR=1`, shader containers kept on disk). Use 1280x720 and the performance upscaler mode |
 | 24 GB | Nothing (the launcher app takes the `16gb` set); the launcher sets a Metal budget of 45 % of memory and logs memory every 5 s |
-| 32 GB | The launcher app takes `SILICA_SET=32gb` by itself (reads `tools/macos/sets/32gb.txt`: nothing given up early, larger caches for streamed textures; not measured yet). Advanced > Memory profile picks either set by hand |
+| 32 GB | As 24 GB. `SILICA_SET=32gb` (launcher app: Advanced > Memory profile) is experimental: nothing given up early, larger caches for streamed textures; a tester's game froze entering the world with it |
 | 48 GB and more | As 32 GB. If runs slow down partway, see [SLOW-RUNS.md](SLOW-RUNS.md) for the wire limit |
 
 If memory is tight or textures turn to coloured noise:

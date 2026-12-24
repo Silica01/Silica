@@ -101,7 +101,7 @@ Everything below has a working default; change it only if your Mac or your taste
 | **Trackpad pressure** | On a Force Touch trackpad the click's pressure is an analog throttle and brake while driving. F10 > Controls, or `SILICA_TRACKPAD_PRESSURE=0` | on, driving only |
 | **Mouse look** | Click the window to capture the mouse; **F8** or **Option+Esc** releases it. F10 > Mouse look speed | on |
 | **Frame-rate counter** | F10 > Frame-rate counter, or `SILICA_METAL_FPS_OVERLAY=0` | on |
-| **Memory profile** | Launcher: Advanced > Memory profile. Scripts: `SILICA_SET=16gb` or `SILICA_SET=32gb` in front | The launcher app takes the one that fits the Mac. Macs with 32 GB or less get a Metal budget of 45 % of memory automatically |
+| **Memory profile** | Launcher: Advanced > Memory profile. Scripts: `SILICA_SET=16gb` or `SILICA_SET=32gb` in front | `16gb` in the launcher app, on every Mac; `32gb` is experimental. Macs with 32 GB or less get a Metal budget of 45 % of memory automatically |
 
 Examples:
 

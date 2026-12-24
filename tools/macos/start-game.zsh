@@ -43,12 +43,9 @@ if [ "$(sysctl -n hw.memsize)" = 17179869184 ] && [ "$(sysctl -n iogpu.wired_lim
     fi || echo "GPU memory limit not changed; the game starts anyway."
 fi
 
-# What depends on the Mac's memory: tools/macos/sets/32gb.txt from 32 GB on, else 16gb.txt (24 GB too). SILICA_SET names
-# the other one.
-if [ -z "${SILICA_SET:-}" ]; then
-    if [ "$(sysctl -n hw.memsize)" -ge 34359738368 ]; then SILICA_SET=32gb; else SILICA_SET=16gb; fi
-fi
-export SILICA_SET
+# What depends on the Mac's memory: tools/macos/sets/16gb.txt on every Mac. 32gb.txt is there to try by hand; taken by
+# itself from 32 GB on, the first tester with 32 GB got a frozen picture entering the world (24 Dec, cause not known yet).
+export SILICA_SET=${SILICA_SET:-16gb}
 export SILICA_OUTPUT=${SILICA_OUTPUT:-1920x1080}
 # 20 Dec: FSR 4 (tools/macos/fsr4, model v4.7 in ~/Library/Application Support/Silica/fsr4-native-macos-v4.7, bridge
 # target/metal-arm64-fsr4) upscales in MetalFX temporal's place, at quality (1280x720 rendered). Run 0310: 21.0 fps,

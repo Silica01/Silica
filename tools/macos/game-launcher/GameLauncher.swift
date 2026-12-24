@@ -171,7 +171,7 @@ final class LauncherSettings: ObservableObject {
     @AppStorage("gpuTimes") var gpuTimes = false
     @AppStorage("texCompress") var texCompress = false
     @AppStorage("prebuild") var prebuild = false
-    /// The memory profile: a set's name (tools/macos/sets), or empty for the one that fits this Mac.
+    /// The memory profile: a set's name (tools/macos/sets), or empty for the start script's own.
     @AppStorage("memory") var memory = ""
     @AppStorage(Language.key) private var chosenLanguage = ""
     @AppStorage("gameFolder") private var chosenFolder = ""
@@ -655,7 +655,7 @@ struct SwitchRow: View {
     }
 }
 
-/// The memory profile: the one for this Mac, or one of the two by hand.
+/// The memory profile: the tested one, or one of the two by hand.
 struct MemoryRow: View {
     @Binding var memory: String
     var gigabytes = Int((Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824).rounded())
@@ -689,10 +689,8 @@ struct MemoryRow: View {
         switch memory {
         case "16gb": tr("Spart Speicher. Auch für 24 GB.", "Saves memory. For 24 GB too.", "Économise la mémoire. Aussi pour 24 Go.")
         case "32gb" where gigabytes < 32: tr("Zu viel für diesen Mac mit \(gigabytes) GB.", "Too much for this Mac with \(gigabytes) GB.", "Trop pour ce Mac avec \(gigabytes) Go.")
-        case "32gb": tr("Behält mehr im Speicher, lädt weniger nach.", "Keeps more in memory, reloads less.", "Garde plus en mémoire, recharge moins.")
-        default: gigabytes >= 32
-            ? tr("Dieser Mac hat \(gigabytes) GB: Profil 32 GB +.", "This Mac has \(gigabytes) GB: profile 32 GB +.", "Ce Mac a \(gigabytes) Go : profil 32 GB +.")
-            : tr("Dieser Mac hat \(gigabytes) GB: Profil 16 GB.", "This Mac has \(gigabytes) GB: profile 16 GB.", "Ce Mac a \(gigabytes) Go : profil 16 GB.")
+        case "32gb": tr("Test: lädt weniger nach. Bei Standbild zurück auf Auto.", "Test: reloads less. If it freezes, go back to Auto.", "Test : recharge moins. Si l’image se fige, revenez à Auto.")
+        default: tr("Nimmt das erprobte Profil 16 GB.", "Takes the tested 16 GB profile.", "Prend le profil 16 GB, éprouvé.")
         }
     }
 }

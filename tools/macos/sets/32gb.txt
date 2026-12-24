@@ -1,6 +1,6 @@
 # Switches for Macs with 32 GB or more: nothing is given up early, and more of what streamed in is kept, so less of it is
-# read and decoded again. start-game.zsh takes this set by itself on such a Mac; the launcher app has a choice for it.
-# Not measured yet: only a 16 GB M5 was at hand when it was written (24 Dec).
+# read and decoded again. Experimental, only taken by hand (the launcher app has a choice for it): not measured, and the
+# first tester with 32 GB got a frozen picture entering the world with it (24 Dec, cause not known yet).
 #
 # A variable already set in the environment wins over its line here. One NAME=value a line; lines starting with # are
 # skipped. What is left out against 16gb.txt: SILICA_METAL_GOVERNOR (unused textures given up near the device's working
