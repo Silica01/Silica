@@ -2280,6 +2280,8 @@ static u64 fg_prev_w, fg_prev_h, fg_prev_fmt, fg_prev_usage;
 static id<MTLTexture> fg_curr_color;
 static u64 fg_curr_w, fg_curr_h, fg_curr_fmt, fg_curr_usage;
 static id<MTLTexture> fg_interp_out;
+static id<MTLTexture> fg_edge_out; // the frame between with its edges mended (fg-edge.h)
+static u64 fg_edge_w, fg_edge_h, fg_edge_fmt, fg_edge_usage;
 static u64 fg_out_w, fg_out_h, fg_out_fmt, fg_out_usage;
 static NSUInteger fg_snap_w, fg_snap_h;
 static float fg_snap_mv_sx = 1.0f, fg_snap_mv_sy = 1.0f;
@@ -2338,6 +2340,24 @@ static void mfx_fg_init(void)
 {
     static dispatch_once_t once;
     dispatch_once(&once, ^{ mfx_fg_init_once(); });
+}
+
+#include "fg-edge.h"
+static id<MTLComputePipelineState> fg_edge_pipeline(void)
+{
+    static id<MTLComputePipelineState> pso;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("SILICA_METALFX_FG_EDGE");
+        if (e && !strcmp(e, "0")) return;
+        NSError *err = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:fg_edge_src options:nil error:&err];
+        id<MTLFunction> fn = [lib newFunctionWithName:@"fg_edge"];
+        pso = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+        fprintf(stderr, "silica_metal: the frame between: edges mended (SILICA_METALFX_FG_EDGE): %s\n",
+                pso ? "on" : err.localizedDescription.UTF8String ?: "failed");
+    });
+    return pso;
 }
 
 struct fg_snap_args { uint32_t w, h; float mv_sx, mv_sy; uint32_t depth_rev, clean; };
@@ -3196,6 +3216,10 @@ static NTSTATUS present(void *p)
                             id<MTLTexture> out_c = mfx_ensure_private_tex(
                                 &fg_interp_out, &fg_out_w, &fg_out_h, &fg_out_fmt, &fg_out_usage,
                                 out_w, out_h, src.pixelFormat, out_u, fg_retain);
+                            id<MTLComputePipelineState> edge_pso = fg_edge_pipeline();
+                            id<MTLTexture> edge_c = edge_pso ? mfx_ensure_private_tex(
+                                &fg_edge_out, &fg_edge_w, &fg_edge_h, &fg_edge_fmt, &fg_edge_usage,
+                                out_w, out_h, src.pixelFormat, out_u | MTLTextureUsageShaderWrite, fg_retain) : nil;
                             if (cur_c && out_c) {
                                 os_unfair_lock_lock(&residency_lock);
                                 drain_pending_residency();
@@ -3271,6 +3295,19 @@ static NTSTATUS present(void *p)
                                 fg.motionTexture = nil;
                                 fg.uiTexture = nil;
                                 fg.outputTexture = nil;
+                                if (edge_c && !fg_need_reset && !fg_snap_reset) {
+                                    struct fg_edge_args ea = { (float)in_w, (float)in_h, mv_sx, mv_sy };
+                                    id<MTLTexture> et[5] = { out_c, fg_prev_color, cur_c, fg_motion_snap, edge_c };
+                                    id<MTLComputeCommandEncoder> ee = [cb_interp computeCommandEncoder];
+                                    [ee waitForFence:qfence];
+                                    [ee setComputePipelineState:edge_pso];
+                                    [ee setTextures:et withRange:NSMakeRange(0, 5)];
+                                    [ee setBytes:&ea length:sizeof(ea) atIndex:0];
+                                    [ee dispatchThreads:MTLSizeMake(out_w, out_h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                    [ee updateFence:qfence];
+                                    [ee endEncoding];
+                                    out_c = edge_c;
+                                }
                                 fg_need_reset = 0;
 
                                 u64 fg_seq = ++fg_interp_count;
