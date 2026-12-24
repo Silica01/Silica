@@ -518,7 +518,7 @@ if [[ ! -f $bridge_dll || ! -f $bridge_so || tools/macos/metal-bridge.sh -nt $br
 else
   say "native ARM64 Metal bridge already up to date"
 fi
-fsr_noted="$(cat "$ROOT/target/metal-fsr4/fsr4-root" 2>/dev/null || true)"
+fsr_noted="$(cat "$ROOT/target/metal-arm64-fsr4/fsr4-root" 2>/dev/null || cat "$ROOT/target/metal-fsr4/fsr4-root" 2>/dev/null || true)"
 fsr_root="${SILICA_FSR4_ROOT:-${fsr_noted:-$HOME/Library/Application Support/fsr4-native-macos}}"
 fsr_arm64_dll="$ROOT/target/metal-arm64-fsr4/aarch64-windows/silica_metal.dll"
 if [[ -d $fsr_root/src && -d $fsr_root/build/fsr412_native_1080 ]] &&

@@ -47,6 +47,14 @@ case "${SILICA_FSR4:-0}" in
         }; then
             fsr_dll="$REPO/target/$fsr_dir/$fsr_win/silica_metal.dll"
             fsr_so="$REPO/target/$fsr_dir/$fsr_unix/silica_metal.so"
+            # After an update of Silica the native ARM64 one is built again here, as the plain bridge is below.
+            fsr_cc="${SILICA_METAL_CC:-${SILICA_LLVM_MINGW:-$REPO/target/llvm-mingw}/bin/arm64ec-w64-mingw32-clang}"
+            fsr_noted=$(cat "$REPO/target/$fsr_dir/fsr4-root" 2>/dev/null || true)
+            if [ "$WINE_IS_ARM64" = 1 ] && [ -s "$fsr_dll" ] && [ -d "$fsr_noted/src" ] && [ -x "$fsr_cc" ] && fsr_stale "$fsr_dll" "$fsr_so"; then
+                echo "repro-native: building the FSR 4 bridge again" >&2
+                SILICA_BRIDGE_ARCH=arm64 SILICA_FSR4_ROOT="$fsr_noted" SILICA_BUILD_FSR4=1 \
+                    sh "$REPO/tools/macos/metal-bridge.sh" "$REPO/target/$fsr_dir" "$fsr_cc" >&2 || true
+            fi
             if [ -s "$fsr_dll" ] && fsr_stale "$fsr_dll" "$fsr_so"; then
                 # A bridge older than the program reads the wrong fields (docs/tuning.md, "When something is wrong").
                 echo "repro-native: the FSR 4 bridge is older than its source (sh tools/macos/fsr4/install.sh builds it again); MetalFX temporal upscales" >&2

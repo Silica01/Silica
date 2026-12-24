@@ -10,8 +10,8 @@
 # This script moves it to v4.7 when it is run again, and changes nothing until every step before the bridge is
 # done. SILICA_FSR4_PORT=3.2 keeps (or installs) the v3.2 release instead.
 # Safe to run again: a folder that is there already is kept, and only what is missing is made.
-# Needs macOS 26 or newer, Xcode's Metal toolchain (xcodebuild -downloadComponent MetalToolchain), Python 3, Rosetta
-# and the Windows compiler setup.sh installs. Nothing here is from the game. The model data is AMD's, as that
+# Needs macOS 26 or newer, Xcode (its Metal toolchain is downloaded when it is missing), Python 3 and the Windows
+# compiler setup.sh or setup-arm64.sh installs; Rosetta for the bridge of a setup that runs over it. Nothing here is from the game. The model data is AMD's, as that
 # release distributes it: check its terms for your use.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -45,7 +45,19 @@ if [ -z "$arm64_cc" ]; then
     done
 fi
 
-xcrun -f metal >/dev/null 2>&1 || { echo "fsr4: Xcode's Metal toolchain is missing: xcodebuild -downloadComponent MetalToolchain" >&2; exit 1; }
+# Without Rosetta only the native ARM64 bridge is of use, and only it can be checked.
+arch -x86_64 /usr/bin/true 2>/dev/null || cc=
+
+# The command line tools may be the ones selected; the Metal compiler is Xcode's.
+if ! xcrun metal --version >/dev/null 2>&1 && [ -z "${DEVELOPER_DIR:-}" ] && [ -d /Applications/Xcode.app ]; then
+    export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+fi
+if ! xcrun metal --version >/dev/null 2>&1; then
+    xcodebuild -version >/dev/null 2>&1 || { echo "fsr4: Xcode is missing or was never opened: get it from the App Store and open it once" >&2; exit 1; }
+    echo "fsr4: downloading Apple's Metal toolchain"
+    xcodebuild -downloadComponent MetalToolchain && xcrun metal --version >/dev/null 2>&1 ||
+        { echo "fsr4: the Metal toolchain could not be downloaded: xcodebuild -downloadComponent MetalToolchain" >&2; exit 1; }
+fi
 if [ ! -x "$cc" ] && [ ! -x "$arm64_cc" ]; then
     echo "fsr4: no Windows compiler at $cc: run ./setup.sh or tools/macos/setup-arm64.sh first (or set WINDOWS_CC)" >&2
     exit 1
@@ -143,6 +155,7 @@ if [ "$passed" = 0 ]; then
     echo "fsr4: no model passed its check on this Mac, so FSR 4 is not set up; MetalFX temporal upscales as before" >&2
     exit 1
 fi
+echo "fsr4: building the bridge"
 if [ -x "$cc" ]; then
     SILICA_FSR4_ROOT="$root" SILICA_BUILD_FSR4=1 sh "$repo/tools/macos/metal-bridge.sh" "$repo/target/metal-fsr4" "$cc"
     # The bridge reads this folder at run time: the launchers and the updater take it from here.

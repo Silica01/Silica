@@ -58,6 +58,41 @@ struct SetupState {
 
 // MARK: - Running it
 
+/// Starts one of the repository's scripts in the background, its output in `log`. `done` says whether it went well; it is
+/// called off the main thread.
+func runScript(_ script: URL, shell: String, log: URL, extra: [String: String] = [:], done: @escaping @Sendable (Bool) -> Void) throws -> Process {
+    let files = FileManager.default
+    try files.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+    files.createFile(atPath: log.path, contents: nil)
+    let out = try FileHandle(forWritingTo: log)
+    var env = ProcessInfo.processInfo.environment
+    // An app started from the Finder has only the system's folders in its path.
+    env["PATH"] = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    env["NONINTERACTIVE"] = "1"
+    env["HOMEBREW_NO_ENV_HINTS"] = "1"
+    env["TERM"] = "dumb"
+    let p = Process()
+    // A process group of its own, so that stopping reaches the compilers too.
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+    p.arguments = ["-e", "setpgrp(0, 0); exec @ARGV or exit 127", shell, script.path]
+    p.environment = env.merging(extra) { $1 }
+    p.currentDirectoryURL = repoRoot
+    p.standardInput = FileHandle.nullDevice
+    p.standardOutput = out
+    p.standardError = out
+    p.terminationHandler = { done($0.terminationReason == .exit && $0.terminationStatus == 0) }
+    try p.run()
+    return p
+}
+
+/// What such a script has said so far, without colours and empty lines.
+func logLines(_ log: URL) -> [String] {
+    let data = (try? Data(contentsOf: log)) ?? Data()
+    return String(decoding: data, as: UTF8.self)
+        .replacingOccurrences(of: "\u{1B}\\[[0-9;]*[A-Za-z]", with: "", options: .regularExpression)
+        .split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+}
+
 /// Runs the setup script and follows it by its log.
 @MainActor
 final class SetupRunner: ObservableObject {
@@ -99,34 +134,12 @@ final class SetupRunner: ObservableObject {
     func start() {
         refresh()
         guard !running, state.canRun else { return }
-        let files = FileManager.default
-        try? files.createDirectory(at: Self.log.deletingLastPathComponent(), withIntermediateDirectories: true)
-        files.createFile(atPath: Self.log.path, contents: nil)
-        guard let out = try? FileHandle(forWritingTo: Self.log) else { outcome = .failed; line = Self.log.path; return }
-
-        var env = ProcessInfo.processInfo.environment
-        // An app started from the Finder has only the system's folders in its path.
-        env["PATH"] = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        env["NONINTERACTIVE"] = "1"
-        env["HOMEBREW_NO_ENV_HINTS"] = "1"
-        env["TERM"] = "dumb"
-        let p = Process()
-        // A process group of its own, so that stopping reaches the compilers too.
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-        p.arguments = ["-e", "setpgrp(0, 0); exec @ARGV or exit 127", "/bin/zsh",
-                       repoRoot.appendingPathComponent("tools/macos/setup-arm64.sh").path]
-        p.environment = env
-        p.currentDirectoryURL = repoRoot
-        p.standardInput = FileHandle.nullDevice
-        p.standardOutput = out
-        p.standardError = out
-        p.terminationHandler = { [weak self] proc in
-            let ok = proc.terminationReason == .exit && proc.terminationStatus == 0
-            Task { @MainActor in self?.finish(ok) }
-        }
         (step, line, outcome) = (0, "", nil)
-        do { try p.run() } catch { outcome = .failed; line = error.localizedDescription; return }
-        process = p
+        do {
+            process = try runScript(repoRoot.appendingPathComponent("tools/macos/setup-arm64.sh"), shell: "/bin/zsh", log: Self.log) { [weak self] ok in
+                Task { @MainActor in self?.finish(ok) }
+            }
+        } catch { outcome = .failed; line = error.localizedDescription; return }
         running = true
         startedAt = Date()
         awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Silica setup")
@@ -142,12 +155,7 @@ final class SetupRunner: ObservableObject {
     }
 
     private func read() {
-        guard let h = try? FileHandle(forReadingFrom: Self.log) else { return }
-        defer { try? h.close() }
-        let data = (try? h.readToEnd()) ?? Data()
-        let text = String(decoding: data, as: UTF8.self)
-            .replacingOccurrences(of: "\u{1B}\\[[0-9;]*[A-Za-z]", with: "", options: .regularExpression)
-        let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let lines = logLines(Self.log)
         // Steps only go forward: a skipped one says so in passing.
         step = max(step, lines.compactMap(Self.step(of:)).max() ?? 0)
         // What went wrong is the script's own "error:" line, not whatever came last.
@@ -198,6 +206,8 @@ struct SetupPage: View {
     @ObservedObject var settings: LauncherSettings
     @ObservedObject var setup: SetupRunner
     @Binding var shown: Bool
+    /// FSR 4 is being installed in the same folder.
+    let blocked: Bool
 
     var body: some View {
         HStack(alignment: .top, spacing: 56) {
@@ -290,7 +300,7 @@ struct SetupPage: View {
             headline
             // The bar's large button starts the setup; this one is for a Mac that has it already.
             if setup.state.ready {
-                LinkButton(title: tr("Erneut prüfen", "Check again", "Vérifier à nouveau")) { setup.start() }
+                LinkButton(title: tr("Erneut prüfen", "Check again", "Vérifier à nouveau")) { setup.start() }.disabled(blocked)
             }
             if setup.outcome == .failed || setup.outcome == .stopped {
                 LinkButton(title: tr("Protokoll öffnen", "Open log", "Ouvrir le journal")) { NSWorkspace.shared.open(SetupRunner.log) }

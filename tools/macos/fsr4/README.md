@@ -22,13 +22,15 @@ outside the adapter; frame generation stays MetalFX's.
 sh tools/macos/fsr4/install.sh
 ```
 
-In Silica.app the same is **System → FSR 4 upscaler → Install FSR 4**, offered
+In Silica Launcher the same is **Upscaler → FSR 4 → Install**, once Silica itself is
+set up; its log is `target/fsr4-install.log`. In Silica.app it is **System → FSR 4 upscaler → Install FSR 4**, offered
 once Silica itself is set up. **Skip for now** puts it off; the panel keeps an
 **Install** button, and **Reinstall** once it is there.
 
-One command, safe to run again. It needs macOS 26 or newer, Xcode with the
-Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`), Python 3,
-Rosetta and a finished `./setup.sh`. It
+One command, safe to run again. It needs macOS 26 or newer, Xcode (opened
+once; its Metal toolchain is downloaded when it is missing), Python 3 and a
+finished `./setup.sh` or `tools/macos/setup-arm64.sh`. Without Rosetta only the
+native ARM64 bridge is checked and built. It
 
 1. downloads `fsr4-mac-v4.7-crossover.zip` from the port's
    [v4.7 release](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v4.7)

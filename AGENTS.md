@@ -66,11 +66,11 @@ ARM64** setup, not the one `./setup.sh` makes, so it needs its own setup (about 
    stops with instructions when something is missing. The app's log of it is `target/setup.log`.
 4. **Updates:** when `main` on GitHub is newer than the commit the app was built from, an update button appears at the top
    right ("Check for updates" on the Advanced page looks at once). It runs `git pull --ff-only`, builds the app again and
-   reopens it; the next start of the game builds Silica and the Metal bridge again, so that start takes longer. With
-   FSR 4 installed, run `tools/macos/setup-arm64.sh` (or "Check again" on the setup page) after an update: it builds the
-   FSR 4 bridge again, and MetalFX upscales until then. It
-   stops when files in the checkout were changed by hand; the app's build log is `target/update.log`. An app from before
+   reopens it; the next start of the game builds Silica and the Metal bridge again, so that start takes longer. An
+   installed FSR 4 is built again then too. The update stops when files in the checkout were changed by hand; the app's build log is `target/update.log`. An app from before
    the button existed gets it by running the `curl` line once more.
+5. **FSR 4** is optional: Upscaler > FSR 4 > Install in the app runs `tools/macos/fsr4/install.sh`, which needs Xcode
+   (opened once). MetalFX upscales without it. The app's log of it is `target/fsr4-install.log`.
 
 `tools/macos/start-game.zsh` holds the launcher's defaults. They were measured on an M5 with 16 GB. On a 16 GB Mac
 it raises the GPU memory limit (`iogpu.wired_limit_mb`) to 13312 MiB until the next restart; macOS asks the user for the

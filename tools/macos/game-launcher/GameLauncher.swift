@@ -440,34 +440,48 @@ struct OptionItem: View {
     let name: String
     let options: [Option]
     @Binding var value: String
+    /// Below the options.
+    var footer: AnyView?
     @Local private var open = false
 
     var body: some View {
         let now = options.first { $0.id == value }
         BarItem(name: name, value: now?.choice.label ?? value, note: now?.note ?? "", active: open) { open.toggle() }
             .popover(isPresented: $open, arrowEdge: .top) {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(options) { o in
-                        Button { value = o.id; open = false } label: {
-                            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                                Image(systemName: "checkmark").font(.system(size: 13, weight: .bold))
-                                    .foregroundStyle(Theme.pink).opacity(o.id == value ? 1 : 0)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(o.choice.label).font(Theme.poster(20)).foregroundStyle(Theme.paper)
-                                    Text(o.detail).font(.system(size: 13)).foregroundStyle(Theme.lilac)
-                                }
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 12).padding(.vertical, 8)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(o.id == value ? .isSelected : [])
-                    }
-                }
-                .padding(8).frame(width: 330)
-                .background(Theme.ink)
+                OptionList(options: options, value: value, footer: footer) { value = $0; open = false }
             }
+    }
+}
+
+struct OptionList: View {
+    let options: [Option]
+    let value: String
+    var footer: AnyView?
+    let pick: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(options) { o in
+                Button { pick(o.id) } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        Image(systemName: "checkmark").font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(Theme.pink).opacity(o.id == value ? 1 : 0)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(o.choice.label).font(Theme.poster(20)).foregroundStyle(Theme.paper)
+                            Text(o.detail).font(.system(size: 13)).foregroundStyle(Theme.lilac)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(o.id == value ? .isSelected : [])
+            }
+            footer
+        }
+        .padding(8).frame(width: 330)
+        .background(Theme.ink)
     }
 }
 
@@ -526,6 +540,7 @@ struct ControlBar: View {
     @ObservedObject var runner: GameRunner
     @ObservedObject var setup: SetupRunner
     @ObservedObject var updater: Updater
+    @ObservedObject var fsr4: FSR4Installer
     @Binding var workshop: Bool
     @Binding var setupShown: Bool
 
@@ -540,7 +555,7 @@ struct ControlBar: View {
     private var startTitle: String {
         if building != nil { return tr("Startet", "Starting", "Démarre") }
         if runner.running { return tr("Läuft", "Running", "En cours") }
-        if setup.running { return tr("Baut …", "Building …", "En cours…") }
+        if setup.running || fsr4.running { return tr("Baut …", "Building …", "En cours…") }
         if !setup.state.ready { return tr("Einrichten", "Set up", "Installer") }
         return settings.gameFolder.isEmpty ? tr("Ordner wählen", "Choose folder", "Choisir dossier") : tr("Spielen", "Play", "Jouer")
     }
@@ -549,6 +564,7 @@ struct ControlBar: View {
         if building != nil { return tr("Das Spiel startet danach von selbst.", "The game starts by itself afterwards.", "Le jeu démarre ensuite tout seul.") }
         if let problem = settings.folderProblem { return problem.text }
         if let message = runner.message { return message.text }
+        if fsr4.running { return tr("FSR 4 wird installiert: ", "Installing FSR 4: ", "Installation de FSR 4 : ") + fsr4.step.text }
         if setup.running { return tr("Silica wird eingerichtet.", "Silica is being set up.", "Installation de Silica en cours.") }
         if !setup.state.ready { return tr("Silica ist noch nicht eingerichtet.", "Silica is not set up yet.", "Silica n’est pas encore installé.") }
         return settings.gameFolder.isEmpty ? tr("Zeig Silica den Ordner mit deinem Spiel.", "Show Silica the folder with your game.", "Indiquez à Silica le dossier de votre jeu.") : tr("Bereit", "Ready", "Prêt")
@@ -568,7 +584,9 @@ struct ControlBar: View {
                     ProgressRow(progress: p, language: settings.language)
                 } else {
                     HStack(spacing: 14) {
-                        OptionItem(name: "Upscaler", options: settings.hasFSR4 ? upscalerOptions : [upscalerOptions[1]], value: $settings.upscaler)
+                        OptionItem(name: "Upscaler", options: settings.hasFSR4 ? upscalerOptions : [upscalerOptions[1]], value: $settings.upscaler,
+                                   footer: settings.hasFSR4 ? nil : AnyView(FSR4Row(installer: fsr4, settings: settings,
+                                                                                    blocked: !setup.state.ready || setup.running || updater.state == .updating)))
                         OptionItem(name: tr("Modus", "Mode", "Mode"), options: modeOptions, value: $settings.mode)
                         OptionItem(name: tr("Ausgabe", "Output", "Sortie"), options: outputOptions, value: $settings.output)
                         BarItem(name: "Frame Generation", value: settings.frameGen ? tr("An", "On", "Activé") : tr("Aus", "Off", "Désactivé"),
@@ -581,7 +599,7 @@ struct ControlBar: View {
                 BarItem(name: tr("Technik", "Advanced", "Avancé"), value: settings.metal4 ? "Metal 4" : "Metal 3",
                         note: settings.gpuTimes ? tr("Messlauf an", "measuring run on", "mesure activée") : tr("Schalter und Läufe", "switches and runs", "options et parties"), active: workshop) { setupShown = false; workshop.toggle() }
                     .padding(.trailing, 14)
-                StartButton(title: startTitle, running: runner.running || setup.running || setupBlocked || updater.state == .updating, hasGame: !settings.gameFolder.isEmpty || !setup.state.ready) {
+                StartButton(title: startTitle, running: runner.running || setup.running || fsr4.running || setupBlocked || updater.state == .updating, hasGame: !settings.gameFolder.isEmpty || !setup.state.ready) {
                     guard setup.state.ready else {
                         workshop = false
                         if setupShown { setup.start() } else { setupShown = true }
@@ -657,6 +675,7 @@ struct Workshop: View {
     @ObservedObject var runner: GameRunner
     @Binding var shown: Bool
     @ObservedObject var updater: Updater
+    let installing: Bool
     let openSetup: () -> Void
     @Local private var logs: [URL] = []
 
@@ -681,7 +700,7 @@ struct Workshop: View {
                         LinkButton(title: tr("Silica-Ordner zeigen", "Show Silica folder", "Afficher le dossier Silica")) { NSWorkspace.shared.activateFileViewerSelecting([repoRoot]) }
                         LinkButton(title: tr("Startskript zeigen", "Show start script", "Afficher le script")) { NSWorkspace.shared.activateFileViewerSelecting([startScript]) }
                     }
-                    UpdateLink(updater: updater, blocked: runner.running)
+                    UpdateLink(updater: updater, blocked: runner.running || installing)
                 }
             }
             .frame(width: 470, alignment: .leading)
@@ -782,6 +801,7 @@ struct LauncherView: View {
     @StateObject private var runner: GameRunner
     @StateObject private var setup: SetupRunner
     @StateObject private var updater: Updater
+    @StateObject private var fsr4 = FSR4Installer()
     @Local private var workshop: Bool
     @Local private var setupShown: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -801,26 +821,26 @@ struct LauncherView: View {
             ArtView().frame(width: Theme.width, height: Theme.artHeight).clipped()
                 .overlay(alignment: .topTrailing) {
                     HStack(spacing: 12) {
-                        UpdateButton(updater: updater, blocked: runner.running || setup.running)
+                        UpdateButton(updater: updater, blocked: runner.running || setup.running || fsr4.running)
                         LanguagePicker(language: $settings.language)
                     }
                     .padding(.top, 36).padding(.trailing, 28)
                 }
             if workshop {
-                Workshop(settings: settings, runner: runner, shown: $workshop, updater: updater) { workshop = false; setupShown = true }
+                Workshop(settings: settings, runner: runner, shown: $workshop, updater: updater, installing: fsr4.running) { workshop = false; setupShown = true }
                     .transition(reduceMotion ? .opacity : .move(edge: .bottom))
             }
             if setupShown {
-                SetupPage(settings: settings, setup: setup, shown: $setupShown)
+                SetupPage(settings: settings, setup: setup, shown: $setupShown, blocked: fsr4.running)
                     .transition(reduceMotion ? .opacity : .move(edge: .bottom))
             }
-            ControlBar(settings: settings, runner: runner, setup: setup, updater: updater, workshop: $workshop, setupShown: $setupShown)
+            ControlBar(settings: settings, runner: runner, setup: setup, updater: updater, fsr4: fsr4, workshop: $workshop, setupShown: $setupShown)
                 .frame(maxHeight: .infinity, alignment: .bottom)
         }
         .animation(.easeOut(duration: 0.28), value: workshop)
         .animation(.easeOut(duration: 0.28), value: setupShown)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await updater.check() } }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in setup.stop() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in setup.stop(); fsr4.stop() }
         .ignoresSafeArea()
         .frame(width: Theme.width, height: Theme.height)
         .preferredColorScheme(.dark)

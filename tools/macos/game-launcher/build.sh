@@ -11,7 +11,7 @@ work="$src/../../../target/game-launcher"
 commit="$(git -C "$root" rev-parse HEAD 2>/dev/null || true)"
 mkdir -p "$work" "$app/Contents/MacOS" "$app/Contents/Resources"
 export CLANG_MODULE_CACHE_PATH="$work/cache"
-swiftc -target arm64-apple-macosx15.0 -O -parse-as-library "$src/GameLauncher.swift" "$src/Setup.swift" "$src/Update.swift" -o "$work/SilicaLauncher"
+swiftc -target arm64-apple-macosx15.0 -O -parse-as-library "$src/GameLauncher.swift" "$src/Setup.swift" "$src/Update.swift" "$src/FSR4.swift" -o "$work/SilicaLauncher"
 mv -f "$work/SilicaLauncher" "$app/Contents/MacOS/SilicaLauncher"
 # The background and the icon are drawn here by Artwork.swift. SILICA_LAUNCHER_ICON=<png> picks another icon.
 swiftc -target arm64-apple-macosx15.0 -O "$src/Artwork.swift" -o "$work/artwork"
