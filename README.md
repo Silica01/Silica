@@ -39,6 +39,8 @@ It downloads Silica to `~/Silica`, builds the launcher into `~/Applications` and
 
 On macOS 15 or 26, or without the launcher, use the steps below.
 
+**Tried it?** [Tell us how it runs or what went wrong](https://github.com/Silica01/Silica/issues/new/choose). The forms ask for your Mac, the settings and the log.
+
 ---
 
 ## Requirements

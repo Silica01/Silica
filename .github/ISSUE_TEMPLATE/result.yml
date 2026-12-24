@@ -1,0 +1,38 @@
+name: It runs on my Mac
+description: Tell others which Mac you have and what frame rate you get.
+title: "Result: "
+body:
+  - type: input
+    id: mac
+    attributes:
+      label: Your Mac
+      placeholder: MacBook Pro M4 Pro, 24 GB
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: "27.4"
+    validations:
+      required: true
+  - type: input
+    id: settings
+    attributes:
+      label: Settings in the launcher
+      placeholder: MetalFX, Quality, 1080p, Frame Generation off, Metal 4
+    validations:
+      required: true
+  - type: input
+    id: fps
+    attributes:
+      label: Frame rate
+      description: From the counter at the top left, after the shaders are built. Please say whether it shows FG (frame generation).
+      placeholder: about 24 in the city, 28 outside, without FG
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else?
+      description: How the setup went, how long you played, glitches, hitches.

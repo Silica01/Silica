@@ -1,0 +1,70 @@
+name: Something does not work
+description: The setup stops, the game crashes or freezes, or the picture is wrong.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing Silica! Please do not attach files of the game, and do not ask for or link to copies of it.
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where does it go wrong?
+      options:
+        - Setup or update in the launcher
+        - The game does not start
+        - Crash
+        - Freeze
+        - Wrong picture (flicker, black or missing parts)
+        - Low frame rate or hitches
+        - Sound
+        - Keyboard, mouse or controller
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens?
+      description: What you did, what you saw, and whether it happens every time. A screenshot helps.
+    validations:
+      required: true
+  - type: input
+    id: mac
+    attributes:
+      label: Your Mac
+      placeholder: MacBook Air M3, 16 GB
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: "27.4"
+    validations:
+      required: true
+  - type: input
+    id: settings
+    attributes:
+      label: Settings in the launcher
+      placeholder: MetalFX, Quality, 1080p, Frame Generation off, Metal 4
+  - type: dropdown
+    id: first
+    attributes:
+      label: Was it the first start?
+      description: The first start builds all shaders. It takes 10 minutes or more at a very low frame rate, which is expected.
+      options:
+        - "No"
+        - "Yes"
+        - It did not get that far
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: |
+        Drag the file in here.
+        - A run of the game: Advanced > Runs > In Finder
+        - The setup: `target/setup.log` in Silica's folder (Advanced > Show Silica folder)
+        - An update: `target/update.log`; FSR 4: `target/fsr4-install.log`
+
+        Logs can contain your Mac's user name in folder paths. Look through the file before you post it, since issues are public.
