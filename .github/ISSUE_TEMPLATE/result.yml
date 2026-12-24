@@ -20,7 +20,7 @@ body:
     id: settings
     attributes:
       label: Settings in the launcher
-      placeholder: MetalFX, Quality, 1080p, Frame Generation off, Metal 4
+      placeholder: MetalFX, Quality, 1080p, Frame Generation off, Metal 4 off
     validations:
       required: true
   - type: input

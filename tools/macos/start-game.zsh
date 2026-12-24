@@ -43,7 +43,12 @@ if [ "$(sysctl -n hw.memsize)" = 17179869184 ] && [ "$(sysctl -n iogpu.wired_lim
     fi || echo "GPU memory limit not changed; the game starts anyway."
 fi
 
-export SILICA_SET=${SILICA_SET:-16gb}
+# What depends on the Mac's memory: tools/macos/sets/32gb.txt from 32 GB on, else 16gb.txt (24 GB too). SILICA_SET names
+# the other one.
+if [ -z "${SILICA_SET:-}" ]; then
+    if [ "$(sysctl -n hw.memsize)" -ge 34359738368 ]; then SILICA_SET=32gb; else SILICA_SET=16gb; fi
+fi
+export SILICA_SET
 export SILICA_OUTPUT=${SILICA_OUTPUT:-1920x1080}
 # 20 Dec: FSR 4 (tools/macos/fsr4, model v4.7 in ~/Library/Application Support/Silica/fsr4-native-macos-v4.7, bridge
 # target/metal-arm64-fsr4) upscales in MetalFX temporal's place, at quality (1280x720 rendered). Run 0310: 21.0 fps,
@@ -130,7 +135,9 @@ export SILICA_SHADOW_26=${SILICA_SHADOW_26:-1}
 # blits coalesced (=2, as upstream's launcher), and stage-scoped barriers from the title's enhanced barriers. Run
 # play-2026-12-20-0154: 23.4 fps, GPU 35.3 ms, 0 errors, picture checked by the user (Metal 3, 0116: 23.4 fps,
 # 34.6 ms): no gain yet, on by the user's choice. SILICA_METAL4_CMD=0 goes back to Metal 3.
-export SILICA_METAL4_CMD=${SILICA_METAL4_CMD:-1}
+# 24 Dec: off by default. A tester's M5 with 32 GB (macOS 27.0.1) loaded a save into a black picture with it, and into the
+# game without it; the ~4 s stalls came with it only.
+export SILICA_METAL4_CMD=${SILICA_METAL4_CMD:-0}
 export SILICA_MTL4_BLIT_COALESCE=${SILICA_MTL4_BLIT_COALESCE:-2}
 export SILICA_METAL_SCOPED_BARRIERS=${SILICA_METAL_SCOPED_BARRIERS:-1}
 # 20 Dec: the drawable passes detached from the next frame (PRESENT_DETACH) and on a queue of their own
@@ -187,7 +194,7 @@ export SILICA_METAL_TEX_HEAP_CACHE=${SILICA_METAL_TEX_HEAP_CACHE:-1}
 export SILICA_PACKET_REUSE=${SILICA_PACKET_REUSE:-1}
 export SILICA_METAL_HEAP_ASSIST=${SILICA_METAL_HEAP_ASSIST:-1}
 export SILICA_DSTORAGE_MEMCACHE=${SILICA_DSTORAGE_MEMCACHE:-1}
-export SILICA_DSTORAGE_MEMCACHE_MB=${SILICA_DSTORAGE_MEMCACHE_MB:-256}
+[ "$SILICA_SET" = 32gb ] || export SILICA_DSTORAGE_MEMCACHE_MB=${SILICA_DSTORAGE_MEMCACHE_MB:-256}   # the 32gb set has its own
 export SILICA_DSTORAGE_BATCH=${SILICA_DSTORAGE_BATCH:-1}
 export SILICA_HANDLE_FIX=${SILICA_HANDLE_FIX:-1}
 export SILICA_XINPUT_ASYNC=${SILICA_XINPUT_ASYNC:-1}
@@ -281,7 +288,7 @@ export SILICA_METAL_SHADOW_REFRESH=${SILICA_METAL_SHADOW_REFRESH:-shown}
 # Buffer view entries kept per recording thread while no wrap moves (~51,000 slots a frame). 0 turns it off.
 export SILICA_METAL_BUFFER_CACHE=${SILICA_METAL_BUFFER_CACHE:-1}
 # Streamed mip levels kept for the next look: 320 MiB in place of 128 (less texture pop-in, up to 192 MB more memory).
-export SILICA_KEPT_MIPS_MB=${SILICA_KEPT_MIPS_MB:-160}
+[ "$SILICA_SET" = 32gb ] || export SILICA_KEPT_MIPS_MB=${SILICA_KEPT_MIPS_MB:-160}   # the 32gb set has its own
 # World detail drawn to 0.7 of the title's distance: far things appear later. Wins over "Object detail distance" in
 # the F10 menu; empty (SILICA_DRAW_SCALE=) leaves it to the menu.
 # 17 Dec: briefly off for compute rays, back to 0.7 with the stand-in lighting.
@@ -338,7 +345,7 @@ fi
 cd "$SILICA" || exit 1
 tag="play-$(date +%Y-%m-%d-%H%M)"
 if [ "$SILICA_WINE_ARM64" = 1 ]; then host="ARM64 + CrossArchitecture"; else host="Rosetta"; fi
-echo "Silica startet ($host, Ausgabe $SILICA_OUTPUT, Upscaler $SILICA_UPSCALER_MODE, FSR 4 ${SILICA_FSR4}, Frame Generation ${SILICA_METALFX_FG}, Metal 4 ${SILICA_METAL4_CMD}). Log: $SILICA/bench-logs/$tag.log"
+echo "Silica startet ($host, Ausgabe $SILICA_OUTPUT, Upscaler $SILICA_UPSCALER_MODE, Speicherprofil $SILICA_SET, FSR 4 ${SILICA_FSR4}, Frame Generation ${SILICA_METALFX_FG}, Metal 4 ${SILICA_METAL4_CMD}). Log: $SILICA/bench-logs/$tag.log"
 # Read by the Silica Launcher app (tools/macos/game-launcher) to offer the run's log.
 echo "LOG: $SILICA/bench-logs/$tag.log"
 bash tools/macos/play-logged.sh "$tag"

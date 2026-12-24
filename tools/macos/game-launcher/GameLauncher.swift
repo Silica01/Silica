@@ -167,10 +167,12 @@ final class LauncherSettings: ObservableObject {
     @AppStorage("upscalerMode") var mode = "quality"
     @AppStorage("output") var output = "1920x1080"
     @AppStorage("frameGen") var frameGen = false
-    @AppStorage("metal4") var metal4 = true
+    @AppStorage("metal4") var metal4 = false
     @AppStorage("gpuTimes") var gpuTimes = false
     @AppStorage("texCompress") var texCompress = false
     @AppStorage("prebuild") var prebuild = false
+    /// The memory profile: a set's name (tools/macos/sets), or empty for the one that fits this Mac.
+    @AppStorage("memory") var memory = ""
     @AppStorage(Language.key) private var chosenLanguage = ""
     @AppStorage("gameFolder") private var chosenFolder = ""
     /// Why the folder chosen last was not taken.
@@ -223,6 +225,7 @@ final class LauncherSettings: ObservableObject {
             "SILICA_PREWARM": prebuild ? "full" : "0",
         ]
         if gpuTimes { env["SILICA_METAL_GPU_TIMES"] = "1" }
+        if !memory.isEmpty { env["SILICA_SET"] = memory }
         return env
     }
 
@@ -652,6 +655,48 @@ struct SwitchRow: View {
     }
 }
 
+/// The memory profile: the one for this Mac, or one of the two by hand.
+struct MemoryRow: View {
+    @Binding var memory: String
+    var gigabytes = Int((Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824).rounded())
+
+    private var choices: [Choice] { [Choice(label: "Auto", value: ""), Choice(label: "16 GB", value: "16gb"), Choice(label: "32 GB +", value: "32gb")] }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(tr("Speicherprofil", "Memory profile", "Profil de mémoire")).font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.paper)
+                Text(detail).font(.system(size: 13)).foregroundStyle(memory == "32gb" && gigabytes < 32 ? Theme.sun : Theme.lilac)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 2) {
+                ForEach(choices, id: \.self) { c in
+                    Button { memory = c.value } label: {
+                        Text(c.label).font(.system(size: 13, weight: .bold)).foregroundStyle(c.value == memory ? Theme.ink : Theme.paper)
+                            .frame(width: 58, height: 26)
+                            .background(c.value == memory ? Theme.paper : .clear, in: RoundedRectangle(cornerRadius: 4))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).accessibilityAddTraits(c.value == memory ? .isSelected : [])
+                }
+            }
+            .padding(3).background(Theme.raised, in: RoundedRectangle(cornerRadius: 6))
+        }
+    }
+
+    private var detail: String {
+        switch memory {
+        case "16gb": tr("Spart Speicher. Auch für 24 GB.", "Saves memory. For 24 GB too.", "Économise la mémoire. Aussi pour 24 Go.")
+        case "32gb" where gigabytes < 32: tr("Zu viel für diesen Mac mit \(gigabytes) GB.", "Too much for this Mac with \(gigabytes) GB.", "Trop pour ce Mac avec \(gigabytes) Go.")
+        case "32gb": tr("Behält mehr im Speicher, lädt weniger nach.", "Keeps more in memory, reloads less.", "Garde plus en mémoire, recharge moins.")
+        default: gigabytes >= 32
+            ? tr("Dieser Mac hat \(gigabytes) GB: Profil 32 GB +.", "This Mac has \(gigabytes) GB: profile 32 GB +.", "Ce Mac a \(gigabytes) Go : profil 32 GB +.")
+            : tr("Dieser Mac hat \(gigabytes) GB: Profil 16 GB.", "This Mac has \(gigabytes) GB: profile 16 GB.", "Ce Mac a \(gigabytes) Go : profil 16 GB.")
+        }
+    }
+}
+
 /// Text that opens something.
 struct LinkButton: View {
     let title: String
@@ -684,7 +729,8 @@ struct Workshop: View {
             VStack(alignment: .leading, spacing: 24) {
                 Text(tr("Technik", "Advanced", "Avancé")).font(Theme.poster(40)).foregroundStyle(Theme.paper)
                 Group {
-                    SwitchRow(title: "Metal 4", detail: tr("Neuer Befehlsweg zur GPU. Aus nimmt den Weg über Metal 3.", "New command path to the GPU. Off takes the path over Metal 3.", "Nouvelle voie de commande vers le GPU. Désactivé : passe par Metal 3."), on: $settings.metal4)
+                    SwitchRow(title: "Metal 4", detail: tr("Neuer Befehlsweg zur GPU, noch im Test. Bei schwarzem Bild oder Standbildern ausschalten.", "New command path to the GPU, still being tested. Turn it off if the picture is black or freezes.", "Nouvelle voie de commande vers le GPU, encore en test. À désactiver si l’image est noire ou se fige."), on: $settings.metal4)
+                    MemoryRow(memory: $settings.memory)
                     SwitchRow(title: tr("Pipelines vor dem Start bauen", "Build pipelines before the start", "Construire les pipelines avant le démarrage"),
                               detail: tr("Beim ersten Mal rund 6 Minuten, danach nur fehlende. Weniger Hänger im Spiel.", "About 6 minutes the first time, later only missing ones. Fewer hitches in the game.", "Environ 6 minutes la première fois, ensuite seulement ceux qui manquent. Moins de saccades en jeu."), on: $settings.prebuild)
                     SwitchRow(title: tr("Texturkompression (Test)", "Texture compression (test)", "Compression des textures (test)"),

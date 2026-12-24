@@ -105,7 +105,7 @@ To quit: the game's own menu, or close the window. If it hangs:
 | Quality levels | The game's own for every setting |
 | Frame-rate counter | On |
 | Controls | PC keyboard and mouse; click the window to capture the mouse, F8 or Option+Esc releases it; Force Touch trackpad pressure is throttle and brake while driving; game pads work; a DualSense paired over Bluetooth is read natively (`SILICA_DUALSENSE=1`: PlayStation symbols, adaptive triggers, light bar, touchpad on the map, F10 → DualSense) |
-| Memory | On Macs with 32 GB or less, Metal may hold 45 % of memory; use `SILICA_SET=16gb` on a 16 GB Mac, which also gives unused textures up near the device's working set (`SILICA_METAL_GOVERNOR=1`) |
+| Memory | On Macs with 32 GB or less, Metal may hold 45 % of memory; the launcher app picks a memory profile by itself (`16gb` below 32 GB, `32gb` from there on; the latter is not measured yet). With the scripts use `SILICA_SET=16gb` on a 16 GB Mac, which also gives unused textures up near the device's working set (`SILICA_METAL_GOVERNOR=1`) |
 
 ## Tuning
 
