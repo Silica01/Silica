@@ -219,7 +219,8 @@ static id<MTLBinaryArchive> archive_for(int k)
 // in this process, so every run's save wiped what earlier runs (and the SILICA_PREWARM pre-build) had kept: mesh
 // 537 MB -> 2.8 MB, render 72 MB -> 1.1 MB after one game. Now the files of earlier runs are only read; a run adds
 // to an empty archive of its own, saved as a new file beside them, and pipelines are looked up in all of them.
-// SILICA_METAL_ARCHIVE_SHARDS (16) files a kind keeps, the newest; older ones are deleted at loading.
+// SILICA_METAL_ARCHIVE_SHARDS (64) files a kind keeps. Past that the smallest go at loading, never one of the 8 newest:
+// by age alone (16 files, until 24 Dec) short runs' small files pushed out the pre-build's 540 MB one.
 static NSArray<id<MTLBinaryArchive>> *kind_lookup[4];
 static NSArray<id<MTLBinaryArchive>> *archives_for(int k)
 {
@@ -229,8 +230,22 @@ static NSArray<id<MTLBinaryArchive>> *archives_for(int k)
 static int archive_shards(void)
 {
     static int n = 0;
-    if (!n) { const char *e = getenv("SILICA_METAL_ARCHIVE_SHARDS"); n = e && atoi(e) > 0 ? atoi(e) : 16; }
+    if (!n) { const char *e = getenv("SILICA_METAL_ARCHIVE_SHARDS"); n = e && atoi(e) > 0 ? atoi(e) : 64; }
     return n;
+}
+// Which of a kind's files go, given their sizes newest first: the smallest past `keep`, the older of two alike.
+static NSIndexSet *archive_shards_to_drop(NSArray<NSNumber *> *sizes, int keep)
+{
+    NSMutableIndexSet *drop = [NSMutableIndexSet indexSet];
+    int fresh = keep < 8 ? keep : 8;
+    for (int over = (int)sizes.count - keep; over > 0; over--) {
+        NSUInteger pick = NSNotFound;
+        for (NSUInteger i = (NSUInteger)fresh; i < sizes.count; i++)
+            if (![drop containsIndex:i] && (pick == NSNotFound || sizes[i].unsignedLongLongValue <= sizes[pick].unsignedLongLongValue)) pick = i;
+        if (pick == NSNotFound) break;
+        [drop addIndex:pick];
+    }
+    return drop;
 }
 static pthread_rwlock_t archive_lock = PTHREAD_RWLOCK_INITIALIZER;
 static dispatch_queue_t archive_save_queue;
@@ -348,9 +363,12 @@ static void init_cache(void)
                 return [db compare:da];
             }];
             NSMutableArray<id<MTLBinaryArchive>> *loaded = [NSMutableArray array];
+            NSMutableArray<NSNumber *> *sizes = [NSMutableArray array];
+            for (NSString *f in files) [sizes addObject:@([fm attributesOfItemAtPath:f error:nil].fileSize)];
+            NSIndexSet *drop = archive_shards_to_drop(sizes, archive_shards());
             u64 bytes = 0;
             for (NSUInteger i = 0; i < files.count; i++) {
-                if ((int)i >= archive_shards()) { [fm removeItemAtPath:files[i] error:nil]; continue; }
+                if ([drop containsIndex:i]) { [fm removeItemAtPath:files[i] error:nil]; continue; }
                 MTLBinaryArchiveDescriptor *kd = [MTLBinaryArchiveDescriptor new];
                 kd.url = [NSURL fileURLWithPath:files[i]];
                 NSError *le = nil;
