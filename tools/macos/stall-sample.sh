@@ -2,10 +2,12 @@
 # Samples the title with macOS's `sample` while it stands still: tools/macos/stall-sample.sh <log> <launcher's pid>.
 # The log's "Silica: stall: no frame for 500 ms" line (SILICA_METAL_HITCH_MS) starts one; it shows every thread's native
 # stack, Wine's side included, which the stack dump in the log cannot (it waits for the same locks). Files go beside
-# the log as <log without .log>-stall-<n>.txt, at most SILICA_STALL_SAMPLES (12) a run. play-logged.sh starts it.
+# the log as <log without .log>-stall-<n>.txt, at most SILICA_STALL_SAMPLES a run. play-logged.sh starts it.
+# Off unless that is set (12 is a good number): `sample` seems to hold the title for most of its second (9 to 16 samples
+# taken where 200 were asked for), which made one stall into several and the sound crackle as the world was entered.
 set -u
 log="${1:?the log}"; parent="${2:?the launcher pid}"
-most="${SILICA_STALL_SAMPLES:-12}"
+most="${SILICA_STALL_SAMPLES:-0}"
 [ "$most" -gt 0 ] 2>/dev/null || exit 0
 seen=0; taken=0; pid=
 while kill -0 "$parent" 2>/dev/null && [ "$taken" -lt "$most" ]; do

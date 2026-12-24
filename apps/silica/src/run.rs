@@ -419,6 +419,8 @@ pub fn run(
         crate::handle_table::install(image.base())
     };
     crate::hooks::fence_wait(hash.as_str(), image.base());
+    // The sound output kept open over short stalls. SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { silica_hle::modules::audio::steady::install(hash.as_str(), image.base()) };
     // Rewrites of hot title code (`SILICA_TITLE_FIXES`, from PengVIn). SAFETY: the mapped title image, which stays
     // mapped; no title thread runs yet.
     #[cfg(windows)]
