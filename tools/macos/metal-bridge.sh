@@ -1812,23 +1812,15 @@ static NTSTATUS make_layer(void *p)
 
 // The present pass: a full-screen triangle that samples the plane at the
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
-// an optional live FPS HUD pill (disable with SILICA_METAL_FPS_OVERLAY=0).
-static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline, panel_opaque_pipeline;
+// an optional live frame-rate counter (disable with SILICA_METAL_FPS_OVERLAY=0).
+static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, panel_pipeline, panel_opaque_pipeline;
 // SILICA_METAL_PRESENT_MERGE (on unless 0): the nearest present and the UI overlay drawn by one pass
 // (present_overlay_fragment) instead of a second, blended full-screen pass.
 static id<MTLRenderPipelineState> present_overlay_pipeline;
-// The counter's rows: 0 the frame rate and time,
-// 1 the Mac's CPU and the program's memory, 2 and 3 the shader queue while pipelines are being made, with a bar under
-// them. 32 glyphs a row; a glyph's top bit marks it dim (labels, units), the next one marks it on a chip of its own
-// (Silica's: frame generation making frames).
-struct fps_hud_uniform {
+// Where a panel (entry 18's, or the frame-rate counter) goes: its rectangle in the drawable's pixels.
+struct panel_rect {
     float rect[4];
     float inv_target[4];
-    float color[4];
-    uint32_t count0, fps_chars, count1, count2;
-    uint32_t count3, bar_on;
-    float bar_frac, bar_w;
-    uint8_t chars[128];
 };
 static NSString *const PRESENT_SOURCE = @
     "#include <metal_stdlib>\n"
@@ -1862,127 +1854,13 @@ static NSString *const PRESENT_SOURCE = @
     "    uint2 at = min(uint2(v.uv * float2(size)), size - 1);\n"
     "    return plane.read(at);\n"
     "}\n"
-    "struct FpsHud {\n"
-    "    float4 rect;\n"
-    "    float4 inv_target;\n"
-    "    float4 color;\n"
-    "    uint count0, fps_chars, count1, count2;\n"
-    "    uint count3, bar_on;\n"
-    "    float bar_frac, bar_w;\n"
-    "    uchar chars[128];\n"
-    "};\n"
-    "constant uchar kHudGlyphs[45][7] = {\n"
-    "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
-    "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
-    "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
-    "    {0x0E,0x11,0x01,0x06,0x01,0x11,0x0E},\n" // 3
-    "    {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02},\n" // 4
-    "    {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E},\n" // 5
-    "    {0x0E,0x10,0x1E,0x11,0x11,0x11,0x0E},\n" // 6
-    "    {0x1F,0x01,0x02,0x04,0x08,0x08,0x08},\n" // 7
-    "    {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E},\n" // 8
-    "    {0x0E,0x11,0x11,0x0F,0x01,0x01,0x0E},\n" // 9
-    "    {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C},\n" // 10: .
-    "    {0x00,0x00,0x00,0x00,0x00,0x00,0x00},\n" // 11: space
-    "    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10},\n" // 12: F
-    "    {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10},\n" // 13: P
-    "    {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E},\n" // 14: S
-    "    {0x00,0x00,0x1A,0x15,0x15,0x11,0x11},\n" // 15: m
-    "    {0x00,0x00,0x0F,0x10,0x0E,0x01,0x1E},\n" // 16: s
-    "    {0x00,0x00,0x00,0x1F,0x00,0x00,0x00},\n" // 17: -
-    "    {0x00,0x00,0x00,0x04,0x00,0x00,0x00},\n" // 18: dot sep
-    "    {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E},\n" // 19: C
-    "    {0x11,0x11,0x11,0x11,0x11,0x11,0x0E},\n" // 20: U
-    "    {0x18,0x19,0x02,0x04,0x08,0x13,0x03},\n" // 21: %
-    "    {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11},\n" // 22: R
-    "    {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11},\n" // 23: A
-    "    {0x11,0x1B,0x15,0x15,0x11,0x11,0x11},\n" // 24: M
-    "    {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F},\n" // 25: G
-    "    {0x00,0x00,0x0E,0x11,0x11,0x11,0x0E},\n" // 26: o
-    "    {0x00,0x00,0x1E,0x11,0x1E,0x10,0x10},\n" // 27: p
-    "    {0x04,0x00,0x0C,0x04,0x04,0x04,0x0E},\n" // 28: i
-    "    {0x0C,0x04,0x04,0x04,0x04,0x04,0x0E},\n" // 29: l
-    "    {0x00,0x00,0x1E,0x11,0x11,0x11,0x11},\n" // 30: n
-    "    {0x00,0x00,0x0F,0x11,0x0F,0x01,0x0E},\n" // 31: g
-    "    {0x1F,0x04,0x04,0x04,0x04,0x04,0x04},\n" // 32: T
-    "    {0x00,0x00,0x0E,0x11,0x1F,0x10,0x0E},\n" // 33: e
-    "    {0x00,0x00,0x11,0x0A,0x04,0x0A,0x11},\n" // 34: x
-    "    {0x04,0x04,0x0E,0x04,0x04,0x05,0x02},\n" // 35: t
-    "    {0x00,0x00,0x11,0x11,0x11,0x11,0x0F},\n" // 36: u
-    "    {0x00,0x00,0x16,0x19,0x10,0x10,0x10},\n" // 37: r
-    "    {0x10,0x10,0x16,0x19,0x11,0x11,0x11},\n" // 38: h
-    "    {0x00,0x00,0x0E,0x01,0x0F,0x11,0x0F},\n" // 39: a
-    "    {0x01,0x01,0x0D,0x13,0x11,0x11,0x0F},\n" // 40: d
-    "    {0x06,0x09,0x08,0x1C,0x08,0x08,0x08},\n" // 41: f
-    "    {0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00},\n" // 42: :
-    "    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F},\n" // 43: E
-    "    {0x11,0x11,0x11,0x1F,0x11,0x11,0x11},\n" // 44: H
-    "};\n"
-    // The glyph cell at `gp` (glyph pixels from the text's corner): its row (10 glyph pixels apart), its index in the
-    // row and its raw code, with `ry` the cell's line (-1 to 8: a chip reaches a pixel above and below the glyph).
-    "static inline bool hud_cell(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out, thread int &ry_out, thread uchar &raw_out) {\n"
-    "    if (gp.x < 0 || gp.y < -1) return false;\n"
-    "    uint yy = uint(gp.y + 1);\n"
-    "    uint row = yy / 10u;\n"
-    "    int ry = int(yy % 10u) - 1;\n"
-    "    if (row > 3u) return false;\n"
-    "    uint cnt = row == 0u ? h.count0 : row == 1u ? h.count1 : row == 2u ? h.count2 : h.count3;\n"
-    "    uint ci = uint(gp.x) / 6u;\n"
-    "    if (ci >= cnt) return false;\n"
-    "    row_out = row; ci_out = ci; ry_out = ry;\n"
-    "    raw_out = h.chars[row * 32u + ci];\n"
-    "    return true;\n"
-    "}\n"
-    "static inline bool hud_lit(int2 gp, int ry, uchar raw) {\n"
-    "    uint gx = uint(gp.x) % 6u;\n"
-    "    uchar g = raw & 0x3Fu;\n"
-    "    if (ry < 0 || ry >= 7 || gx >= 5u || g >= 45u) return false;\n"
-    "    return ((kHudGlyphs[g][ry] >> (4u - gx)) & 1u) != 0u;\n"
-    "}\n"
-    "vertex V fps_hud_vertex(uint id [[vertex_id]], constant FpsHud &h [[buffer(0)]]) {\n"
+    "struct PanelRect { float4 rect; float4 inv_target; };\n"
+    "vertex V panel_vertex(uint id [[vertex_id]], constant PanelRect &h [[buffer(0)]]) {\n"
     "    const float2 c[6] = { float2(0,0), float2(1,0), float2(0,1), float2(1,0), float2(1,1), float2(0,1) };\n"
     "    float2 k = c[id];\n"
     "    float2 px = h.rect.xy + k * h.rect.zw;\n"
     "    float2 ndc = float2(px.x * h.inv_target.x * 2.0 - 1.0, 1.0 - px.y * h.inv_target.y * 2.0);\n"
     "    V o; o.position = float4(ndc, 0.0, 1.0); o.uv = k * h.rect.zw; return o;\n"
-    "}\n"
-    "fragment float4 fps_hud_fragment(V v [[stage_in]], constant FpsHud &h [[buffer(0)]]) {\n"
-    "    float sc = h.inv_target.z;\n"
-    "    float radius = 3.5 * sc;\n"
-    "    float2 half_sz = h.rect.zw * 0.5;\n"
-    "    float2 q = abs(v.uv - half_sz) - (half_sz - radius);\n"
-    "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;\n"
-    "    if (d > 0.5) discard_fragment();\n"
-    "    float edge_a = clamp(0.5 - d, 0.0, 1.0);\n"
-    "    float border = smoothstep(-1.5, -0.5, d);\n"
-    "    float4 bg = mix(float4(0.05, 0.07, 0.10, 0.76), float4(1.0, 1.0, 1.0, 0.24), border);\n"
-    "    bg.a *= edge_a;\n"
-    "    int2 gp = int2(floor((v.uv - float2(5.0 * sc, 3.0 * sc)) / sc));\n"
-    "    uint row = 0, ci = 0; int ry = 0; uchar raw = 0;\n"
-    "    if (hud_cell(gp, h, row, ci, ry, raw)) {\n"
-    // Frame generation's chip: dark glyphs on a bright cyan cell, a pixel taller than the glyphs each way.
-    "        if ((raw & 0x40u) != 0u && ry <= 7) {\n"
-    "            return hud_lit(gp, ry, raw) ? float4(0.02, 0.05, 0.08, edge_a) : float4(0.25, 0.86, 1.00, 0.97 * edge_a);\n"
-    "        }\n"
-    "        if (hud_lit(gp, ry, raw)) {\n"
-    "            bool dim = (raw & 0x80u) != 0u;\n"
-    "            float3 fg = (row == 0u && ci < h.fps_chars) ? h.color.rgb\n"
-    "                      : (row >= 2u) ? float3(1.00, 0.80, 0.30) : float3(0.93, 0.95, 0.98);\n"
-    "            if (dim) fg = (row >= 2u) ? float3(0.72, 0.62, 0.42) : float3(0.52, 0.57, 0.65);\n"
-    "            return float4(fg, 0.98 * edge_a);\n"
-    "        }\n"
-    "    }\n"
-    // The shader queue's progress: a thin bar under the last row.
-    "    if (h.bar_on != 0u && gp.y >= 39 && gp.y < 41 && gp.x >= 0 && float(gp.x) < h.bar_w) {\n"
-    "        bool full = float(gp.x) < h.bar_w * h.bar_frac;\n"
-    "        return full ? float4(1.00, 0.80, 0.30, 0.95 * edge_a) : float4(1.0, 1.0, 1.0, 0.14 * edge_a);\n"
-    "    }\n"
-    "    int2 sp = gp - int2(1, 1);\n"
-    "    uint srow = 0, sci = 0; int sry = 0; uchar sraw = 0;\n"
-    "    if (hud_cell(sp, h, srow, sci, sry, sraw) && (sraw & 0x40u) == 0u && hud_lit(sp, sry, sraw)) {\n"
-    "        return float4(0.0, 0.0, 0.0, 0.85 * edge_a);\n"
-    "    }\n"
-    "    return bg;\n"
     "}\n"
     // A panel of the layer's own (entry 18): its texels as they are, one to a pixel of the drawable.
     "fragment float4 panel_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
@@ -2002,49 +1880,6 @@ static int fps_overlay_enabled(void)
 {
     if (fps_overlay_on < 0) fps_overlay_on = fps_overlay_env();
     return fps_overlay_on;
-}
-
-static uint8_t hud_char_code(char ch)
-{
-    if (ch >= '0' && ch <= '9') return (uint8_t)(ch - '0');
-    switch (ch) {
-    case '.': return 10;
-    case ' ': return 11;
-    case 'F': return 12;
-    case 'P': return 13;
-    case 'S': return 14;
-    case 'm': return 15;
-    case 's': return 16;
-    case '-': return 17;
-    case '|': return 18;
-    case 'C': return 19;
-    case 'U': return 20;
-    case '%': return 21;
-    case 'R': return 22;
-    case 'A': return 23;
-    case 'M': return 24;
-    case 'G': return 25;
-    case 'o': return 26;
-    case 'p': return 27;
-    case 'i': return 28;
-    case 'l': return 29;
-    case 'n': return 30;
-    case 'g': return 31;
-    case 'T': return 32;
-    case 'e': return 33;
-    case 'x': return 34;
-    case 't': return 35;
-    case 'u': return 36;
-    case 'r': return 37;
-    case 'h': return 38;
-    case 'a': return 39;
-    case 'd': return 40;
-    case 'f': return 41;
-    case ':': return 42;
-    case 'E': return 43;
-    case 'H': return 44;
-    default:  return 11;
-    }
 }
 
 // When frame generation presented each of its last made frames, for the counter (to show the rate frame generation
@@ -2086,8 +1921,21 @@ static int hud_read_thermal_level(void)
     return (int)[NSProcessInfo processInfo].thermalState;
 }
 
-// The counter of a real frame. `fg_armed`: frame generation is on and this Mac has it (whether or not it made frames).
-static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float target_h, int fg_armed)
+#include "panel-draw.h"
+#include "hud.h"
+// The counter's picture. Its pixels are drawn on a queue of their own, so that no present waits for them; the presenting
+// thread makes the texture of them.
+static os_unfair_lock hud_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableData *hud_ready;
+static size_t hud_ready_w, hud_ready_h;
+static int hud_drawing;
+static id<MTLTexture> hud_tex;
+static float hud_scale = 1.0f;
+
+// A real frame was presented to a drawable `target_h` pixels high: counts it, and has the counter drawn again when what
+// it says changed, five times a second at most. `fg_armed`: frame generation is on and this Mac has it (whether or not it
+// made frames).
+static void hud_frame(float target_h, int fg_armed)
 {
     static u64 ts[64];
     static int head = 0, count = 0;
@@ -2104,6 +1952,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     head = (head + 1) & 63;
     if (count < 64) count++;
 
+    int fresh = 0;
     if (count >= 2 && (last_update == 0 || now - last_update >= 200000000ull)) {
         // Walk back up to ~500 ms (at least 2 samples) for a smooth live reading.
         int n = 1;
@@ -2123,6 +1972,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
             for (int i = 0; i < 64; i++) if (fg_shown_ts[i] > oldest && fg_shown_ts[i] <= now) made++;
             disp_shown = made ? (double)(n - 1 + made) / dt : -1.0;
             last_update = now;
+            fresh = 1;
         }
     }
 
@@ -2159,39 +2009,6 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         disp_thermal = thermal;
     }
 
-    // Rows are text with '\x01' switching dim (labels, units) on and off and '\x02' frame generation's chip.
-    char row0[64], row1[48], row2[48], row3[48];
-    int fps_len = 4;
-    if (disp_fps >= 0.0) {
-        double f = disp_fps > 999.9 ? 999.9 : disp_fps;
-        double m = disp_ms > 999.9 ? 999.9 : disp_ms;
-        fps_len = snprintf(row0, sizeof(row0), "%4.1f", f);
-        if (fps_len < 0 || fps_len > 8) fps_len = 5;
-        if (disp_shown >= 0.0) {
-            // Frame generation making frames ("40 FG", not "20 FPS 40 FG"): the rate the window
-            // shows, on its chip in place of the title's rate, then the title's frame time.
-            double g = disp_shown > 999.9 ? 999.9 : disp_shown;
-            fps_len = 0;
-            snprintf(row0, sizeof(row0), "\x02 %4.1f FG \x02\x01 | \x01%4.1f\x01 ms", g, m);
-        } else if (fg_armed) {
-            // On, but no frame made in the last half second (a menu, a loading screen, a history starting over).
-            snprintf(row0 + fps_len, sizeof(row0) - (size_t)fps_len, "\x01 FPS | \x01%4.1f\x01 ms | FG idle", m);
-        } else {
-            snprintf(row0 + fps_len, sizeof(row0) - (size_t)fps_len, "\x01 FPS | \x01%4.1f\x01 ms", m);
-        }
-    } else {
-        snprintf(row0, sizeof(row0), "--.-\x01 FPS | \x01--.-\x01 ms");
-    }
-    char cpu[8], ram[8];
-    if (disp_cpu >= 0.0) snprintf(cpu, sizeof(cpu), "%3.0f%%", disp_cpu); else snprintf(cpu, sizeof(cpu), " --%%");
-    if (disp_ram_gb >= 0.0) snprintf(ram, sizeof(ram), "%4.1fG", disp_ram_gb > 99.9 ? 99.9 : disp_ram_gb);
-    else snprintf(ram, sizeof(ram), "--.-G");
-    if (disp_thermal >= 0)
-        snprintf(row1, sizeof(row1), "\x01" "CPU\x01 %s\x01 | RAM\x01 %s\x01 | HEAT\x01 %d", cpu, ram,
-                 disp_thermal > 9 ? 9 : disp_thermal);
-    else
-        snprintf(row1, sizeof(row1), "\x01" "CPU\x01 %s\x01 | RAM\x01 %s", cpu, ram);
-
     // The shader queue: a session runs from the first queued pipeline until the queue has been empty for 3 s. Its rows
     // are shown while pipelines are queued and 0.75 s after (so a queue emptied and filled again does not blink). ETA
     // from the last 20 s of progress.
@@ -2216,87 +2033,97 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         rate_head = (rate_head + 1) % 48;
         if (rate_n < 48) rate_n++;
     }
-    row2[0] = row3[0] = 0;
-    float bar_frac = 0.0f;
-    if (compiling && sess_start != 0) {
-        u64 done_s = pipes_done > sess_done0 ? pipes_done - sess_done0 : 0;
-        snprintf(row2, sizeof(row2), "Shaders %llu\x01 left | \x01%llu\x01 done",
-                 (unsigned long long)pipes_left, (unsigned long long)done_s);
-        u64 spent = (now - sess_start) / 1000000000ull;
+    if (!fresh) return;
+
+    struct hud_values v = { .fps = disp_fps, .ms = disp_ms, .shown = disp_shown, .cpu = disp_cpu, .ram_gb = disp_ram_gb,
+                            .thermal = disp_thermal, .fg_armed = fg_armed, .compiling = compiling && sess_start != 0, .eta = -1.0 };
+    if (v.compiling) {
+        v.left = pipes_left;
+        v.done = pipes_done > sess_done0 ? pipes_done - sess_done0 : 0;
+        v.spent = (now - sess_start) / 1000000000ull;
         double rate = 0.0;
         if (rate_n >= 4) {
             int newest = (rate_head + 47) % 48, oldest = (rate_head + 48 - rate_n) % 48;
             double dt = (double)(rate_t[newest] - rate_t[oldest]) * 1e-9;
             if (dt > 0.5 && rate_d[newest] >= rate_d[oldest]) rate = (double)(rate_d[newest] - rate_d[oldest]) / dt;
         }
-        char eta[16];
-        if (pipes_left == 0) snprintf(eta, sizeof(eta), "0:00");
-        else if (rate > 0.01) {
-            u64 s = (u64)((double)pipes_left / rate);
-            if (s >= 6000) snprintf(eta, sizeof(eta), "%llu:%02llu:%02llu", s / 3600, s / 60 % 60, s % 60);
-            else snprintf(eta, sizeof(eta), "%llu:%02llu", s / 60, s % 60);
-        } else snprintf(eta, sizeof(eta), "--:--");
-        snprintf(row3, sizeof(row3), "\x01" "spent\x01 %llu:%02llu\x01 | ETA\x01 %s",
-                 (unsigned long long)(spent / 60), (unsigned long long)(spent % 60), eta);
-        u64 all = done_s + pipes_left;
-        bar_frac = all ? (float)((double)done_s / (double)all) : 1.0f;
+        if (pipes_left == 0) v.eta = 0.0;
+        else if (rate > 0.01) v.eta = (double)pipes_left / rate;
     }
 
-    memset(hud, 0, sizeof(*hud));
-    const char *rows[4] = { row0, row1, row2, row3 };
-    uint32_t lens[4] = { 0, 0, 0, 0 };
-    for (int r = 0; r < 4; r++) {
-        int dim = 0, chip = 0;
-        for (const char *c = rows[r]; *c && lens[r] < 32; c++) {
-            if (*c == '\x01') { dim = !dim; continue; }
-            if (*c == '\x02') { chip = !chip; continue; }
-            uint8_t g = hud_char_code(*c);
-            if (chip) g |= 0x40;
-            else if (dim || *c == '|') g |= 0x80;
-            hud->chars[32u * (uint32_t)r + lens[r]++] = g;
+    // Drawable pixels a point: one at 1080 rows. SILICA_METAL_HUD_SCALE=1 to 6 sets it, in halves.
+    static int sc_env = -1;
+    if (sc_env < 0) {
+        const char *e = getenv("SILICA_METAL_HUD_SCALE");
+        int s = e ? atoi(e) : 0;
+        sc_env = s >= 1 && s <= 6 ? s : 0;
+    }
+    float scale = sc_env ? sc_env * 0.5f : MAX(target_h / 1080.0f, 0.85f);
+
+    static NSString *last;
+    static dispatch_queue_t queue;
+    if (!queue)
+        queue = dispatch_queue_create("silica.hud", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    NSString *text = hud_commands(&v);
+    if (scale == hud_scale && [text isEqualToString:last]) return;
+    os_unfair_lock_lock(&hud_lock);
+    int busy = hud_drawing;
+    hud_drawing = 1;
+    os_unfair_lock_unlock(&hud_lock);
+    if (busy) return;
+    last = text;
+    hud_scale = scale;
+    size_t w = (size_t)lroundf(HUD_W * scale), h = (size_t)lroundf((v.compiling ? HUD_SHADERS_H : HUD_H) * scale);
+    dispatch_async(queue, ^{
+        @autoreleasepool {
+            NSData *bytes = [text dataUsingEncoding:NSUTF8StringEncoding];
+            NSMutableData *drawn = panel_draw(bytes.bytes, bytes.length, w, h, scale);
+            os_unfair_lock_lock(&hud_lock);
+            hud_ready = drawn;
+            hud_ready_w = w;
+            hud_ready_h = h;
+            hud_drawing = 0;
+            os_unfair_lock_unlock(&hud_lock);
+        }
+    });
+}
+
+// `t` with its top left corner at `x`, `y` of `target`.
+static void draw_panel(id<MTLRenderCommandEncoder> encoder, id<MTLTexture> target, id<MTLRenderPipelineState> with, id<MTLTexture> t, float x, float y)
+{
+    struct panel_rect u = {
+        .rect = { x, y, (float)t.width, (float)t.height },
+        .inv_target = { target.width ? 1.0f / target.width : 0.0f, target.height ? 1.0f / target.height : 0.0f },
+    };
+    [encoder setRenderPipelineState:with];
+    [encoder setVertexBytes:&u length:sizeof u atIndex:0];
+    [encoder setFragmentTexture:t atIndex:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+}
+
+// The counter as it was last drawn, over the picture in `target`; an interpolated frame has it too.
+static void draw_hud(id<MTLRenderCommandEncoder> encoder, id<MTLTexture> target)
+{
+    if (!panel_pipeline) return;
+    os_unfair_lock_lock(&hud_lock);
+    NSMutableData *ready = hud_ready;
+    size_t w = hud_ready_w, h = hud_ready_h;
+    hud_ready = nil;
+    os_unfair_lock_unlock(&hud_lock);
+    if (ready) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+        d.usage = MTLTextureUsageShaderRead;
+        d.storageMode = MTLStorageModeShared;
+        // A new texture for a changed picture: a present still on its way keeps the one before.
+        id<MTLTexture> t = [device newTextureWithDescriptor:d];
+        if (t) {
+            [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:ready.bytes bytesPerRow:w * 4];
+            if (hud_tex) defer_unresident(hud_tex);
+            hud_tex = t;
         }
     }
-    hud->count0 = lens[0];
-    hud->fps_chars = (uint32_t)fps_len;
-    hud->count1 = lens[1];
-    hud->count2 = lens[2];
-    hud->count3 = lens[3];
-
-    uint32_t max_len = 1;
-    for (int r = 0; r < 4; r++) if (lens[r] > max_len) max_len = lens[r];
-    // Drawable pixels a glyph pixel: 2 (small; 4 suits a Retina window, 3 a 1080p one).
-    // SILICA_METAL_HUD_SCALE=1 to 6 sets it.
-    static float sc_env = -1.0f;
-    if (sc_env < 0.0f) {
-        const char *e = getenv("SILICA_METAL_HUD_SCALE");
-        int v = e ? atoi(e) : 0;
-        sc_env = (v >= 1 && v <= 6) ? (float)v : 0.0f;
-    }
-    float sc =sc_env > 0.0f ? sc_env : 2.0f;
-    float text_w = (float)(max_len * 6u - 1u);
-    hud->bar_on = lens[2] > 0 ? 1u : 0u;
-    hud->bar_frac = bar_frac;
-    hud->bar_w = text_w;
-    // Padding 5 x 3 glyph pixels; rows 10 apart; the bar ends at 41.
-    float box_w = (text_w + 10.0f) * sc;
-    float box_h = ((lens[2] > 0 ? 41.0f : 17.0f) + 6.0f) * sc;
-    float margin = 6.0f * sc;
-    hud->rect[0] = margin;
-    hud->rect[1] = margin;
-    hud->rect[2] = box_w;
-    hud->rect[3] = box_h;
-    hud->inv_target[0] = target_w > 0.0f ? (1.0f / target_w) : 0.0f;
-    hud->inv_target[1] = target_h > 0.0f ? (1.0f / target_h) : 0.0f;
-    hud->inv_target[2] = sc;
-    hud->inv_target[3] = 0.0f;
-
-    if (disp_fps < 0.0 || disp_fps >= 28.0) {
-        hud->color[0] = 0.35f; hud->color[1] = 0.96f; hud->color[2] = 0.55f; hud->color[3] = 1.0f;
-    } else if (disp_fps >= 20.0) {
-        hud->color[0] = 1.00f; hud->color[1] = 0.82f; hud->color[2] = 0.25f; hud->color[3] = 1.0f;
-    } else {
-        hud->color[0] = 1.00f; hud->color[1] = 0.38f; hud->color[2] = 0.35f; hud->color[3] = 1.0f;
-    }
+    float inset = roundf(12.0f * hud_scale);
+    if (hud_tex) draw_panel(encoder, target, panel_pipeline, hud_tex, inset, inset);
 }
 
 static id<MTLRenderPipelineState> make_present_pipeline(void)
@@ -2329,11 +2156,8 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
     d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
     overlay_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
-    // Live FPS HUD overlay (drawn on top of game & UI overlay).
-    d.vertexFunction = [library newFunctionWithName:@"fps_hud_vertex"];
-    d.fragmentFunction = [library newFunctionWithName:@"fps_hud_fragment"];
-    fps_hud_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
-    // The layer's own panels (entry 18): the counter's rectangle, a texture's texels in it.
+    // The layer's own panels (entry 18) and the frame-rate counter: a texture's texels in a rectangle.
+    d.vertexFunction = [library newFunctionWithName:@"panel_vertex"];
     d.fragmentFunction = [library newFunctionWithName:@"panel_fragment"];
     // Premultiplied, so that a panel's round corners and its shadow lie over the picture.
     d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
@@ -2755,7 +2579,6 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 //         1: the frame-rate counter (0 off, 1 on, 2 as SILICA_METAL_FPS_OVERLAY says);
 //         2: the present filter (0 nearest, 1 linear, 2 MetalFX spatial, 3 as SILICA_METAL_PRESENT_FILTER says);
 //         3: frame interpolation's mended motion vectors and real camera (0 off, 1 on, 2 as SILICA_METALFX_FG_CLEAN says).
-#include "panel-draw.h"
 #define PANELS 3
 static os_unfair_lock panel_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLTexture> panel_tex[PANELS];
@@ -2834,7 +2657,7 @@ static NTSTATUS panel(void *p)
     return 0;
 }
 
-// The panels shown, over the picture in `target`: the counter's vertex program places each by its rectangle.
+// The panels shown, over the picture in `target`: each in its place.
 static void draw_panels(id<MTLRenderCommandEncoder> encoder, id<MTLTexture> target)
 {
     if (!panel_pipeline || !panel_opaque_pipeline) return;
@@ -2858,25 +2681,11 @@ static void draw_panels(id<MTLRenderCommandEncoder> encoder, id<MTLTexture> targ
         if (!t) continue;
         float tw = (float)target.width, th = (float)target.height, w = (float)t.width, h = (float)t.height;
         float inset = i < PANELS ? (float)pinset[i] : 16.0f;
-        struct fps_hud_uniform u;
-        memset(&u, 0, sizeof u);
         u64 place = i < PANELS ? pplace[i] : 1;
-        u.rect[0] = place == 1 ? inset : floorf((tw - w) * 0.5f);
-        u.rect[1] = place == 0 ? floorf((th - h) * 0.5f) : inset;
-        u.rect[2] = w;
-        u.rect[3] = h;
-        u.inv_target[0] = tw > 0.0f ? 1.0f / tw : 0.0f;
-        u.inv_target[1] = th > 0.0f ? 1.0f / th : 0.0f;
-        [encoder setRenderPipelineState:i < PANELS ? panel_pipeline : panel_opaque_pipeline];
-        [encoder setVertexBytes:&u length:sizeof u atIndex:0];
-        [encoder setFragmentTexture:t atIndex:0];
-        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        draw_panel(encoder, target, i < PANELS ? panel_pipeline : panel_opaque_pipeline, t,
+                   place == 1 ? inset : floorf((tw - w) * 0.5f), place == 0 ? floorf((th - h) * 0.5f) : inset);
     }
 }
-
-// The frame-rate overlay of the last real frame, for the interpolated one.
-static struct fps_hud_uniform fg_hud_last;
-static int fg_hud_saved;
 
 // mac: SILICA_METAL_FRAME_LEVELS=1, a measure: each presented frame's picture (the title's plane, without the
 // counter or panels) is drawn at 320x180 and read back; its mean grey level (0 to 255, x10) and its count of pixels
@@ -3508,12 +3317,7 @@ static NTSTATUS present(void *p)
                                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                                 }
                                 // The frame-rate overlay as the last real frame had it (its samples are the real frames').
-                                if (fps_overlay_enabled() && fps_hud_pipeline && fg_hud_saved) {
-                                    [ienc setRenderPipelineState:fps_hud_pipeline];
-                                    [ienc setVertexBytes:&fg_hud_last length:sizeof(fg_hud_last) atIndex:0];
-                                    [ienc setFragmentBytes:&fg_hud_last length:sizeof(fg_hud_last) atIndex:0];
-                                    [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-                                }
+                                if (fps_overlay_enabled()) draw_hud(ienc, itarget);
                                 draw_panels(ienc, itarget);
                                 [ienc updateFence:(detach ? pfence : fence) afterStages:MTLRenderStageFragment];
                                 [ienc endEncoding];
@@ -3630,14 +3434,9 @@ static NTSTATUS present(void *p)
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             }
         }
-        if (fps_overlay_enabled() && fps_hud_pipeline) {
-            struct fps_hud_uniform hud;
-            fill_fps_hud(&hud, (float)target.width, (float)target.height, mfx_fg_enabled && mfx_fg_ok);
-            fg_hud_last = hud; fg_hud_saved = 1;
-            [encoder setRenderPipelineState:fps_hud_pipeline];
-            [encoder setVertexBytes:&hud length:sizeof(hud) atIndex:0];
-            [encoder setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
-            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        if (fps_overlay_enabled()) {
+            hud_frame((float)target.height, mfx_fg_enabled && mfx_fg_ok);
+            draw_hud(encoder, target);
         }
         draw_panels(encoder, target);
         [encoder updateFence:(detach ? pfence : fence) afterStages:MTLRenderStageFragment];

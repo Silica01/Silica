@@ -83,7 +83,7 @@ The first start translates every one of the game's shaders for Metal. **Say this
 - The first run is slow: a black screen for the first minute or so, then 1 to 15 fps, for 10 minutes or more.
 - Things can be missing until their shaders are done: **water, effects and some objects may not show**, and the
   picture may look broken in places. That is expected, not a failed setup.
-- The frame-rate counter at the top left shows `Shaders N left · M done` with an ETA.
+- The frame-rate counter at the top left shows `Shaders: N left, M done` with the time to go.
 - **When the counter's "left" reaches 0, quit the game and start it again.** Later starts read the shader cache and
   run at the normal speed (about 20 to 30 fps on a 24 GB M5 Pro).
 - The cache is rebuilt after an update that changes the shader translation code, so the first run after such an
