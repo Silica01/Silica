@@ -806,6 +806,11 @@ pub struct Options {
     /// a high dword below the texel's stays out of the lock loop (the
     /// same notes). The shader cache keys on it.
     pub atomic_lock_keys: bool,
+    /// With [`Options::atomic_locks`]: only the 64-bit image atomics Metal has none of its own for go under locks.
+    /// A `umax` or `umin` whose old value nothing reads is one instruction there (Apple family 9 and later), and no
+    /// lane waits for another. The view's texture must be made for it (`MTLTextureUsageShaderAtomic`). The shader
+    /// cache keys on it. Mac.
+    pub atomic_locks_rest: bool,
     /// A compute group of one console wave that shares LDS in a way
     /// [`Options::narrow_waves`]' barriers cannot order (and that a host of
     /// 32-lane waves therefore refuses) gets the finer order of
@@ -1715,6 +1720,7 @@ fn emit_form_with(
             early_depth: options.early_depth,
             lock_helpers: options.atomic_lock_helpers,
             lock_keys: options.atomic_lock_keys,
+            locks_rest: options.atomic_locks_rest,
             lds_order: options.lds_order,
             exchange: options.halves_exchange,
             uav_level0: options.uav_size_level0,

@@ -143,6 +143,7 @@ const EARLY: Mac = Mac {
     early_depth: true,
     lock_helpers: false,
     lock_keys: false,
+    locks_rest: false,
     lds_order: false,
     exchange: false,
     uav_level0: false,
@@ -329,6 +330,7 @@ const WRITERS: Mac = Mac {
     early_depth: false,
     lock_helpers: true,
     lock_keys: true,
+    locks_rest: false,
     lds_order: false,
     exchange: false,
     uav_level0: false,
@@ -467,6 +469,7 @@ fn only_lanes_that_can_change_the_texel_reach_the_lock() {
     };
     let keys = Mac {
         lock_keys: true,
+        locks_rest: false,
         ..off
     };
     let out = vec![target()];
@@ -526,6 +529,28 @@ fn only_lanes_that_can_change_the_texel_reach_the_lock() {
         let b = lowered_with(native, out.clone(), off, locks);
         assert_eq!(a.dxil, b.dxil, "locks {locks}");
         assert_eq!(lock_calls(&a)[0], 0);
+    }
+}
+
+/// With only the rest under locks, a 64-bit `umax` whose old value nothing reads is the translation without locks,
+/// byte for byte, in both stages; one that reads it, another operation and a 32-bit atomic stay what they were.
+#[test]
+fn an_atomic_metal_has_takes_no_lock() {
+    let rest = Mac { locks_rest: true, ..WRITERS };
+    let out = vec![target()];
+    let px = atomic_pixel(UMAX, 3, false);
+    let cs = atomic_compute(UMAX, 3, false);
+    for (native, out) in [(&px, out.clone()), (&cs, vec![])] {
+        let own = lowered_locked(native, out.clone(), rest);
+        assert_eq!(own.dxil, lowered_with(native, out.clone(), Mac::default(), false).dxil);
+        assert_eq!(lock_calls(&own), [0, 0, 0]);
+        assert_ne!(own.dxil, lowered_locked(native, out, WRITERS).dxil);
+    }
+    for native in [atomic_pixel(UMAX, 3, true), atomic_pixel(SWAP, 3, false), atomic_pixel(UMAX, 1, false)] {
+        assert_eq!(
+            lowered_locked(&native, out.clone(), rest).dxil,
+            lowered_locked(&native, out.clone(), WRITERS).dxil
+        );
     }
 }
 

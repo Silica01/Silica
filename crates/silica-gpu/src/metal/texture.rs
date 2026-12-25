@@ -2003,6 +2003,31 @@ pub(super) struct Described {
     pub(super) usage: u64,
 }
 
+/// `MTLTextureUsageShaderAtomic`.
+const SHADER_ATOMIC: u64 = 0x20;
+
+/// The format a texture is made in where Metal's own 64-bit atomics run on it (`shader_cache::atomic_locks_rest`):
+/// they need RG32Uint, also under a view, so a typeless two-dword texture for unordered access is made as that and
+/// not as RG32Float; its other views stay views.
+fn atomic_format(desc: &ResourceDesc, format: u64) -> u64 {
+    let typeless = crate::resource::pc_format(desc.format) == 15;
+    if typeless && desc.flags & UNORDERED != 0 && desc.flags & RENDER_TARGET == 0 && desc.sample_count.max(1) == 1 {
+        mtl::RG32_UINT
+    } else {
+        format
+    }
+}
+
+/// What such a texture's usage gets: without the flag Metal's atomics leave wrong texels and no error. Cube and
+/// multisample textures have none.
+fn atomic_usage(format: u64, kind: u64, usage: u64) -> u64 {
+    let can = matches!(kind, kind::TWO | kind::TWO_ARRAY | kind::THREE);
+    if format == mtl::RG32_UINT && usage & 2 != 0 && can { SHADER_ATOMIC } else { 0 }
+}
+
+/// Writable textures of another format viewed as RG32Uint while Metal's own 64-bit atomics are on.
+static NO_ATOMIC_VIEWS: AtomicU64 = AtomicU64::new(0);
+
 pub(super) fn described(desc: &ResourceDesc, more: u64) -> Option<Described> {
     let raw_format = pixel(desc);
     if raw_format == mtl::INVALID {
@@ -2014,6 +2039,8 @@ pub(super) fn described(desc: &ResourceDesc, more: u64) -> Option<Described> {
     // RGB9E5 textures as R32_UINT upfront so UAVs work without remaking the
     // backing texture; SRVs view them as RGB9E5Float.
     let format = if raw_format == mtl::RGB9E5_FLOAT && samples == 1 { mtl::R32_UINT } else { raw_format };
+    let rest = crate::shader_cache::atomic_locks_rest();
+    let format = if rest { atomic_format(desc, format) } else { format };
     let layers = if desc.dimension == TEXTURE_3D { 1 } else { u32::from(desc.depth_or_array_size).max(1) };
     // Apple's Metal Shader Converter lowers DXIL Texture1D / Texture1DArray to
     // texture2d / texture2d_array (matching D3DMetal), and Apple GPUs silently
@@ -2052,6 +2079,9 @@ pub(super) fn described(desc: &ResourceDesc, more: u64) -> Option<Described> {
     let mut usage = usage_for(desc) | more | upfront_write;
     if !format::shader_writable(format) {
         usage &= !2;
+    }
+    if rest {
+        usage |= atomic_usage(format, kind, usage);
     }
     Some(Described { format, samples, layers, kind, target, usage })
 }
@@ -3257,6 +3287,19 @@ impl MetalTexture {
         if let Some(v) = self.views.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Some(*v);
         }
+        if format == mtl::RG32_UINT
+            && self.usage & (2 | SHADER_ATOMIC) == 2
+            && crate::shader_cache::atomic_locks_rest()
+            && NO_ATOMIC_VIEWS.fetch_add(1, Ordering::Relaxed) < 4
+        {
+            tracing::warn!(
+                self_format = self.format,
+                self_kind = self.kind,
+                width = self.width,
+                height = self.height,
+                "metal: a view as RG32Uint of a writable texture without Metal's atomics: a 64-bit atomic on it would go wrong (SILICA_ATOMIC_LOCKS=rest)"
+            );
+        }
         let mut views = self.views.write().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = views.get(&key) {
             return Some(*v);
@@ -4127,6 +4170,20 @@ impl MetalTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only what Metal's 64-bit texture atomics run on is made for them: writable RG32Uint, no cube, no multisample.
+    #[test]
+    fn only_writable_two_dword_textures_are_made_for_atomics() {
+        use super::{SHADER_ATOMIC, atomic_usage, format::mtl, kind};
+        for k in [kind::TWO, kind::TWO_ARRAY, kind::THREE] {
+            assert_eq!(atomic_usage(mtl::RG32_UINT, k, 1 | 2 | 0x10), SHADER_ATOMIC);
+            assert_eq!(atomic_usage(mtl::RG32_UINT, k, 1 | 4 | 0x10), 0);
+            assert_eq!(atomic_usage(mtl::RG32_FLOAT, k, 1 | 2 | 0x10), 0);
+        }
+        for k in [kind::CUBE, kind::CUBE_ARRAY, kind::TWO_MULTISAMPLE] {
+            assert_eq!(atomic_usage(mtl::RG32_UINT, k, 1 | 2 | 0x10), 0);
+        }
+    }
 
     #[test]
     fn zero_scan_checks_each_byte_of_unaligned_blocks_and_tails() {

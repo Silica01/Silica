@@ -230,7 +230,9 @@ The tests skip only the affected checks under Wine, so the rest of each test sti
 
 ### 64-bit atomics through locks
 
-Under Wine the translator emulates 64-bit image atomics (`Options::atomic_locks`, the module notes' "Atomic locks"; `SILICA_ATOMIC_LOCKS=0` or `1` overrides): the lanes of a wave take turns in a loop over lane indices, and in its turn a lane takes a 32-bit lock word, reads the texel, writes the result and frees the lock.
+On the native Metal backend `SILICA_ATOMIC_LOCKS=rest` (set by the launcher on M3 and later) keeps the locks only for what Metal cannot do: a 64-bit maximum or minimum whose old value nothing reads, all the title's hair uses, is Metal's own texture atomic. The texture must be made with `MTLTextureUsageShaderAtomic` and as RG32Uint: without the flag every one of 300 test pictures was wrong on an M5, with it all were right, in 0.05 ms where locks took 0.39 ms. `SILICA_ATOMIC_LOCKS=1` puts every lock back. What follows is about the locks.
+
+Under Wine the translator emulates 64-bit image atomics (`Options::atomic_locks`, the module notes' "Atomic locks"; `SILICA_ATOMIC_LOCKS=0` or `1` overrides, `rest` is below): the lanes of a wave take turns in a loop over lane indices, and in its turn a lane takes a 32-bit lock word, reads the texel, writes the result and frees the lock.
 
 Two simpler forms fail under D3DMetal: lanes of one wave spinning on each other's locks never finish, and `WaveIsFirstLane` and `WaveReadLaneFirst` inside a divergent loop return other lanes' values.
 

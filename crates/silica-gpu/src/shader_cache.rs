@@ -101,13 +101,28 @@ fn key(translator: &str, encoding: &[u8], limit: u32, wave32: bool) -> [u8; 32] 
 
 /// Whether translations put 64-bit image atomics under locks: under Wine,
 /// whose D3DMetal claims the atomics and leaves the texels untouched.
-/// `SILICA_ATOMIC_LOCKS=0` or `1` overrides.
+/// `SILICA_ATOMIC_LOCKS=0` or `1` overrides; `rest`: [`atomic_locks_rest`].
 fn atomic_locks() -> bool {
     static LOCKS: OnceLock<bool> = OnceLock::new();
     *LOCKS.get_or_init(|| match std::env::var("SILICA_ATOMIC_LOCKS").as_deref() {
         Ok("0") => false,
         Ok("1") => true,
         _ => under_wine(),
+    })
+}
+
+/// Whether only the 64-bit image atomics Metal lacks go under locks (`silica_shader::emit::Options::atomic_locks_rest`):
+/// `SILICA_ATOMIC_LOCKS=rest` on the native Metal backend, which the launcher sets from Apple family 9 on. The title's
+/// hair keeps the nearest of many fragments in a texel this way; with many of them on few texels the lanes stood at
+/// each other's locks, up to 2^22 tries each. Textures are made for it by `crate::metal::texture`.
+pub(crate) fn atomic_locks_rest() -> bool {
+    static REST: OnceLock<bool> = OnceLock::new();
+    *REST.get_or_init(|| {
+        let on = std::env::var("SILICA_ATOMIC_LOCKS").as_deref() == Ok("rest") && crate::metal::on();
+        if on {
+            tracing::info!("SILICA_ATOMIC_LOCKS=rest: 64-bit image maxima and minima are Metal's own atomics, the rest goes under locks");
+        }
+        on
     })
 }
 
@@ -619,6 +634,15 @@ pub(crate) fn translation_build(options: silica_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    // And only the 64-bit atomics Metal lacks under locks (`SILICA_ATOMIC_LOCKS=rest`); off, nothing.
+    let key = if options.atomic_locks && options.atomic_locks_rest {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"atomic locks rest");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And first-lane reads of values the same in every lane taken as the lane's own
     // (`SILICA_UNIFORM_FIRST=1`); off, nothing.
     let key = if options.uniform_first {
@@ -806,6 +830,7 @@ pub(crate) fn runtime_options() -> silica_shader::emit::Options {
         early_depth: crate::mac_switches::early_depth(under_wine()),
         atomic_lock_helpers: lock_writers[0],
         atomic_lock_keys: lock_writers[1],
+        atomic_locks_rest: atomic_locks_rest(),
         lds_order: false,
         halves_exchange: crate::mac_switches::exchange(),
         uav_size_level0: crate::mac_switches::uav_size_level0(),

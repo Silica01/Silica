@@ -1186,6 +1186,12 @@ mod tests {
             })
         };
         assert_ne!(umax(true), umax(false));
+        // So do the locks for the rest only; without locks that says nothing.
+        let rest = |locks, on| {
+            translation_build(silica_shader::emit::Options { atomic_locks: locks, atomic_locks_rest: on, ..options })
+        };
+        assert_ne!(rest(true, true), rest(true, false));
+        assert_eq!(rest(false, true), rest(false, false));
         assert_eq!(
             tag(b"library"),
             current(

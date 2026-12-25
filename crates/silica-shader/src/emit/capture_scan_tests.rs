@@ -204,6 +204,7 @@ pub(super) fn run_options(hash: &str) -> crate::emit::Options {
         early_depth: true,
         atomic_lock_helpers: true,
         atomic_lock_keys: true,
+        atomic_locks_rest: false,
         halves_exchange: true,
         uav_size_level0: listed("SILICA_UAV_SIZE_LEVEL0"),
         halves_walk: true,

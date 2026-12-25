@@ -84,6 +84,14 @@ if [ "${SILICA_GPU:-}" = metal ]; then
   # 100 windows, 0 5 of 93, audio 2 of 93; Rosetta with 1 0 of 114). Rosetta keeps 1.
   if [ "${SILICA_WINE_ARM64:-0}" = 1 ]; then d SILICA_SLEEP_DIRECT audio; fi
   d SILICA_SLEEP_DIRECT 1
+  # The title's hair keeps the nearest fragment of a texel with a 64-bit maximum. From M3 on (Apple family 9) Metal has
+  # one of its own; before, the threads waited at locks for each other, and a crowd held single GPU jobs for hundreds
+  # of milliseconds. M1 and M2 keep the locks. SILICA_ATOMIC_LOCKS=1 puts them back; the first launch after a change
+  # translates every shader again.
+  case "$(sysctl -n machdep.cpu.brand_string 2>/dev/null)" in
+    "Apple M1"|"Apple M1 "*|"Apple M2"|"Apple M2 "*) ;;
+    "Apple M"*) d SILICA_ATOMIC_LOCKS rest ;;
+  esac
   # Off unless set: SILICA_METAL_NATIVE_SAMPLES=1 leaves compute shaders' biased samples to Apple's converter (the
   # rewrite as gradient samples, SILICA_BIAS_AS_GRADIENTS, is for D3DMetal, and its DerivFineX/Y are wrong where compute
   # threads are not quads and across a cube's faces) and the bridge keeps the converter's sample-NaN-to-zero flag on
