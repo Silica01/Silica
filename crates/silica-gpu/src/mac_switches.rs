@@ -1004,6 +1004,15 @@ pub(crate) fn metal_rt_ordered() -> bool {
     metal_rt_and(&ON, "SILICA_METAL_RT_ORDERED", "a top level's contributions and instance array are written on the list beside its build")
 }
 
+/// mac, `SILICA_METAL_RT_TOP_PLACES=1` (off unless set; needs [`metal_rt`]; `rays.sh` sets it): a top level's instances
+/// keep places of their own from build to build, so Metal refits its tree instead of building it anew
+/// (`crate::metal::rt::places`). Translations read an instance's number from its record
+/// (`silica_shader::emit::Options::instance_places`), so the shader cache keys on it.
+pub(crate) fn metal_rt_top_places() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    metal_rt_and(&ON, "SILICA_METAL_RT_TOP_PLACES", "top levels are refitted, their instances in places of their own")
+}
+
 /// mac, `SILICA_METAL_RT_VIEW=1` (off unless set; needs [`metal_rt`]): a map traced
 /// straight down through the scene's Metal top level (the one with the most instances that
 /// name a built bottom level) is drawn in a corner of the picture

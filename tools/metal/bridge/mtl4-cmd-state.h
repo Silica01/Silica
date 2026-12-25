@@ -723,7 +723,7 @@ static MTL4IndirectInstanceAccelerationStructureDescriptor *rt_top4(
     }
     d.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
     d.instanceTransformationMatrixLayout = MTLMatrixLayoutRowMajor;
-    d.usage = (MTLAccelerationStructureUsage)usage;
+    d.usage = (MTLAccelerationStructureUsage)(usage & 0xff);
     return d;
 }
 

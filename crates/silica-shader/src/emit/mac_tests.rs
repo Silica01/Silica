@@ -144,6 +144,7 @@ const EARLY: Mac = Mac {
     lock_helpers: false,
     lock_keys: false,
     locks_rest: false,
+    instance_places: false,
     lds_order: false,
     exchange: false,
     uav_level0: false,
@@ -331,6 +332,7 @@ const WRITERS: Mac = Mac {
     lock_helpers: true,
     lock_keys: true,
     locks_rest: false,
+    instance_places: false,
     lds_order: false,
     exchange: false,
     uav_level0: false,
@@ -470,6 +472,7 @@ fn only_lanes_that_can_change_the_texel_reach_the_lock() {
     let keys = Mac {
         lock_keys: true,
         locks_rest: false,
+        instance_places: false,
         ..off
     };
     let out = vec![target()];

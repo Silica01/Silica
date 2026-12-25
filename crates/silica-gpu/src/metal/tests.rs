@@ -3082,6 +3082,125 @@ fn a_replacements_query_traces_the_top_level_its_structure_view_names() {
     m.release(pipeline.handle);
 }
 
+/// `SILICA_METAL_RT_TOP_PLACES`: a top level whose instances keep places of their own is refitted while the title
+/// lists them in another order each time, moves some, drops one and brings it back; every ray meets what a tree
+/// built anew would give it, and the hit's record holds the title's number of the instance (over 255 here) in the top
+/// bytes of its ID and its contribution.
+#[cfg(silica_dxc_metal)]
+#[test]
+fn a_top_level_with_places_is_refitted_and_keeps_the_titles_numbers() {
+    use crate::rt::{Described, Geometry, Job};
+    use silica_shader::RootType;
+    use silica_shader::emit::UserData;
+    use silica_shader::emit::root::{Visibility, with_root_signature};
+    let name = "a_top_level_with_places_is_refitted_and_keeps_the_titles_numbers";
+    let Some(m) = bridge(name) else { return };
+    assert!(rt::positions_for_test(64), "the positions' pool");
+    rt::switches_for_test(16);
+    let translation = translation_for_replacement(vec![UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 }]);
+    let host = crate::shader_replace::replaced_with_views_for_test(&translation, REPLACE_RT, Some(5), "0 0 8 positions\n").expect("the loader takes it");
+    let layout = crate::pipeline::layout::layout(&[(&host, Visibility::All)], true, true);
+    let container = with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()).expect("container");
+    let pipeline = match m.compute_pipeline(&container) {
+        Ok(p) => p,
+        Err(e) if e.contains("SILICA_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            rt::switches_for_test(0);
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let memory = Memory::new(1 << 20);
+    memory::wrap(memory.at as usize, memory.len);
+    let base = memory.at as u64;
+    // Two bottom levels: a unit square at z 0 each, of two triangles.
+    let (vb, ib) = (0x1000usize, 0x2000usize);
+    for (k, c) in [[0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]].iter().flatten().enumerate() {
+        memory.words()[vb / 4 + k] = c.to_bits();
+    }
+    for (k, i) in [0u16, 1, 2, 0, 2, 3].iter().enumerate() {
+        memory.bytes()[ib + 2 * k..ib + 2 * k + 2].copy_from_slice(&i.to_le_bytes());
+    }
+    let (bottoms, top) = ([base + 0xE_0000, base + 0xE_0800], base + 0xE_1000);
+    let square = || Geometry {
+        described: Described { flags: 1, index_format: 57, vertex_format: 6, transform: 0, indices: 6, vertices: 4, ib: base + ib as u64, vb: base + vb as u64, stride: 12, swap: false },
+        vertex_len: 48,
+        index_len: 12,
+        transform: None,
+    };
+    let twin = crate::descriptor::metal::MetalHeap::new(false, 1 << 12).expect("a view heap's twin");
+    let samplers = crate::descriptor::metal::MetalHeap::new(true, 16).expect("a sampler heap's twin");
+    const TABLE: usize = 500;
+    const OUT: usize = 0x8000;
+    let place = memory::translate(base + OUT as u64, 16384).expect("the output's place");
+    twin.set_for_test(TABLE, crate::descriptor::metal::Entry { gpu: place.gpu, view: 0, metadata: 16384 });
+    let (pool, _counts) = rt::positions_views().expect("the pool's address");
+    let group_base = crate::shader_replace::host_word(crate::shader_replace::USER_GROUP_BASE).expect("the replacements' word");
+    const N: usize = 700;
+    let before = rt::placed_tops();
+    let mut hits = 0;
+    for frame in 0..8usize {
+        // The two the rays can meet, and the rest far off. The second is away in frames 3 and 4.
+        let step = frame as f32 * 0.05;
+        let mut scene: Vec<(f32, f32, u32, u32, usize)> = vec![(step, 0.0, 0x11, 7, 0), (2.0 - step, 0.0, 0x22, 14, 1)];
+        if (3..5).contains(&frame) {
+            scene.pop();
+        }
+        scene.extend((0..N - 2).map(|k| (100.0 + (k % 30) as f32 * 3.0, 100.0 + (k / 30) as f32 * 3.0, 0x1000 + k as u32, k as u32, k % 2)));
+        let n = scene.len();
+        // Another order each frame, the two past 255.
+        let number = |k: usize| (k + 300 + 17 * frame) % n;
+        let mut instances = vec![[0u32; 16]; n];
+        for (k, &(x, y, id, contribution, bottom)) in scene.iter().enumerate() {
+            let d = &mut instances[number(k)];
+            for (w, f) in [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, 0.0].iter().enumerate() {
+                d[w] = f32::to_bits(*f);
+            }
+            d[12] = id | 0xFF << 24;
+            d[13] = contribution;
+            d[14] = bottoms[bottom] as u32;
+            d[15] = (bottoms[bottom] >> 32) as u32;
+        }
+        let mut s = Stream::default();
+        let (kept, _pins) = memory::collecting(|| {
+            let mut jobs = Vec::new();
+            if frame == 0 {
+                jobs.extend(bottoms.map(|dest| Job { dest, top: false, flags: 0, count: 1, geometries: vec![square()], instances: Vec::new() }));
+            }
+            let mut kept = if jobs.is_empty() { Vec::new() } else { rt::record_jobs(m, &mut s, jobs, false) };
+            kept.extend(rt::record_jobs(m, &mut s, vec![Job { dest: top, top: true, flags: 0, count: n as u32, geometries: Vec::new(), instances }], false));
+            kept
+        });
+        let (header, array, _held) = rt::traced(Some(top), 0, false).expect("a header for the slot");
+        let arguments = replacement_arguments_with(&layout, &[(4, TABLE as u32 * 32), (5, group_base)], &[(false, u32::from(crate::shader_replace::SLOT_RTAS), header), (true, 248, array), (true, 254, pool)]);
+        memory.bytes()[OUT..OUT + 16384].fill(0xEE);
+        s.dispatch(pipeline.handle, pipeline.threads, (twin.handle(), samplers.handle()), &arguments, [4, 1, 1]);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0);
+        for i in 0..256usize {
+            let x = -0.5 + ((i & 15) as f32 + 0.5) * 3.5 / 16.0;
+            let y = -0.5 + ((i >> 4) as f32 + 0.5) * 2.0 / 16.0;
+            let want = scene.iter().take(2).enumerate().find(|(_, s)| x > s.0 && x < s.0 + 1.0 && y > s.1 && y < s.1 + 1.0).map_or([0; 3], |(k, s)| {
+                let number = number(k) as u32;
+                [1, s.2 | number << 24, s.3 | (number >> 8) << 24]
+            });
+            let got: [u32; 3] = std::array::from_fn(|k| memory.words()[OUT / 4 + 16 * i + k]);
+            let copy = memory.words()[OUT / 4 + 16 * i + 8];
+            hits += want[0];
+            assert_eq!(got, want, "frame {frame}, ray {i} at ({x}, {y}): hit, ID and contribution, each with a byte of the title's number");
+            assert_eq!(copy, want[0], "frame {frame}, ray {i}: the place's copy of positions");
+        }
+        drop(kept);
+    }
+    let after = rt::placed_tops();
+    assert!(after[0] - before[0] >= 6, "refitted {} of 8, built {}", after[0] - before[0], after[1] - before[1]);
+    println!("{name}: {hits} hits, {} refits", after[0] - before[0]);
+    rt::switches_for_test(0);
+    memory::unwrap(memory.at as usize, 0);
+    m.release(pipeline.handle);
+}
+
 /// replace-typed-test.hlsl: a typed view read through a handle typed `RWBuffer<float4>`, as the
 /// replacements read one.
 #[cfg(silica_dxc_metal)]

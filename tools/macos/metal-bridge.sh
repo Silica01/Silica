@@ -6762,7 +6762,7 @@ static MTLIndirectInstanceAccelerationStructureDescriptor *rt_top(u64 instances,
     d.instanceCountBufferOffset = count_at;
     d.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
     d.instanceTransformationMatrixLayout = MTLMatrixLayoutRowMajor;
-    d.usage = (MTLAccelerationStructureUsage)usage;
+    d.usage = (MTLAccelerationStructureUsage)(usage & 0xff);
     return d;
 }
 // The builds of one submission take their scratch from one private buffer, each a range of its own (rounded to 256
@@ -9538,7 +9538,11 @@ static NTSTATUS submit(void *p)
                 ACCEL
                 if (gt_cur) gt_cur->calls++;
                 if (enc_note) [enc_note appendFormat:@" [top at %llu: %lu bytes, scratch %llu at %llu of %lu, at most %llu instances, records from %llu of %lu]", at, (unsigned long)((id<MTLAccelerationStructure>)OBJ(o[0])).size, o[2], rt_at, (unsigned long)rt_scratch.length, o[7], o[4], (unsigned long)((id<MTLBuffer>)OBJ(o[3])).length];
-                [accel buildAccelerationStructure:OBJ(o[0]) descriptor:rt_top(o[3], o[4], o[5], o[6], o[7], o[1]) scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
+                // Usage bit 8 (RT_REFIT): the boxes of the tree that stands there are moved, for as many instances.
+                if (o[1] & 0x100)
+                    [accel refitAccelerationStructure:OBJ(o[0]) descriptor:rt_top(o[3], o[4], o[5], o[6], o[7], o[1]) destination:nil scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
+                else
+                    [accel buildAccelerationStructure:OBJ(o[0]) descriptor:rt_top(o[3], o[4], o[5], o[6], o[7], o[1]) scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
                 END_ACCEL_RUN
                 break;
             }

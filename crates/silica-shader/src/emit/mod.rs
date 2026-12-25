@@ -906,6 +906,10 @@ pub struct Options {
     /// explains in full ([`queries`]; `SILICA_RAY_QUERIES`). Off by
     /// default. The shader cache keys on it. Mac.
     pub ray_queries: bool,
+    /// With [`Options::ray_queries`]: a hit's instance index is a place of the host's, and the title's number of the
+    /// instance stands in the records: its low byte above the 24 bits of the instance ID, its high byte above the 24
+    /// of the hit group contribution. The shader cache keys on it. Mac.
+    pub instance_places: bool,
     /// The BVH node test by node kind (`lower::bvh`, `Mac::bvh_branch`,
     /// `SILICA_BVH_BRANCH`): 0 as before, 1 a branch per kind, 2 that
     /// and the box bounds decoded per layout. Mode 3 also simplifies
@@ -1721,6 +1725,7 @@ fn emit_form_with(
             lock_helpers: options.atomic_lock_helpers,
             lock_keys: options.atomic_lock_keys,
             locks_rest: options.atomic_locks_rest,
+            instance_places: options.instance_places,
             lds_order: options.lds_order,
             exchange: options.halves_exchange,
             uav_level0: options.uav_size_level0,

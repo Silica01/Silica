@@ -2133,6 +2133,7 @@ fn image_maxima_of_64_bits_lock_only_where_they_can_change_the_texel() {
             lower::Mac {
                 lock_keys: true,
                 locks_rest: false,
+                instance_places: false,
                 ..Default::default()
             },
         ),
@@ -2141,6 +2142,7 @@ fn image_maxima_of_64_bits_lock_only_where_they_can_change_the_texel() {
             lower::Mac {
                 lock_keys: true,
                 locks_rest: false,
+                instance_places: false,
                 lock_helpers: true,
                 ..Default::default()
             },

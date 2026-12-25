@@ -43,6 +43,8 @@
 //! address is built at again or a build there is refused. An update is a full build; a copy
 //! shares its source's structure (`crate::rt`).
 
+mod places;
+
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -628,7 +630,8 @@ const FLOAT3: u64 = 30;
 /// under `SILICA_METAL_RT_REFIT` `MTLAccelerationStructureUsageRefit` (1) for a bottom level's
 /// `ALLOW_UPDATE` (1).
 fn usage(flags: u32, top: bool) -> u64 {
-    usage_with(flags, top, if cfg!(test) { 0 } else { crate::mac_switches::metal_rt_fast_trace() })
+    let places = u64::from(top && places_on());
+    usage_with(flags, top, if cfg!(test) { 0 } else { crate::mac_switches::metal_rt_fast_trace() }) | places
 }
 
 /// [`usage`] under `SILICA_METAL_RT_FAST_TRACE` = `fast`: `MTLAccelerationStructureUsagePreferFastIntersection`
@@ -640,7 +643,8 @@ fn usage_with(flags: u32, top: bool, fast: u8) -> u64 {
 }
 
 thread_local! {
-    /// Stage 3's switches as a test sets them for its own thread (bit 0 refit, 1 copy, 2 compact, 3 force refresh).
+    /// Stage 3's switches as a test sets them for its own thread (bit 0 refit, 1 copy, 2 compact, 3 force refresh,
+    /// 4 places).
     static TEST_SWITCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -1297,12 +1301,69 @@ fn refresh_due(dest: u64, previous: u32, interval: u32) -> bool {
     (u64::from(previous) + u64::from(phase) + 1) % u64::from(interval) == 0
 }
 
+/// `SILICA_METAL_RT_TOP_PLACES` (a test's own thread: bit 4 of its switches).
+fn places_on() -> bool {
+    #[cfg(test)]
+    return TEST_SWITCHES.with(|s| s.get() & 16 != 0);
+    #[cfg(not(test))]
+    crate::mac_switches::metal_rt_top_places()
+}
+
+/// Top levels refitted and built anew with places, for a test.
+#[cfg(test)]
+pub(crate) fn placed_tops() -> [u64; 2] {
+    [0, 1].map(|k: usize| PLACED_TOPS[k].load(Ordering::Relaxed))
+}
+
+/// Per top level, by its address, the places of its instances ([`places`]).
+static PLACES: Mutex<BTreeMap<u64, places::Places>> = Mutex::new(BTreeMap::new());
+/// Top levels refitted, and built anew, with places.
+static PLACED_TOPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Where the instances of the top level `job` describes go. One no ray can meet gets no place.
+fn places_for(job: &Job) -> places::Plan {
+    let items: Vec<places::Item> = job
+        .instances
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| {
+            let bottom = u64::from(d[14]) | u64::from(d[15]) << 32;
+            let transform: [u32; 12] = std::array::from_fn(|k| d[k]);
+            (bottom != 0 && d[12] >> 24 != 0 && transform_finite_and_bounded(&transform))
+                .then(|| places::Item { index: i as u32, bottom, at: [3, 7, 11].map(|k| f32::from_bits(d[k])) })
+        })
+        .collect();
+    let mut all = PLACES.lock().unwrap_or_else(|e| e.into_inner());
+    if all.len() > 64 {
+        all.retain(|at, _| structure(*at).is_some());
+    }
+    let places = all.entry(job.dest).or_default();
+    let standing = structure(job.dest).is_some_and(|s| s.top && s.usage & 1 != 0 && s.members == places.len() as u64);
+    places.plan(&items, standing)
+}
+
+/// The title's number of an instance, which a hit's place is not: its low byte goes above the 24 bits of the
+/// instance's ID, its high byte above the 24 of its contribution, where the translation reads it
+/// (`silica_shader::emit::Options::instance_places`). Returns both words' top bytes.
+fn number_bytes(index: u32) -> [u32; 2] {
+    [index << 24, (index >> 8) << 24]
+}
+
 /// A job placed: its geometries' words and their fix-ups, its triangles.
 struct Placed {
     job: Job,
     words: Vec<RtGeometry>,
     fixes: Vec<(usize, u64, u64)>,
     triangles: u64,
+    /// A top level's places (`SILICA_METAL_RT_TOP_PLACES`).
+    plan: Option<places::Plan>,
+}
+
+impl Placed {
+    /// The records of a top level: its places, or the title's instances.
+    fn records(&self) -> usize {
+        self.plan.as_ref().map_or(self.job.instances.len(), |p| p.instances.len())
+    }
 }
 
 /// Query only layouts without a previous result, keeping the build order intact.
@@ -1383,7 +1444,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
     let mut matrix = 0usize;
     let mut placed = Vec::with_capacity(jobs.len());
     for job in jobs {
-        let mut p = Placed { job, words: Vec::new(), fixes: Vec::new(), triangles: 0 };
+        let mut p = Placed { job, words: Vec::new(), fixes: Vec::new(), triangles: 0, plan: None };
         let mut refused = None;
         let passes = decoded.as_ref().map_or(0, |d| d.passes.len());
         for (i, g) in p.job.geometries.iter().enumerate() {
@@ -1431,6 +1492,11 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             None => placed.push(p),
         }
     }
+    if places_on() {
+        for p in placed.iter_mut().filter(|p| p.job.top) {
+            p.plan = Some(places_for(&p.job));
+        }
+    }
     // The device's sizes, one call for the call's structures. A bottom level with no triangle
     // is not built: the stand-in is named in its place.
     let mut descs: Vec<RtDesc> = placed
@@ -1440,7 +1506,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             let usage = usage(p.job.flags, p.job.top);
             let mut desc = RtDesc {
                 top: u64::from(p.job.top),
-                count: if p.job.top { p.job.instances.len().max(1) as u64 } else { p.words.len() as u64 },
+                count: if p.job.top { p.records().max(1) as u64 } else { p.words.len() as u64 },
                 geometries: p.words.as_ptr() as u64,
                 usage,
                 ..Default::default()
@@ -1503,7 +1569,8 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
     let mut size_dests: Vec<u64> = Vec::new();
     let mut pending_side_copies: Vec<((Handle, u64), (Handle, u64), u64)> = Vec::new();
     for (p, copy) in placed.into_iter().zip(copies) {
-        let Placed { job, words, fixes, triangles } = p;
+        let n = p.records();
+        let Placed { job, words, fixes, triangles, plan } = p;
         if size_dests.contains(&job.dest) {
             for (handle, slot) in pending_sizes.drain(..) {
                 stream.rt_size(handle, slot);
@@ -1539,11 +1606,13 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         let ordered = job.top && crate::mac_switches::metal_rt_ordered();
         let standing = structure(job.dest)
             .filter(|s| s.top == job.top && !s.empty && !s.shared && s.usage == desc.usage && s.object.size >= desc.size)
-            .filter(|s| !ordered || s.side.as_ref().is_some_and(|(_, capacity)| *capacity >= job.instances.len()));
+            .filter(|s| !ordered || s.side.as_ref().is_some_and(|(_, capacity)| *capacity >= n));
+        // A top level's tree serves again when it stands with as many places.
+        let top_refit = plan.as_ref().is_some_and(|p| p.refit) && standing.as_ref().is_some_and(|s| s.usage & 1 != 0 && s.members == n as u64);
         let mut side = standing.as_ref().and_then(|s| s.side.clone()).filter(|_| ordered);
         // Stage 3: an update where the structure stands, built to be refitted, of the same geometries.
         let shape: Vec<_> = words.iter().map(layout).collect();
-        let eligible = job.flags & 0x20 != 0 && standing.as_ref().is_some_and(|s| s.usage & 1 != 0 && s.shape == shape);
+        let eligible = !job.top && job.flags & 0x20 != 0 && standing.as_ref().is_some_and(|s| s.usage & 1 != 0 && s.shape == shape);
         let previous = standing.as_ref().map_or(0, |s| s.updates);
         let refresh = eligible && refresh_due(job.dest, previous, refresh_interval());
         let refit = eligible && !refresh;
@@ -1578,12 +1647,12 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             },
         };
         let built = if job.top {
-            let Some((data, holds, view, ranges)) = instances(m, &job, &object, stand) else {
+            let Some((data, holds, view, ranges)) = instances(m, &job, plan.as_ref(), &object, stand) else {
                 count(C_NO_MEMORY, 1);
                 ended(job.dest);
                 continue;
             };
-            let n = job.instances.len() as u64;
+            let n = n as u64;
             if ordered && side.is_none() {
                 // The object's own buffer: the header once, here; the rest by each build's copies.
                 let capacity = (n as usize).max(1).next_multiple_of(64);
@@ -1599,7 +1668,11 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 pending_side_copies.push(((data.handle, CONTRIBUTIONS_AT as u64), (side.handle, CONTRIBUTIONS_AT as u64), 4 * n));
                 pending_side_copies.push(((data.handle, array_at(n as usize) as u64), (side.handle, side_array_at(*capacity) as u64), 4 * n));
             }
-            stream.build_top(object.handle, desc.usage, desc.scratch, (data.handle, records_at(n as usize) as u64), (data.handle, COUNT_AT as u64), n.max(1));
+            let (usage, scratch) = if top_refit { (desc.usage | RT_REFIT, desc.refit_scratch.max(256)) } else { (desc.usage, desc.scratch) };
+            if plan.is_some() {
+                PLACED_TOPS[usize::from(!top_refit)].fetch_add(1, Ordering::Relaxed);
+            }
+            stream.build_top(object.handle, usage, scratch, (data.handle, records_at(n as usize) as u64), (data.handle, COUNT_AT as u64), n.max(1));
             count(C_TOPS, 1);
             let built = Arc::new(Built {
                 object, top: true, empty: false, shared: false, usage: desc.usage,
@@ -1687,8 +1760,8 @@ const _: () = assert!(size_of::<Record>() == 72);
 /// recorded in its order). With it the bottom levels named, and the view of the instances
 /// that name one, if this is the top level the view shows.
 #[allow(clippy::type_complexity)]
-fn instances(m: &Metal, job: &Job, top: &Object, stand: &StandIn) -> Option<(Arc<Buffer>, Vec<Arc<Object>>, Option<[f32; 6]>, Vec<Arc<Range>>)> {
-    let n = job.instances.len();
+fn instances(m: &Metal, job: &Job, plan: Option<&places::Plan>, top: &Object, stand: &StandIn) -> Option<(Arc<Buffer>, Vec<Arc<Object>>, Option<[f32; 6]>, Vec<Arc<Range>>)> {
+    let n = plan.map_or(job.instances.len(), |p| p.instances.len());
     let records = records_at(n);
     let array = array_at(n);
     let data = Buffer::new(m, array + 4 * n.max(1))?;
@@ -1704,7 +1777,21 @@ fn instances(m: &Metal, job: &Job, top: &Object, stand: &StandIn) -> Option<(Arc
     let (mut unbuilt, mut null) = (0u64, 0u64);
     {
         let map = map_read();
-        for (i, d) in job.instances.iter().enumerate() {
+        // A place no ray meets keeps a box where it stands: Metal leaves an all-zero one out of the tree, and a
+        // refit does not bring it back when an object comes to the place.
+        let one = 1f32.to_bits();
+        let idle = |p: [f32; 3]| [one, 0, 0, p[0].to_bits(), 0, one, 0, p[1].to_bits(), 0, 0, one, p[2].to_bits()];
+        for i in 0..n {
+            let number = plan.map_or(i as u32, |p| p.instances[i]);
+            let Some(d) = job.instances.get(number as usize) else {
+                let transform = idle(plan.map_or([0.0; 3], |p| p.at[i]));
+                let record = Record { transform, options: 0, mask: 0, table: 0, user: 0, bottom: stand.object.id };
+                data.write(records + i * size_of::<Record>(), &[record]);
+                data.write(CONTRIBUTIONS_AT + 4 * i, &[0u32]);
+                data.write(array + 4 * i, &[NONE]);
+                continue;
+            };
+            let [low, high] = plan.map_or([0; 2], |_| number_bytes(number));
             let bottom = u64::from(d[14]) | u64::from(d[15]) << 32;
             let mut copy = NONE;
             let named = match bottom {
@@ -1755,15 +1842,15 @@ fn instances(m: &Metal, job: &Job, top: &Object, stand: &StandIn) -> Option<(Arc
                     }
                     (object.id, d[12] >> 24, raw_tf)
                 }
-                _ => (stand.object.id, 0, [0u32; 12]),
+                _ => (stand.object.id, 0, plan.map_or([0u32; 12], |p| idle(p.at[i]))),
             };
-            let record = Record { transform, options: (d[13] >> 24) & 0xF, mask, table: 0, user: d[12] & 0x00FF_FFFF, bottom: id };
+            let record = Record { transform, options: (d[13] >> 24) & 0xF, mask, table: 0, user: d[12] & 0x00FF_FFFF | low, bottom: id };
             data.write(records + i * size_of::<Record>(), &[record]);
-            data.write(CONTRIBUTIONS_AT + 4 * i, &[d[13] & 0x00FF_FFFF]);
+            data.write(CONTRIBUTIONS_AT + 4 * i, &[d[13] & 0x00FF_FFFF | high]);
             data.write(array + 4 * i, &[copy]);
         }
     }
-    stats.publish(job.dest, n as u64);
+    stats.publish(job.dest, job.instances.len() as u64);
     // The view shows the scene's top level: the title builds several a frame (in the night
     // scene five: two of the scene, of 2,887 and 851 instances, one whose 70 instances are
     // all of packed geometry, and last two of one instance each), so the newest is not it.
@@ -1771,7 +1858,7 @@ fn instances(m: &Metal, job: &Job, top: &Object, stand: &StandIn) -> Option<(Arc
     let view = positions.as_mut()
         .filter(|_| stats.named * 10 >= VIEW_MOST.load(Ordering::Relaxed) * 9)
         .and_then(view_of);
-    count(C_INSTANCES, n as u64);
+    count(C_INSTANCES, job.instances.len() as u64);
     count(C_UNBUILT, unbuilt);
     count(C_NULL, null);
     Some((data, holds, view, ranges))
@@ -2182,6 +2269,10 @@ pub(crate) fn tick() {
         })
         .collect();
     tracing::info!("metal rt: top levels built since the last line ({}): {}", tops.len(), text.join("; "));
+    if places_on() {
+        let [refitted, anew] = [0, 1].map(|k: usize| PLACED_TOPS[k].swap(0, Ordering::Relaxed));
+        tracing::info!("metal rt: top levels with places: {refitted} refitted, {anew} built anew (SILICA_METAL_RT_TOP_PLACES)");
+    }
 }
 
 /// Bytes of the Metal structures alive, how many there are, and the bytes of their buffers.

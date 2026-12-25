@@ -223,7 +223,10 @@ A view declared with `positions` adds to the interface:
 
 - `u<248+k> space1`, the instance array of the top level bound at `t<248+k>`: dword i, for `InstanceIndex` i, is the
   pool offset of the copy of the instance's bottom level, or `0xFFFFFFFF` (none: no host structure, or its copy
-  refused for want of room);
+  refused for want of room). With `SILICA_METAL_RT_TOP_PLACES=1` (`rays.sh` sets it) `InstanceIndex` is the instance's
+  place in the host's top level and not its number in the title's list: that number's low byte is bits 24 to 31 of
+  `CommittedInstanceID()`, its high byte those of `CommittedInstanceContributionToHitGroupIndex()`, and the title's own
+  values of both are the low 24 bits;
 - `u254 space1`, the pool (one for all views). A copy: dword 0 the geometries G, dwords 1 to G the first triangle
   of each geometry, dword G + 1 the triangles; from byte 4 (G + 2) 36 bytes a triangle, for primitive p of
   geometry g at `4 (G + 2) + 36 (first[g] + p)`: its three vertices' `float3` in the order of the triangle's

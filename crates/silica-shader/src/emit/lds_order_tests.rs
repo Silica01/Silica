@@ -23,6 +23,7 @@ const ORDER: Mac = Mac {
     lock_helpers: false,
     lock_keys: false,
     locks_rest: false,
+    instance_places: false,
     lds_order: true,
     exchange: false,
     uav_level0: false,

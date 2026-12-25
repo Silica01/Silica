@@ -634,6 +634,16 @@ pub(crate) fn translation_build(options: silica_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    // And hits whose instance has its number in its record (`SILICA_METAL_RT_TOP_PLACES=1`), where the program's walks
+    // are ray queries; off, nothing.
+    let key = if options.ray_queries && options.instance_places {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"instance places");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And only the 64-bit atomics Metal lacks under locks (`SILICA_ATOMIC_LOCKS=rest`); off, nothing.
     let key = if options.atomic_locks && options.atomic_locks_rest {
         let mut h = blake3::Hasher::new();
@@ -847,6 +857,7 @@ pub(crate) fn runtime_options() -> silica_shader::emit::Options {
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
         ray_queries: crate::mac_switches::ray_queries(),
+        instance_places: crate::mac_switches::metal_rt_top_places(),
         bvh_branch: crate::mac_switches::bvh_branch(),
         lds_rounds: crate::mac_switches::lds_rounds(),
         descriptor_as_data: descriptor_as_data(),

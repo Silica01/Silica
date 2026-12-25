@@ -750,14 +750,38 @@ impl Lower<'_> {
         let of = |l: &mut Self, candidate: bool, rq: V, k: u8| -> Vec<V> {
             let c = l.cur;
             let state = |l: &mut Self, opcode: u32| l.s.op(l.cur, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, opcode, &[rq]);
+            // The title's 24 bits of a word that holds a byte of the instance's number above them.
+            let own_bits = |l: &mut Self, word: V| {
+                if !l.x.mac.instance_places {
+                    return word;
+                }
+                let own = l.s.m.i32(0x00FF_FFFF);
+                l.s.m.bin(c, Bin::And, word, own)
+            };
             match field {
                 Field::InstanceBase => vec![l.s.m.i32(0)],
                 // CommittedInstanceIndex / CandidateInstanceIndex.
+                // Mac (`Mac::instance_places`): the title's number, from the top bytes of ID and contribution.
+                Field::InstanceIndex if l.x.mac.instance_places => {
+                    let id = state(l, if candidate { 202 } else { 208 });
+                    let contribution = state(l, if candidate { 214 } else { 215 });
+                    let (k24, k16, high) = (l.s.m.i32(24), l.s.m.i32(16), l.s.m.i32(0xFF00));
+                    let low = l.s.m.bin(c, Bin::LShr, id, k24);
+                    let up = l.s.m.bin(c, Bin::LShr, contribution, k16);
+                    let up = l.s.m.bin(c, Bin::And, up, high);
+                    vec![l.s.m.bin(c, Bin::Or, up, low)]
+                }
                 Field::InstanceIndex => vec![state(l, if candidate { 201 } else { 207 })],
                 // InstanceID.
-                Field::InstanceId => vec![state(l, if candidate { 202 } else { 208 })],
+                Field::InstanceId => {
+                    let id = state(l, if candidate { 202 } else { 208 });
+                    vec![own_bits(l, id)]
+                }
                 // InstanceContributionToHitGroupIndex.
-                Field::InstanceContribution => vec![state(l, if candidate { 214 } else { 215 })],
+                Field::InstanceContribution => {
+                    let contribution = state(l, if candidate { 214 } else { 215 });
+                    vec![own_bits(l, contribution)]
+                }
                 // GeometryIndex, in the node's place: above its low byte.
                 Field::TriangleGeometry => {
                     let g = state(l, if candidate { 203 } else { 209 });
