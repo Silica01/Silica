@@ -603,7 +603,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "silica"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "silica-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "serde",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "silica-deflate"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cc",
  "miniz_oxide",
@@ -644,11 +644,11 @@ dependencies = [
 
 [[package]]
 name = "silica-formats"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "silica-game"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "memchr",
  "miniz_oxide",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "silica-gpu"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -682,7 +682,7 @@ dependencies = [
 
 [[package]]
 name = "silica-hle"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "miniz_oxide",
  "opus-pure",
@@ -702,7 +702,7 @@ dependencies = [
 
 [[package]]
 name = "silica-loader"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "silica-metal-host"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "block2",
@@ -730,7 +730,7 @@ dependencies = [
 
 [[package]]
 name = "silica-metal-proto"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "windows",
  "windows-sys",
@@ -738,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "silica-opus"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cc",
  "opus-pure",
@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "silica-pe"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "object",
  "thiserror",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "silica-pipeline"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "silica-shader"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "miniz_oxide",
  "silica-metal-host",
@@ -1115,7 +1115,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "xtask"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
