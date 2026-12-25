@@ -70,11 +70,6 @@ export SILICA_METALFX_FG=${SILICA_METALFX_FG:-0}
 # same picture, ~1.5-2 ms GPU a frame less (balcony A/B, 2026-12-10).
 export SILICA_FAST_MATH=${SILICA_FAST_MATH:-1}
 export SILICA_FAST_FLUSH=${SILICA_FAST_FLUSH:-1}
-# No flush of results the M5 already flushed in hardware, legacy-mul zero test as
-# one float compare: bit for bit the same on Apple GPUs (tested through the IR
-# converter), 7-19 % fewer instructions in the top shaders. 12 Dec: picture fine,
-# felt faster; no measured A/B yet (run 1503 on: 21.1 fps, GPU 44.5 ms).
-export SILICA_HOST_FLUSH=${SILICA_HOST_FLUSH:-1}
 # Concurrent compute encoders, a barrier where the compute pipeline changes:
 # dispatches of one program overlap instead of draining the GPU between them.
 # 12 Dec A/B (2035-2053, alternating): GPU 48.5 -> 45.0 ms, 20.2 -> 21.7 fps,
@@ -201,10 +196,6 @@ export SILICA_DSTORAGE_BATCH=${SILICA_DSTORAGE_BATCH:-1}
 export SILICA_HANDLE_FIX=${SILICA_HANDLE_FIX:-1}
 export SILICA_XINPUT_ASYNC=${SILICA_XINPUT_ASYNC:-1}
 export SILICA_SKIP_RESOLVE=${SILICA_SKIP_RESOLVE:-1}
-# The five costliest compute programs without the console's float rules (legacy multiply plain, no denormal flush,
-# no signed-zero order): not exact. A/B 13 Dec, two alternating pairs: 35.6/34.7 ms on vs 36.7/35.5 off; picture
-# checked by the user (run 0315).
-export SILICA_LOOSE_MATH=${SILICA_LOOSE_MATH:-be6ce5d849d51127,8bbcbda6008eaa37,776d835da5ffa646,922e1d0ee1e19a85,940c2635dc1312f4}
 # The two costliest wave64 programs with each 32-lane half as its own wave, instead of the walk that runs every lane
 # through all of the program around its reads across the halves: not exact where the halves would decide differently.
 # 13 Dec, two alternating pairs (GPU_TIMES): be6ce5d8 615/594 -> 254/107 us a dispatch, 922e1d0e 977/941 -> 269/390 us;
@@ -233,13 +224,12 @@ export SILICA_METAL_BARRIER_GROUPS=${SILICA_METAL_BARRIER_GROUPS:-1}
 export SILICA_METAL_FAST_IR=${SILICA_METAL_FAST_IR:-1}
 # Render-pass and shader work of 2026-12-11/12 (docs/metal/SHADER_COST.md), all in the run the user
 # played at 23:48 (water fine, no GPU errors, felt fewer hitches): anisotropic filtering at most 8x,
-# passes on the same targets kept as one, buffer copies inside compute encoders, clears sharing passes,
-# hand-overs across wave halves sharing barriers. Each 0 turns it off.
+# passes on the same targets kept as one, buffer copies inside compute encoders, clears sharing passes.
+# Each 0 turns it off.
 export SILICA_METAL_MAX_ANISO=${SILICA_METAL_MAX_ANISO:-8}
 export SILICA_METAL_PASS_MERGE=${SILICA_METAL_PASS_MERGE:-1}
 export SILICA_METAL_COMPUTE_COPY=${SILICA_METAL_COMPUTE_COPY:-1}
 export SILICA_METAL_CLEAR_BATCH=${SILICA_METAL_CLEAR_BATCH:-1}
-export SILICA_HALVES_COALESCE=${SILICA_HALVES_COALESCE:-1}
 # Background workers (DirectStorage reads, pipeline making) kept on the efficiency cores, so the frame threads
 # keep the super cores. 2 (14 Dec): macOS refuses QoS on Wine threads, so the bridge puts them in the Darwin
 # background band (disk I/O not throttled). =1 never took effect (and until 14 Dec promoted them instead).
