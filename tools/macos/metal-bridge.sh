@@ -2361,19 +2361,26 @@ static void mfx_fg_init(void)
 }
 
 #include "fg-edge.h"
+static int fg_edge_on = 1, fg_ride_on = 1;
+static id<MTLComputePipelineState> fg_ride_pso;
+static id<MTLBuffer> fg_ride_found; // the car's motion and how far it reaches, of the present being encoded
 static id<MTLComputePipelineState> fg_edge_pipeline(void)
 {
     static id<MTLComputePipelineState> pso;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        const char *e = getenv("SILICA_METALFX_FG_EDGE");
-        if (e && !strcmp(e, "0")) return;
+        const char *e = getenv("SILICA_METALFX_FG_EDGE"), *r = getenv("SILICA_METALFX_FG_RIDE");
+        fg_edge_on = !(e && !strcmp(e, "0"));
+        fg_ride_on = !(r && !strcmp(r, "0"));
+        if (!fg_edge_on && !fg_ride_on) return;
         NSError *err = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:fg_edge_src options:nil error:&err];
-        id<MTLFunction> fn = [lib newFunctionWithName:@"fg_edge"];
-        pso = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
-        fprintf(stderr, "silica_metal: the frame between: edges mended (SILICA_METALFX_FG_EDGE): %s\n",
-                pso ? "on" : err.localizedDescription.UTF8String ?: "failed");
+        id<MTLFunction> fn = [lib newFunctionWithName:@"fg_edge"], ride = [lib newFunctionWithName:@"fg_ride"];
+        fg_ride_pso = ride ? [device newComputePipelineStateWithFunction:ride error:&err] : nil;
+        fg_ride_found = [device newBufferWithLength:32 options:MTLResourceStorageModePrivate];
+        if (fn && fg_ride_pso && fg_ride_found) pso = [device newComputePipelineStateWithFunction:fn error:&err];
+        fprintf(stderr, "silica_metal: the frame between: edges mended (SILICA_METALFX_FG_EDGE): %s, the shadow and road at the car (SILICA_METALFX_FG_RIDE): %s\n",
+                !pso ? err.localizedDescription.UTF8String ?: "failed" : fg_edge_on ? "on" : "off", pso && fg_ride_on ? "on" : "off");
     });
     return pso;
 }
@@ -3314,13 +3321,18 @@ static NTSTATUS present(void *p)
                                 fg.uiTexture = nil;
                                 fg.outputTexture = nil;
                                 if (edge_c && !fg_need_reset && !fg_snap_reset) {
-                                    struct fg_edge_args ea = { (float)in_w, (float)in_h, mv_sx, mv_sy };
+                                    struct fg_edge_args ea = { (float)in_w, (float)in_h, mv_sx, mv_sy, (uint32_t)fg_edge_on, (uint32_t)fg_ride_on };
                                     id<MTLTexture> et[5] = { out_c, fg_prev_color, cur_c, fg_motion_snap, edge_c };
                                     id<MTLComputeCommandEncoder> ee = [cb_interp computeCommandEncoder];
                                     [ee waitForFence:qfence];
-                                    [ee setComputePipelineState:edge_pso];
                                     [ee setTextures:et withRange:NSMakeRange(0, 5)];
                                     [ee setBytes:&ea length:sizeof(ea) atIndex:0];
+                                    [ee setBuffer:fg_ride_found offset:0 atIndex:1];
+                                    if (fg_ride_on) {
+                                        [ee setComputePipelineState:fg_ride_pso];
+                                        [ee dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                                    }
+                                    [ee setComputePipelineState:edge_pso];
                                     [ee dispatchThreads:MTLSizeMake(out_w, out_h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                                     [ee updateFence:qfence];
                                     [ee endEncoding];
