@@ -14,6 +14,7 @@ pub(crate) mod memory;
 pub(crate) mod mipcard;
 pub(crate) mod pages;
 pub(crate) mod poolheap;
+pub(crate) mod program_uses;
 pub(crate) mod queue;
 // `SILICA_METAL_RT`: Metal acceleration structures beside the console's.
 pub(crate) mod rt;

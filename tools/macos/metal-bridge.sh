@@ -925,6 +925,7 @@ static void commit_took(u64 began, const char *where)
     drained_adds = drained_removes = 0; drained_bytes = 0;
 }
 #include "residency-defer.h"
+#include "early-geo.h"
 // Called with residency_lock held: applies the pending changes to the set.
 static void drain_pending_residency(void)
 {
@@ -3110,6 +3111,7 @@ static NTSTATUS present(void *p)
         tl_pres[tl_phead++ % 32] = nowt; os_unfair_lock_unlock(&tl_lock); }
     struct present_args *a = p;
     if (pa_on()) pa_presents++;
+    eg_frame();
     atomic_store_explicit(&hud_pipes_left, a->pipes_left, memory_order_relaxed);
     atomic_store_explicit(&hud_pipes_done, a->pipes_done, memory_order_relaxed);
     @autoreleasepool {

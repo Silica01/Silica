@@ -137,6 +137,11 @@ export SILICA_SHADOW_26=${SILICA_SHADOW_26:-1}
 export SILICA_METAL4_CMD=${SILICA_METAL4_CMD:-0}
 export SILICA_MTL4_BLIT_COALESCE=${SILICA_MTL4_BLIT_COALESCE:-2}
 export SILICA_METAL_SCOPED_BARRIERS=${SILICA_METAL_SCOPED_BARRIERS:-1}
+# 25 Dec: a pass's geometry starts while earlier passes still run, unless the title's barrier is about something its
+# programs before the pixels read (early-geo.h, program_uses.rs). 1 on, 0 as before, ab: changes over every 10 s and
+# logs the time a frame took each way. By the barriers' stages alone 11 of 110 passes were free, with no gain; by what
+# the programs read 45 are, the frame 0.2 ms shorter (+-0.1), the GPU 0.3 ms less busy (M5, standing). Off.
+export SILICA_MTL4_EARLY_GEO=${SILICA_MTL4_EARLY_GEO:-0}
 # 20 Dec: the drawable passes detached from the next frame (PRESENT_DETACH) and on a queue of their own
 # (PRESENT_QUEUE), so the next frame no longer waits for the display to give a drawable back. Runs 1648 / 1702
 # (1440p render, frame generation on by settings.ini at the time, Metal 3, RT on, same drive): 15.0 -> 17.2 fps, GPU idle 19.1 -> 9.3 ms a frame, the gap after the

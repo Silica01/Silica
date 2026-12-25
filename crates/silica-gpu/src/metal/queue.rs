@@ -438,8 +438,15 @@ fn pump(s: &mut State) -> u32 {
         for (segment, need_barrier) in items {
             o.writes.extend_from_slice(&segment.after);
             let has_commands = !segment.stream.is_empty();
+            if super::program_uses::wanted() && (need_barrier || segment.starts.load(Ordering::Relaxed)) {
+                GEOMETRY_WAITS.store(true, Ordering::Relaxed);
+            }
             if step_barrier(any_commands, &mut pending_barrier, need_barrier, has_commands) {
                 batch_words.barrier();
+                GEOMETRY_WAITS.store(false, Ordering::Relaxed);
+            }
+            if has_commands && GEOMETRY_WAITS.swap(false, Ordering::Relaxed) {
+                batch_words.stream(super::Stream::geometry_boundary());
             }
             if has_commands {
                 // Depth/stencil textures with compute-writable twins: bring the side
@@ -722,8 +729,13 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
         note_queue(queue as usize, lists.len());
     }
     let mut s = state();
+    let mut first = true;
     for &list in lists {
         for segment in crate::list::metal::segments(list) {
+            // A list executed again later may keep the mark: its geometry then waits where it need not.
+            if std::mem::take(&mut first) {
+                segment.starts.store(true, Ordering::Relaxed);
+            }
             if queue_times() {
                 segment.kind.store(kind_bit(queue as usize), Ordering::Relaxed);
             }
@@ -1340,6 +1352,10 @@ fn workers() {
         });
     });
 }
+
+/// `SILICA_MTL4_EARLY_GEO`: the next piece with commands follows an `ExecuteCommandLists` boundary (everything before is
+/// done there, without a barrier of the title's) or a memory wait, and no barrier says so yet. Under the state's lock.
+static GEOMETRY_WAITS: AtomicBool = AtomicBool::new(false);
 
 /// Carries a segment boundary's `need_barrier` across empty segments so a
 /// barrier requested on an empty segment still fires before the next non-empty

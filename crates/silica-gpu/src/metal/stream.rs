@@ -499,13 +499,22 @@ impl Stream {
 
     /// Stage- and visibility-scoped barrier (two-word `K_BARRIER`, the original project 7214f39, for the Metal 4
     /// command path): bits 0..3 the stages before (1 dispatch, 2 blit, 4 acceleration structure, 8 render),
-    /// bits 4..7 the stages after, bit 8 device cache visibility. The Metal 3 path takes it as a full barrier.
+    /// bits 4..7 the stages after, bit 8 device cache visibility, bit 9 that a render stage after is not only the
+    /// pixels, bit 10 the same but about textures alone. The Metal 3 path takes it as a full barrier.
     #[track_caller]
     pub(crate) fn barrier_scoped(&mut self, flags: u64) {
         if !self.last_barrier {
             barrier_census(std::panic::Location::caller(), Some(flags));
             self.push(Kind::Barrier, &[flags]);
         }
+    }
+
+    /// Everything recorded before is done for the geometry after it, as at an `ExecuteCommandLists` boundary: the
+    /// pixels and the compute wait for what ran before them by themselves (`SILICA_MTL4_EARLY_GEO`).
+    pub(crate) fn geometry_boundary() -> Stream {
+        let mut s = Stream::default();
+        s.push(Kind::Barrier, &[1 << 11]);
+        s
     }
 
     /// Header flag of a barrier about textures alone (`metal-bridge.sh`'s
@@ -751,6 +760,27 @@ impl Stream {
         }
         o[48..52].copy_from_slice(&[u64::from(size.0), u64::from(size.1), u64::from(samples), u64::from(layers)]);
         self.push(Kind::Pass, &o);
+        if super::program_uses::wanted()
+            && let Some(at) = self.pass_at
+        {
+            self.words[at - 1] |= Self::PASS_READS_NO_TEXTURE | Self::PASS_WRITES_NOTHING;
+        }
+    }
+
+    /// Header flags of a pass (`SILICA_MTL4_EARLY_GEO`): its programs before the pixels read no texture; its programs
+    /// write to nothing but its targets. Set as it begins, taken back by the pipelines set in it.
+    pub(crate) const PASS_READS_NO_TEXTURE: u64 = 1 << 32;
+    pub(crate) const PASS_WRITES_NOTHING: u64 = 1 << 33;
+
+    /// What the open pass's programs touch, as well as what they did so far.
+    pub(crate) fn pass_uses(&mut self, uses: super::program_uses::Uses) {
+        let Some(word) = self.pass_at.and_then(|at| self.words.get_mut(at - 1)) else { return };
+        if uses.textures {
+            *word &= !Self::PASS_READS_NO_TEXTURE;
+        }
+        if uses.writes {
+            *word &= !Self::PASS_WRITES_NOTHING;
+        }
     }
 
     pub(crate) fn end_pass(&mut self) {
@@ -786,7 +816,13 @@ impl Stream {
     }
 
     pub(crate) fn render_pipeline(&mut self, pipeline: Handle, depth_stencil: Handle) {
+        self.render_pipeline_that(pipeline, depth_stencil, super::program_uses::Uses::ALL);
+    }
+
+    /// The same, of a pipeline whose programs touch no more than `uses`.
+    pub(crate) fn render_pipeline_that(&mut self, pipeline: Handle, depth_stencil: Handle, uses: super::program_uses::Uses) {
         self.push(Kind::RenderPipeline, &[pipeline, depth_stencil]);
+        self.pass_uses(uses);
     }
 
     /// Cull (`MTLCullMode`), winding (`MTLWinding`), fill
@@ -854,6 +890,7 @@ impl Stream {
             return;
         }
         let (w, u) = (self.words.len(), self.bytes.len());
+        self.pass_uses(super::program_uses::Uses::ALL);
         self.words.extend_from_slice(&other.words);
         self.bytes.extend_from_slice(&other.bytes);
         self.patches.extend(other.patches.iter().map(|&(word, at)| (word + w, at + u)));
@@ -1221,6 +1258,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_pass_says_what_its_programs_touch() {
+        use crate::metal::program_uses::Uses;
+        const BOTH: u64 = Stream::PASS_READS_NO_TEXTURE | Stream::PASS_WRITES_NOTHING;
+        let (none, textures) = (Uses::default(), Uses { textures: true, writes: false });
+        let flags = |uses: &[Uses]| {
+            let mut s = Stream::default();
+            s.pass(&[], None, None, (4, 4), 1, 1);
+            let at = s.pass_at.unwrap() - 1;
+            s.words[at] |= BOTH; // as with the switch on
+            uses.iter().for_each(|&u| s.render_pipeline_that(7, 0, u));
+            s.end_pass();
+            (s.words[at] & BOTH, s.words[at] & 0xffff_ffff)
+        };
+        let word = Kind::Pass as u64 | 53 << 16;
+        assert_eq!(flags(&[none, none]), (BOTH, word));
+        assert_eq!(flags(&[none, textures, none]), (Stream::PASS_WRITES_NOTHING, word));
+        assert_eq!(flags(&[Uses::ALL]), (0, word));
+        // Outside a pass nothing is marked.
+        let mut s = Stream::default();
+        s.render_pipeline(7, 0);
+        assert_eq!(s.words[0], Kind::RenderPipeline as u64 | 3 << 16);
+    }
+
+    #[test]
     fn title_addresses_resolve_again_at_submission() {
         let mut s = Stream::default();
         s.copy((7, 0x10), (8, 0x20), 32);
@@ -1347,7 +1408,7 @@ fn barrier_census(at: &'static std::panic::Location<'static>, scope: Option<u64>
         let text: Vec<String> = seen
             .1
             .iter()
-            .take(16)
+            .take(40)
             .map(|((file, line, scope), n)| {
                 let file = file.rsplit('/').next().unwrap_or(file);
                 if *scope == u64::MAX { format!("{file}:{line} {n}") } else { format!("{file}:{line} scope {scope:#x} {n}") }

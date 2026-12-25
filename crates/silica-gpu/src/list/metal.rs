@@ -195,6 +195,8 @@ pub(crate) struct Segment {
     /// `SILICA_METAL_QUEUE_TIMES`: the type bit of the title queue that
     /// last executed it (1 graphics, 2 compute, 4 copy).
     pub(crate) kind: std::sync::atomic::AtomicU8,
+    /// It was the first of an `ExecuteCommandLists` (`SILICA_MTL4_EARLY_GEO`).
+    pub(crate) starts: std::sync::atomic::AtomicBool,
 }
 
 impl Segment {
@@ -1704,7 +1706,7 @@ impl Recording {
         }
         let s = &mut self.current.stream;
         if self.pass_rpipe != Some((p.handle, p.depth)) {
-            s.render_pipeline(p.handle, p.depth);
+            s.render_pipeline_that(p.handle, p.depth, p.uses);
             self.pass_rpipe = Some((p.handle, p.depth));
         }
         let r = p.raster;
@@ -2942,6 +2944,12 @@ const SCOPE_ACCEL: u64 = 4;
 const SCOPE_RENDER: u64 = 8;
 const SCOPE_ALL: u64 = SCOPE_DISPATCH | SCOPE_BLIT | SCOPE_ACCEL | SCOPE_RENDER;
 const SCOPE_VIS_DEVICE: u64 = 1 << 8;
+/// With `SCOPE_RENDER` among the stages after: the barrier is about the stages before the pixels too (vertex,
+/// object, mesh, or what an indirect draw reads). Without it only the pixels wait, and the bridge may let the
+/// geometry of the next pass start early (`SILICA_MTL4_EARLY_GEO`).
+const SCOPE_GEOMETRY: u64 = 1 << 9;
+/// The same for a barrier about textures: only a pass whose vertex, object or mesh programs read one waits.
+const SCOPE_GEOMETRY_TEXTURES: u64 = 1 << 10;
 
 fn sync_to_scope(sync: u32) -> u64 {
     if sync == BARRIER_SYNC_NONE {
@@ -2995,6 +3003,53 @@ fn access_to_scope(access: u32) -> u64 {
     s
 }
 
+/// `SILICA_BARRIER_CENSUS=1` (a diagnostic): the title's own words (sync before and after, access before and after),
+/// counted by record and logged every 100,000 records: which of them make a pass's geometry wait.
+fn record_census(words: [u32; 4], buffer: bool, geometry: bool) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("SILICA_BARRIER_CENSUS")) {
+        return;
+    }
+    static SEEN: std::sync::Mutex<(u64, Vec<(([u32; 4], bool, bool), u64)>)> = std::sync::Mutex::new((0, Vec::new()));
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (words, buffer, geometry);
+    match seen.1.iter_mut().find(|e| e.0 == key) {
+        Some(e) => e.1 += 1,
+        None => seen.1.push((key, 1)),
+    }
+    seen.0 += 1;
+    if seen.0 % 100_000 == 0 {
+        seen.1.sort_by(|a, b| b.1.cmp(&a.1));
+        let text: Vec<String> = seen
+            .1
+            .iter()
+            .take(40)
+            .map(|((w, buffer, geometry), n)| {
+                let what = if *buffer { "buffer" } else { "texture" };
+                let who = if *geometry { " GEOMETRY" } else { "" };
+                format!("{what} sync {:#x}>{:#x} access {:#x}>{:#x}{who} {n}", w[0], w[1], w[2], w[3])
+            })
+            .collect();
+        tracing::info!(frame = crate::frame::current(), "barrier records: {}", text.join("; "));
+        seen.1.clear();
+    }
+}
+
+/// Whether a barrier's second half (`sync_after`, `access_after`) is about work before the pixels. Anything not
+/// known to be about pixels, compute, copies or structures alone counts.
+fn reaches_geometry(sync: u32, access: u32) -> bool {
+    /// Pixel shading, depth and stencil, render target, resolve.
+    const PIXELS: u32 = 0x10 | 0x20 | 0x40 | 0x400;
+    const ELSEWHERE: u32 =
+        PIXELS | BARRIER_SYNC_COMPUTE | BARRIER_SYNC_COPY | BARRIER_SYNC_CLEAR_UAV | BARRIER_SYNC_ACCEL;
+    /// Render target, depth and stencil write and read, resolve, shading rate: only ever used at the pixels.
+    const PIXEL_ACCESS: u32 = 0x8 | 0x20 | 0x40 | 0x1000 | 0x2000 | 0x1_0000;
+    if sync == BARRIER_SYNC_NONE || (sync & !ELSEWHERE) == 0 {
+        return false;
+    }
+    access == 0 || (access & !PIXEL_ACCESS) != 0
+}
+
 fn access_is_pure_read(a: u32) -> bool {
     a != 0 && (a & !BARRIER_ACCESS_READ_ONLY) == 0
 }
@@ -3019,10 +3074,13 @@ fn emit_blit_before(s: &mut Stream) {
     }
 }
 
-/// After a copy: the copy before, everything but copies after.
-fn emit_blit_after(s: &mut Stream) {
+/// After a copy: the copy before, everything but copies after. `geometry`: whether it wrote a buffer
+/// (`SCOPE_GEOMETRY`) or textures alone (`SCOPE_GEOMETRY_TEXTURES`).
+fn emit_blit_after(s: &mut Stream, geometry: u64) {
     if barrier_groups_scoped() {
-        s.barrier_scoped(SCOPE_BLIT | ((SCOPE_DISPATCH | SCOPE_RENDER | SCOPE_ACCEL) << 4) | SCOPE_VIS_DEVICE);
+        s.barrier_scoped(
+            SCOPE_BLIT | ((SCOPE_DISPATCH | SCOPE_RENDER | SCOPE_ACCEL) << 4) | SCOPE_VIS_DEVICE | geometry,
+        );
     } else {
         s.barrier();
     }
@@ -3067,7 +3125,7 @@ unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2]
     let mut textures: Vec<This> = Vec::new();
     let mut records = [0u64; 2];
     let mut need_barrier = false;
-    let (mut before_scope, mut after_scope, mut vis_device) = (0u64, 0u64, false);
+    let (mut before_scope, mut after_scope, mut vis_device, mut geometry) = (0u64, 0u64, false, 0u64);
     for g in groups {
         let (len, at, which) = match g.kind {
             GROUP_TEXTURE => (TEXTURE_RECORD.0, TEXTURE_RECORD.1, 0),
@@ -3098,6 +3156,11 @@ unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2]
                     need_barrier = true;
                     before_scope |= bs;
                     after_scope |= as_;
+                    let g = as_ & SCOPE_RENDER != 0 && reaches_geometry(sync_after, access_after);
+                    if g {
+                        geometry |= if which == 1 { SCOPE_GEOMETRY } else { SCOPE_GEOMETRY_TEXTURES };
+                    }
+                    record_census([sync_before, sync_after, access_before, access_after], which == 1, g);
                     if !access_is_pure_read(access_before) {
                         vis_device = true;
                     }
@@ -3110,7 +3173,10 @@ unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2]
             }
         }
     }
-    let scope = (before_scope & 0xf) | ((after_scope & 0xf) << 4) | if vis_device { SCOPE_VIS_DEVICE } else { 0 };
+    let scope = (before_scope & 0xf)
+        | ((after_scope & 0xf) << 4)
+        | if vis_device { SCOPE_VIS_DEVICE } else { 0 }
+        | geometry;
     Ok((textures, records, need_barrier, scope))
 }
 
@@ -3967,7 +4033,7 @@ impl Recording {
                     s.download(from.handle, level, slice, origin, src_size, buf.handle, 0, row, image);
                     s.barrier();
                     s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, dst_size);
-                    emit_blit_after(s);
+                    emit_blit_after(s, SCOPE_GEOMETRY_TEXTURES);
                     to.gpu_wrote();
                     self.current.keep.extend([from, to]);
                     self.current.temp_buffers.push(TempBuffer(buf.handle));
@@ -3999,7 +4065,7 @@ impl Recording {
                     s.download(from.handle, level, slice, origin, size, buf.handle, 0, row, image);
                     s.barrier();
                     s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, size);
-                    emit_blit_after(s);
+                    emit_blit_after(s, SCOPE_GEOMETRY_TEXTURES);
                     to.gpu_wrote();
                     self.current.keep.extend([from, to]);
                     self.current.temp_buffers.push(TempBuffer(buf.handle));
@@ -4037,7 +4103,7 @@ impl Recording {
                 }
                 s.copy_texture((source, level, slice), origin, size, (to.handle, to_level, to_slice), at);
                 if bracket {
-                    emit_blit_after(s);
+                    emit_blit_after(s, SCOPE_GEOMETRY_TEXTURES);
                 }
                 to.gpu_wrote();
                 self.current.keep.extend([from, to]);
@@ -4064,7 +4130,7 @@ impl Recording {
                     emit_blit_before(s);
                     s.upload(place.handle, place.offset, pitch, image, to.handle, level, slice, at, size);
                     s.fix_place(0, 1, base as u64 + offset, bytes);
-                    emit_blit_after(s);
+                    emit_blit_after(s, SCOPE_GEOMETRY_TEXTURES);
                 } else {
                     let alloc = (bytes as usize).next_multiple_of(65536);
                     let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer(alloc)) else {
@@ -4074,7 +4140,7 @@ impl Recording {
                     let s = &mut self.current.stream;
                     emit_blit_before(s);
                     s.upload(buf.handle, 0, pitch, image, to.handle, level, slice, at, size);
-                    emit_blit_after(s);
+                    emit_blit_after(s, SCOPE_GEOMETRY_TEXTURES);
                     self.current.buffer_uploads.push(BufferUpload {
                         src_va: base as u64 + offset,
                         dst_ptr: buf.cpu as *mut u8,
@@ -4108,7 +4174,7 @@ impl Recording {
                     s.download(from.handle, level, slice, origin, size, place.handle, place.offset, pitch, image);
                     s.fix_place(9, 10, base as u64 + offset, bytes);
                     self.current.gpu_writes.push(((base as u64 + offset) as usize, bytes as usize));
-                    emit_blit_after(s);
+                    emit_blit_after(s, SCOPE_GEOMETRY);
                 } else {
                     let alloc = (bytes as usize).next_multiple_of(65536);
                     let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer(alloc)) else {
@@ -4119,7 +4185,7 @@ impl Recording {
                     let s = &mut self.current.stream;
                     emit_blit_before(s);
                     s.download(from.handle, level, slice, origin, size, buf.handle, 0, pitch, image);
-                    emit_blit_after(s);
+                    emit_blit_after(s, SCOPE_GEOMETRY);
                     self.current.buffer_downloads.push(BufferDownload {
                         dst_va: base as u64 + offset,
                         src_ptr: buf.cpu as *const u8,
@@ -4157,7 +4223,7 @@ impl Recording {
                 all &= self.copy_region_inner(&location(dst, d), [0; 3], &location(src, s), None, false);
             }
         }
-        emit_blit_after(&mut self.current.stream);
+        emit_blit_after(&mut self.current.stream, SCOPE_GEOMETRY_TEXTURES);
         all
     }
 }
@@ -4784,6 +4850,48 @@ mod tests {
         assert!(!enhanced_record_is_noop(0x80, 0x80, 0, 0x80));
         // SYNC_SPLIT begin half is a no-op until the end half.
         assert!(enhanced_record_is_noop(0x80, BARRIER_SYNC_SPLIT, 0x10, 0x80));
+
+        // A barrier says whether geometry waits for a buffer or for a texture: compute to vertex shading's reads.
+        let record = |len: usize, at: usize, sync_after: u32, access_after: u32| {
+            let mut b = vec![0u8; len];
+            for (i, w) in [0x80u32, sync_after, 0x10, access_after].into_iter().enumerate() {
+                b[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            b[at..at + 8].copy_from_slice(&0x1000usize.to_le_bytes());
+            b
+        };
+        for (sync_after, wants) in [(0x8u32, true), (0x10, false)] {
+            for (kind, (len, at), bit) in [
+                (GROUP_BUFFER, BUFFER_RECORD, SCOPE_GEOMETRY),
+                (GROUP_TEXTURE, TEXTURE_RECORD, SCOPE_GEOMETRY_TEXTURES),
+            ] {
+                let r = record(len, at, sync_after, 0x80);
+                let (_, _, need, scope) =
+                    unsafe { group_textures(&[BarrierGroup { kind, count: 1, records: r.as_ptr() }]) }.unwrap();
+                assert!(need);
+                assert_eq!(scope & (SCOPE_GEOMETRY | SCOPE_GEOMETRY_TEXTURES), if wants { bit } else { 0 }, "{kind} {sync_after:#x}");
+            }
+        }
+        // What a pass's geometry waits for: (sync after, access after).
+        for (sync, access, geometry) in [
+            (0x10, 0x80, false),           // pixel shading, shader resource
+            (0x40, 0x8, false),            // render target
+            (0x20, 0x20, false),           // depth and stencil
+            (0x2, 0x8, false),             // any draw stage, but as a render target
+            (0x80, 0x80, false),           // compute
+            (0x200, 0x800, false),         // copy
+            (BARRIER_SYNC_NONE, 0x80, false),
+            (0x2, 0x80, true),             // any draw stage, shader resource
+            (0x8, 0x1, true),              // vertex shading, vertex buffer
+            (0x10 | 0x2000, 0x80, true),   // pixel and non-pixel shading
+            (0x800, 0x200, true),          // indirect arguments
+            (0x1000, 0x10, true),          // all shading, unordered access
+            (BARRIER_SYNC_ALL, 0x80, true),
+            (BARRIER_SYNC_ALL, 0, true),   // common
+            (0x4000_0000, 0x80, true),     // a stage unknown here
+        ] {
+            assert_eq!(reaches_geometry(sync, access), geometry, "sync {sync:#x} access {access:#x}");
+        }
 
         let globals = [0u8; 16];
         let global = [BarrierGroup { kind: 0, count: 1, records: globals.as_ptr() }];

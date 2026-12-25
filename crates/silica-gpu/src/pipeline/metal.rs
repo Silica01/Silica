@@ -73,6 +73,8 @@ pub(crate) struct MetalPipeline {
     /// matching `layout.root.for_stage(v).samplers`), which the converter reads
     /// after that stage's root arguments (0: none).
     pub(crate) static_samplers: Vec<u64>,
+    /// What its programs touch: `textures` by those before the pixels, `writes` by any (`SILICA_MTL4_EARLY_GEO`).
+    pub(crate) uses: crate::metal::program_uses::Uses,
     /// A compute memory barrier right after each dispatch of this pipeline
     /// (`SILICA_METAL_BARRIER_AFTER_PIPES=<hash,...>`, the original project 3056cd6; default off).
     pub(crate) barrier_after: bool,
@@ -486,6 +488,7 @@ impl MetalPipeline {
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
+                    uses: crate::metal::program_uses::Uses::ALL,
                     barrier_after,
                     overlay_src: Default::default(),
                     overlay: Default::default(),
@@ -560,6 +563,14 @@ impl MetalPipeline {
             s.translated().is_none_or(|t| t.host.memory_writes || t.host.heap_writes || !t.host.root_uavs.is_empty())
         });
         let raster = Raster { scene_wire: raster.scene_wire && !writes, ..raster };
+        let uses = if prebuild || !crate::metal::program_uses::wanted() {
+            crate::metal::program_uses::Uses::ALL
+        } else {
+            let of = crate::metal::program_uses::of;
+            let first = geometry.iter().fold(of(&dxils[0]), |u, gs| u.and(of(gs)));
+            let pixels = dxils.get(1).is_some_and(|ps| of(ps).writes);
+            crate::metal::program_uses::Uses { writes: first.writes || pixels, ..first }
+        };
         let overlay_src = (raster.scene_wire && wire_overlay_on() && geometry.is_none() && inputs.is_empty() && !prebuild)
             .then(|| Box::new(OverlaySrc { first: containers[0].clone(), mesh: is_mesh, topology: targets.topology }));
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
@@ -575,6 +586,7 @@ impl MetalPipeline {
             vertex_slots,
             rect_inputs,
             static_samplers,
+            uses,
             barrier_after: false,
             overlay_src: std::sync::Mutex::new(overlay_src),
             overlay: Default::default(),
