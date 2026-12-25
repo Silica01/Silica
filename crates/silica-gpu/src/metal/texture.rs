@@ -16,7 +16,7 @@
 //! misses (untracked memory) is not uploaded.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -150,7 +150,7 @@ pub(crate) struct MetalTexture {
     /// Heap slots that show it now, by their view's first level (0, 1, 2, 3
     /// or coarser): for [`refit`] and the census.
     slot_levels: [AtomicU32; 4],
-    views: RwLock<HashMap<ViewKey, Object>>,
+    views: RwLock<crate::quick::Map<ViewKey, Object>>,
     /// Finest mip levels the title has that this texture leaves out
     /// (`SILICA_METAL_TEX_MIP_DROP`, memory on small Macs): level `n` of the
     /// title is level `n - drop` here. `width`, `height` and `mips` stay the
@@ -221,9 +221,9 @@ impl Drop for MetalTexture {
 const TEXTURE_SHARDS: usize = 64;
 
 struct TextureShardInner {
-    map: HashMap<(MemoryKey, u64), Arc<MetalTexture>>,
+    map: crate::quick::Map<(MemoryKey, u64), Arc<MetalTexture>>,
     /// Secondary index from base memory address to `map` keys for O(1) eviction.
-    by_memory: HashMap<usize, Vec<(MemoryKey, u64)>>,
+    by_memory: crate::quick::Map<usize, Vec<(MemoryKey, u64)>>,
     /// Bumped on every `forget_at` touching this shard so unlocked `make()`
     /// calls can detect concurrent eviction.
     forget_gen: u64,
@@ -232,8 +232,8 @@ struct TextureShardInner {
 impl TextureShardInner {
     fn new() -> Self {
         Self {
-            map: HashMap::new(),
-            by_memory: HashMap::new(),
+            map: crate::quick::Map::default(),
+            by_memory: crate::quick::Map::default(),
             forget_gen: 0,
         }
     }
@@ -2203,7 +2203,7 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, want: Option<u32>, car
         live_slots: AtomicUsize::new(0),
         last_used: AtomicU64::new(crate::frame::current()),
         est_bytes,
-        views: RwLock::new(HashMap::new()),
+        views: RwLock::new(crate::quick::Map::default()),
         drop,
         floor,
         finer_since: AtomicU64::new(u64::MAX),
@@ -3393,7 +3393,7 @@ impl MetalTexture {
                         live_slots: AtomicUsize::new(0),
                         last_used: AtomicU64::new(0),
                         est_bytes: 0,
-                        views: RwLock::new(HashMap::new()),
+                        views: RwLock::new(crate::quick::Map::default()),
                         drop: 0,
                         floor: 0,
                         finer_since: AtomicU64::new(u64::MAX),

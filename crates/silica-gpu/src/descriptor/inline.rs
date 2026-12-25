@@ -55,7 +55,7 @@ type Shape = (bool, [u32; 14], [u32; 14]);
 /// shared, apart from the table's.
 struct Shapes {
     list: ShapeList,
-    index: std::collections::BTreeMap<Shape, u32>,
+    index: crate::quick::Map<Shape, u32>,
 }
 
 /// mac (from mtl4 3f6103fd): shapes in chunks of [`ShapeList::CHUNK`], so
@@ -94,7 +94,7 @@ impl ShapeList {
 }
 
 static SHAPE_TABLE: std::sync::RwLock<Shapes> =
-    std::sync::RwLock::new(Shapes { list: ShapeList::new(), index: std::collections::BTreeMap::new() });
+    std::sync::RwLock::new(Shapes { list: ShapeList::new(), index: crate::quick::Map::with_hasher(std::hash::BuildHasherDefault::new()) });
 
 /// The kind a record's `generation` word says (0: a table entry).
 pub(super) fn kind(generation: u32) -> u32 {

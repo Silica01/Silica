@@ -159,6 +159,7 @@ pub mod profile;
 pub mod heap_count;
 pub mod query;
 pub mod queue;
+pub(crate) mod quick;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod physical_runs;

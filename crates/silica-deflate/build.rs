@@ -16,10 +16,11 @@ fn main() {
     }
     let lib = root.join("lib");
     let mut build = cc::Build::new();
-    // arm64ec (native ARM64 Wine): clang defines `__x86_64__` there too, and libdeflate would take its x86
-    // intrinsics, which do not build for ARM64EC. Without it libdeflate uses its portable C paths.
+    // arm64ec (native ARM64 Wine): clang defines `__x86_64__` there and not `__aarch64__`, and libdeflate would take its
+    // x86 intrinsics, which do not build for ARM64EC. Told what the processor is, it takes its ARM64 ones (25 Dec: 10-17 %
+    // quicker than its portable C paths).
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("arm64ec") {
-        build.flag("-U__x86_64__");
+        build.flag("-U__x86_64__").flag("-D__aarch64__");
     }
     build
         .include(&root)

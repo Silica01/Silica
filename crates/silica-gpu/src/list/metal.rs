@@ -413,7 +413,7 @@ pub(crate) struct Recording {
     /// The title's vertex buffers by slot (pipelines with input layouts).
     vertex: [Option<VertexView>; 16],
     /// Depth/stencil textures used in the current segment (keyed by `Arc::as_ptr`).
-    twin_uses: std::collections::HashMap<usize, TwinUse>,
+    twin_uses: crate::quick::Map<usize, TwinUse>,
     /// Depth/stencil table descriptors discovered in `arguments()` for the current call.
     pending_twin_uses: Vec<(Arc<MetalTexture>, bool)>,
     /// `SILICA_TEXTURE_BACK` textures written in the current segment, downloaded on segment close.
@@ -3202,7 +3202,7 @@ const VIEW_TAG_WORD: u32 = u32::from_le_bytes(*b"vVIE");
 thread_local! {
     /// The memory of views by their record words (index and generation), as [`crate::descriptor::view_ranges`]
     /// told it: a record names the same view while it is current.
-    static VIEW_RANGES: std::cell::RefCell<std::collections::HashMap<u64, ([(u64, u64); 2], bool)>> = std::cell::RefCell::new(Default::default());
+    static VIEW_RANGES: std::cell::RefCell<crate::quick::Map<u64, ([(u64, u64); 2], bool)>> = std::cell::RefCell::new(Default::default());
 }
 
 impl Recording {
