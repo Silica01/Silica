@@ -196,12 +196,14 @@ export SILICA_DSTORAGE_BATCH=${SILICA_DSTORAGE_BATCH:-1}
 export SILICA_HANDLE_FIX=${SILICA_HANDLE_FIX:-1}
 export SILICA_XINPUT_ASYNC=${SILICA_XINPUT_ASYNC:-1}
 export SILICA_SKIP_RESOLVE=${SILICA_SKIP_RESOLVE:-1}
-# The two costliest wave64 programs with each 32-lane half as its own wave, instead of the walk that runs every lane
-# through all of the program around its reads across the halves: not exact where the halves would decide differently.
-# 13 Dec, two alternating pairs (GPU_TIMES): be6ce5d8 615/594 -> 254/107 us a dispatch, 922e1d0e 977/941 -> 269/390 us;
-# picture checked by the user at night (runs 0639, 0651). Empty (SILICA_HALVES_LOCAL_FOR=) turns it off.
-# 17 Dec: off by default (suspected tree-shadow flicker in sunlight); SILICA_HALVES_LOCAL_FOR=be6ce5d8,922e1d0e turns it on.
-export SILICA_HALVES_LOCAL_FOR=${SILICA_HALVES_LOCAL_FOR-}
+# 27 wave64 programs with each 32-lane half as its own wave, instead of the walk that runs every lane through all of
+# the program around its reads across the halves: not exact where the halves would decide differently. 25 Dec, standing:
+# 3.4 -> 2.0 ms a frame. be6ce5d849d51127 and 922e1d0ee1e19a85 stay out (17 Dec: suspected tree-shadow flicker in
+# sunlight). Empty (SILICA_HALVES_LOCAL_FOR=) turns it off.
+export SILICA_HALVES_LOCAL_FOR=${SILICA_HALVES_LOCAL_FOR-0a5d4f9047b3dce4,0c028454b58543f0,11eeb27c2d15980d,136986812880cead,17af15c4015cb4b6,191ecaed66eea3b1,2809db6c31de483d,2cc4c197ee29e291,2cfa4a6ad9ef005a,2da4beb386509b77,2f03a2df10503cef,31d703207b51549a,51e19585b4753814,55679a0547649d0b,5c6224a6bc3a4066,65de113e23fa4fdd,7168dd781ca7efb9,71883e40620a567a,7b2c3c1db2298f44,804b342cb4b9d1e9,a53a7977fe762268,ab5455fc6abb804f,b7953a05b189dfc1,bad01f53f53248e5,c4183d3cbee28e8e,d3e5b737ea7cc150,fdd56d97a806bcca}
+# The wind's pressure smoothed 4 times a frame in place of 10 (an even number): 25 Dec, standing: 1.2 -> 0.4 ms a frame.
+# The wind is a little less exact. 0 turns it off.
+export SILICA_WIND_STEPS=${SILICA_WIND_STEPS-4}
 # Heap slots the title changed are made ahead on a thread of ours, not all at
 # once before each submit: ~4.8 ms a frame less, +1 fps (A/B, 2026-12-10;
 # Silica d85467c, on by default there too). 0 turns it off.

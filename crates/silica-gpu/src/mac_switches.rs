@@ -528,6 +528,39 @@ pub(crate) fn halves_order_for(container: &[u8]) -> bool {
     all || (!only.is_empty() && only.contains(&blake3::hash(container).to_hex()[..16].to_owned()))
 }
 
+/// Whether the wave64 program in `container` runs with each 32-lane half as a wave of its own
+/// (`SILICA_HALVES_LOCAL_FOR=<16-hex hash>[,<hash>...]`, `1` for every program), without the
+/// hand-overs that keep the halves in step. Less exact: a read across the halves sees only its own
+/// half then, which is not what the console computes. Off unless set; the start script names 27.
+pub(crate) fn halves_local_for(container: &[u8]) -> bool {
+    static RULE: OnceLock<(bool, Vec<String>)> = OnceLock::new();
+    let (all, only) = RULE.get_or_init(|| {
+        let raw = std::env::var("SILICA_HALVES_LOCAL_FOR").unwrap_or_default();
+        let rule = uav_size(Some(&raw));
+        if rule.0 {
+            tracing::info!("SILICA_HALVES_LOCAL_FOR=1: every wave64 program runs its halves apart");
+        } else if !rule.1.is_empty() {
+            tracing::info!(count = rule.1.len(), programs = ?rule.1, "SILICA_HALVES_LOCAL_FOR: these programs run their halves apart");
+        } else if !matches!(raw.trim(), "" | "0") {
+            tracing::warn!(value = %raw, "SILICA_HALVES_LOCAL_FOR: not `1` or a comma list of 16-hex shader hashes; off");
+        }
+        rule
+    });
+    *all || (!only.is_empty() && only.contains(&blake3::hash(container).to_hex()[..16].to_owned()))
+}
+
+/// `options` with nothing that keeps the halves of a wave64 program in step ([`halves_local_for`]).
+pub(crate) fn halves_apart(options: silica_shader::emit::Options) -> silica_shader::emit::Options {
+    silica_shader::emit::Options {
+        halves_exchange: false,
+        halves_walk: false,
+        halves_whole_wave: false,
+        halves_group_skip: false,
+        halves_fast_first: false,
+        ..options
+    }
+}
+
 fn order_rule(name: &'static str) -> (bool, Vec<String>) {
     static RULES: OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str, (bool, Vec<String>)>>> = OnceLock::new();
     let map = RULES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -2246,6 +2279,24 @@ pub(crate) mod tests {
         heap_sync_threads, key, overlapping_rule, quick, setting, spans_rule, texture_workers,
         uav_size, whole_wave_lds, writers,
     };
+
+    /// A program with its halves apart has a translation of its own; the others keep theirs.
+    #[test]
+    fn halves_apart_have_a_key_of_their_own() {
+        let on = silica_shader::emit::Options {
+            halves_local: true,
+            halves_exchange: true,
+            halves_walk: true,
+            halves_whole_wave: true,
+            halves_group_skip: true,
+            halves_fast_first: true,
+            ..Default::default()
+        };
+        let apart = super::halves_apart(on);
+        assert!(apart.halves_local && !apart.halves_exchange && !apart.halves_walk && !apart.halves_whole_wave);
+        assert_ne!(crate::shader_cache::translation_build(on), crate::shader_cache::translation_build(apart));
+        assert_eq!(uav_size(Some("0a5d4f9047b3dce4,0c028454b58543f0")).1.len(), 2);
+    }
 
     #[test]
     fn alias_physical_counts_only_when_set() {
