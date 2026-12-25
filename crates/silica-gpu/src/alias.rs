@@ -879,6 +879,14 @@ impl MetalPhysicalHeap {
         })
     }
 
+    /// mac: as [`MetalPhysicalHeap::new_lazy`], but resident when this returns: a buffer of its own whatever its size, so
+    /// that its memory goes back to the system with it.
+    pub fn new_own(len: usize) -> Option<Self> {
+        let heap = Self::new_lazy(len)?;
+        crate::metal::memory::resident_now(heap.handle, 0);
+        Some(heap)
+    }
+
     /// The CPU view, valid for the lifetime of this heap.
     pub fn cpu_address(&self) -> usize {
         self.address

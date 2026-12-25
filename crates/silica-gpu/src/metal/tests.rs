@@ -1559,6 +1559,51 @@ fn temporal_upscale_after_render_pass_with_depth32_stencil8() {
 }
 
 
+/// Sections of the size of the streamed memory's steps are buffers of their own: the GPU reads and writes them, they are
+/// zeroed, and they go back to the system one by one, not with a heap. Small ones share a heap.
+#[test]
+fn large_sections_go_back_to_the_system_alone() {
+    let Some(m) = bridge("large_sections_go_back_to_the_system_alone") else { return };
+    const LEN: usize = 32 << 20;
+    let before = m.memory(0, true);
+    let made: Vec<_> = (0..6).map(|_| m.new_buffer(LEN).expect("a section")).collect();
+    // SAFETY: live shared buffers of `LEN` bytes, which nothing else knows.
+    let of = |i: usize| unsafe { std::slice::from_raw_parts_mut(made[i].cpu as *mut u32, LEN / 4) };
+    assert!((0..6).all(|i| of(i).iter().all(|&w| w == 0)), "zeroed");
+    of(0).iter_mut().enumerate().for_each(|(i, w)| *w = (i as u32).wrapping_mul(0x9e37_79b9));
+    let mut s = Stream::default();
+    s.copy((made[0].handle, 0), (made[5].handle, 0), LEN as u64);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, std::time::Duration::from_secs(10)) >= serial);
+    assert!(of(0) == of(5), "the GPU copied the whole section");
+    let held = m.memory(0, true);
+    assert!(held.allocated >= before.allocated + 6 * LEN as u64, "{before:?} {held:?}");
+    assert!(held.buf < before.buf + LEN as u64, "in no heap: {before:?} {held:?}");
+    for b in &made[1..] {
+        m.release(b.handle);
+    }
+    // What was let go leaves the residency set with the next submission.
+    let small = m.new_buffer(1 << 20).expect("a small section");
+    let started = std::time::Instant::now();
+    let after = loop {
+        let mut s = Stream::default();
+        s.copy((made[0].handle, 0), (small.handle, 0), 4096);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(10)) >= serial);
+        let now = m.memory(0, true);
+        if now.allocated + 2 * LEN as u64 <= held.allocated || started.elapsed().as_secs() >= 5 {
+            break now;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    // Five of 32 MiB went (on the Metal 4 path the last one used stays with its command buffer for a while); the
+    // small one's heap of 64 MiB came.
+    assert!(after.allocated + 2 * LEN as u64 <= held.allocated, "they went back: {held:?} {after:?}");
+    assert!(after.buf_used >= 1 << 20 && after.buf >= 64 << 20, "the small one in a heap: {after:?}");
+    m.release(made[0].handle);
+    m.release(small.handle);
+}
+
 /// The bridge's entry 20 (`SILICA_METAL_GOVERNOR`, `governor`): the
 /// device's memory and, when asked, its heap pools. Other tests make and
 /// release their own resources meanwhile, so only what holds whatever they

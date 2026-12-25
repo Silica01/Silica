@@ -169,6 +169,12 @@ If memory is tight or textures turn to coloured noise:
 |---|---|
 | `SILICA_METAL_TEX_MIP_DROP=0..3` | Leaves out the finest levels of large textures (saves memory, less sharp). Default 0 |
 | `SILICA_METAL_BUDGET_GB=<n>` | Above this the device gives empty heaps back at once |
+| `SILICA_ARENA_STEP_MB=<1..32>` | The streaming memory is committed in steps of this size, a power of two, 2 unless set. That held about 0.44 GB less than 32 while driving. More steps come and go, so if driving stutters more than before, try 32 with `SILICA_ARENA_LAZY=0` |
+| `SILICA_ARENA_LAZY=1` | A piece of the streaming memory is in the GPU's memory only once the GPU is handed it (on unless `0`) |
+| `SILICA_ARENA_KEEP=<MB>` | Empty steps of the streaming memory kept for the next use. The launcher sets 128, but 256 with the `32gb` set |
+| `SILICA_METAL_BUF_HEAP_MB=<MB>` | The size of the heaps small pieces of the title's physical memory share, 16 to 1024. Default 64 (256 until 0.1.2) |
+| `SILICA_METAL_TEX_HEAP_MB=<MB>` | The size of the heaps streamed textures lie in, 4 to 64. The launcher sets 8; 16 unless set |
+| `SILICA_METAL_ALIAS_LAZY=1` | The title's 297 MB pool for passing images in pieces of 1 MB that get memory only when something uses them, about 0.1 GB less. The launcher sets it; `0`: one block |
 | `SILICA_METAL_GOVERNOR=1` | Frees unused textures when the device nears its working set, and refuses a settings change that resets the frame with less than 1.5 GiB of room. The `16gb` set turns it on (`0` turns it off). Its line once a minute says how much of the use is outside the residency set: that part is counted, and no pass can free it |
 
 ---

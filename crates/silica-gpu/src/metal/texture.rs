@@ -217,6 +217,20 @@ impl Drop for MetalTexture {
     }
 }
 
+/// The memory every level of every texture read from title memory lies in (`from`, `to`), and whether it was copied to
+/// the Metal texture. One whose state is in use just now is left out.
+pub(crate) fn levels_in_memory(mut f: impl FnMut(usize, usize, bool)) {
+    for shard in TEXTURES.iter() {
+        let textures: Vec<_> = shard.0.read().unwrap_or_else(|e| e.into_inner()).map.values().cloned().collect();
+        for t in textures.iter().filter(|t| !t.target && !t.card && !t.gpu_written.load(Ordering::Relaxed)) {
+            let Ok(state) = t.state.try_lock() else { continue };
+            for (i, &(from, to)) in t.spans.iter().enumerate() {
+                f(t.memory + from, t.memory + to, state.hashes.get(i).is_some_and(|&h| h != 0));
+            }
+        }
+    }
+}
+
 /// Number of cache-line-padded shards for the Metal texture table.
 const TEXTURE_SHARDS: usize = 64;
 

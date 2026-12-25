@@ -113,7 +113,7 @@ pub(crate) fn section_gone(handle: Handle) {
 }
 
 /// Whether `handle` is a section's buffer that is not resident yet.
-fn section_waits(handle: Handle) -> bool {
+pub(crate) fn section_waits(handle: Handle) -> bool {
     LAZY_SECTIONS.read().unwrap_or_else(|e| e.into_inner()).get(&handle).is_some_and(|s| !s.1)
 }
 

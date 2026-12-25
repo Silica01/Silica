@@ -316,9 +316,23 @@ export SILICA_HEAP_SYNC_QOS=${SILICA_HEAP_SYNC_QOS:-1}
 # Diagnosis 23 Dec: which places hold the memory guards' locks and for how long (29 of 125 hitches in run 1840 waited for
 # them). Lines "guard holds" and "metal hitch ... guards=". 0 turns it off.
 export SILICA_GUARD_HOLDS=${SILICA_GUARD_HOLDS:-1}
+# Less memory while driving (25 Dec, a Mac of 16 GB): about 0.7 GB less in all, by single drives.
+# The streaming memory is committed in steps of 2 MB, not 32 (32 is as it was), with one buffer for each larger block:
+# half empty steps go back to macOS, about 0.44 GB. A piece stays out of the GPU's memory until the GPU is handed it (LAZY).
+# The price: more steps come and go. If driving stutters more than before, SILICA_ARENA_STEP_MB=32 SILICA_ARENA_LAZY=0.
+export SILICA_ARENA_STEP_MB=${SILICA_ARENA_STEP_MB:-2}
+export SILICA_ARENA_LAZY=${SILICA_ARENA_LAZY:-1}
+# Empty steps kept: 128 MB of them, not 256 (the 32gb set keeps 256). Sections of over 16 MB are Metal buffers of their
+# own, the heaps for smaller ones have 64 MB; SILICA_METAL_BUF_HEAP_MB=256 is as it was.
+[ "$SILICA_SET" = 32gb ] || export SILICA_ARENA_KEEP=${SILICA_ARENA_KEEP:-128}
+# The blocks the streamed textures lie in: 8 MB in place of 16, as a block goes back only when its last texture is gone.
+export SILICA_METAL_TEX_HEAP_MB=${SILICA_METAL_TEX_HEAP_MB:-8}
+# The title's shared pool for passing images (297 MB) in pieces of 1 MB that get memory only when something uses them:
+# 93 MB of it are never used while driving. 0 is as it was.
+export SILICA_METAL_ALIAS_LAZY=${SILICA_METAL_ALIAS_LAZY:-1}
 # Not set: IMMUTABLE_ARGS and FUSE_BARRIERS (11 Dec: noise / no gain).
 # From vodka (Silica 2026-12-11, all on in the build, no switch needed here): faster XMA
-# decoder, libopus, libdeflate, 256 MB of empty streaming memory kept (SILICA_ARENA_KEEP=0
+# decoder, libopus, libdeflate, empty streaming memory kept (SILICA_ARENA_KEEP, 0
 # off), title fence waits answered without an event (SILICA_FENCE_WAIT=0 off), thin LTO.
 # Crowd and traffic density live in the F10 menu, or e.g. SILICA_TRAFFIC_DENSITY=50%.
 # TEMPORARY diagnosis (14 Dec): log every UI movie request and dump the movies, to find where Xbox prompts remain.

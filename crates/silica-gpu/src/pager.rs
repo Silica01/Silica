@@ -86,6 +86,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+mod count;
+
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
 const SLOT: usize = 4 << 10;
@@ -395,6 +397,7 @@ pub fn open(base: usize, len: usize, direct: bool, window_b: usize) {
     DIRECT.store(direct, Relaxed);
     WINDOW_B.store(if direct { window_b } else { 0 }, Relaxed);
     let pages = (len / PAGE) as u32;
+    STEP_PAGES.store(step_asked(std::env::var("SILICA_ARENA_STEP_MB").ok().as_deref()), Relaxed);
     RESERVED.store(len, Relaxed);
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
@@ -407,6 +410,8 @@ pub fn open(base: usize, len: usize, direct: bool, window_b: usize) {
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", pages as usize * PAGE),
         direct,
+        step_mib = step_pages() as usize * PAGE >> 20,
+        lazy = lazy(),
         "streamed memory: the layer's allocator serves the pager's hand-outs from this arena (both of the pager's \
          windows; SILICA_PAGER_ARENA), the CPU's chunks from its lower half, the GPU's from its upper; no pool is made"
     );
@@ -592,9 +597,32 @@ fn round64k(bytes: u64) -> u64 {
     bytes.wrapping_add(0xFFFF) & !0xFFFF
 }
 
-/// mac: what is committed and wrapped at once, in bytes and in pages.
-const STEP: usize = 32 << 20;
-const STEP_PAGES: u32 = (STEP / PAGE) as u32;
+/// mac: the pages of a step, the grain the arena is committed in ([`Piece`]): `SILICA_ARENA_STEP_MB`, a power of two from
+/// 1 to 32, 2 unless set. A step stays in memory whole while one page of it is handed out. In a 32 MiB step 170 to 390
+/// MiB of the GPU's half stood empty while driving, which steps of 4 MiB give back, and 260 to 520 with 2.
+static STEP_PAGES: AtomicU32 = AtomicU32::new(STEP_DEFAULT);
+const STEP_DEFAULT: u32 = ((2 << 20) / PAGE) as u32;
+
+fn step_pages() -> u32 {
+    STEP_PAGES.load(Relaxed)
+}
+
+/// `SILICA_ARENA_STEP_MB` as pages; what is no power of two from 1 to 32 is the default.
+fn step_asked(value: Option<&str>) -> u32 {
+    match value.and_then(|v| v.trim().parse::<u32>().ok()) {
+        Some(mb) if mb.is_power_of_two() && mb <= 32 => mb * ((1 << 20) / PAGE) as u32,
+        _ => STEP_DEFAULT,
+    }
+}
+
+/// mac: whether a piece of the GPU's half stays out of the GPU's memory until something hands it to GPU work
+/// (`SILICA_ARENA_LAZY`, on unless 0). The processor copies the title's textures, so the originals are never read there:
+/// macOS may compress or swap them.
+fn lazy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SILICA_ARENA_LAZY").map_or(true, |v| v.trim() != "0"))
+}
+
 /// mac: how long a step stands with no page handed out before it goes back
 /// to the system ([`tick`]).
 const IDLE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -607,8 +635,10 @@ const IDLE: std::time::Duration = std::time::Duration::from_secs(2);
 fn keep_steps() -> usize {
     static STEPS: OnceLock<usize> = OnceLock::new();
     *STEPS.get_or_init(|| {
-        let mb: usize = std::env::var("SILICA_ARENA_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256);
-        let steps = mb.min(1 << 20).saturating_mul(1 << 20) / STEP;
+        // The tests count every step that goes back.
+        let default = if cfg!(test) { 0 } else { 256 };
+        let mb: usize = std::env::var("SILICA_ARENA_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+        let steps = mb.min(1 << 20).saturating_mul(1 << 20) / (step_pages() as usize * PAGE);
         if steps > 0 {
             tracing::info!("streamed memory: up to {steps} empty steps ({mb} MB) stay committed (SILICA_ARENA_KEEP=0 for none)");
         }
@@ -616,13 +646,16 @@ fn keep_steps() -> usize {
     })
 }
 
-/// mac: a step of the arena: its pages handed out (or resting), whether it
-/// is committed, and since when it has had none handed out.
-#[derive(Clone, Copy, Default)]
-struct Step {
+/// mac: a run of steps committed at once, which has one buffer. A block of more than a step has a piece of its own of
+/// just the steps its committed pages lie in, so that nothing handed out lies across two buffers; smaller ones share
+/// pieces of one step.
+#[derive(Clone, Copy)]
+struct Piece {
+    steps: u32,
+    /// Its pages handed out (or resting).
     live: u32,
-    committed: bool,
     decommitting: bool,
+    /// Since when it has had none handed out.
     idle: Option<std::time::Instant>,
 }
 
@@ -633,12 +666,16 @@ struct State {
     half: u32,
     /// The halves' allocators (CPU, GPU), each over its own pages from 0.
     buddy: [Buddy; 2],
-    /// mac: the steps, by `page / STEP_PAGES`.
-    steps: Vec<Step>,
+    /// mac: the pages of a step ([`step_pages`] when the arena was opened).
+    grain: u32,
+    /// mac: what is committed, by its first step.
+    pieces: BTreeMap<u32, Piece>,
     /// mac: how a step is committed and wrapped, and unwrapped and
     /// decommitted ([`commit_step`], [`decommit_step`]; tests count instead).
     committer: fn(usize, usize, bool) -> bool,
     decommitter: fn(usize, usize) -> bool,
+    /// mac: whether an empty piece (by its address; true: of the GPU's half) can go back at once, with no wait for the GPU.
+    replaceable: fn(usize, bool) -> bool,
     /// Live blocks by first page.
     blocks: BTreeMap<u32, Block>,
     /// Small pages by page, and per class (CPU 0, GPU 1) and longest free
@@ -682,15 +719,18 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 impl State {
     fn new(base: usize, pages: u32) -> State {
         // The halves meet on a step's edge.
-        let half = (pages / 2) / STEP_PAGES * STEP_PAGES;
+        let grain = step_pages();
+        let half = (pages / 2) / grain * grain;
         State {
             base,
             pages,
             half,
             buddy: [Buddy::new(half), Buddy::new(pages - half)],
-            steps: vec![Step::default(); pages.div_ceil(STEP_PAGES) as usize],
+            grain,
+            pieces: BTreeMap::new(),
             committer: commit_step,
             decommitter: decommit_step,
+            replaceable,
             blocks: BTreeMap::new(),
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
@@ -769,50 +809,92 @@ impl State {
         }
     }
 
-    /// The steps `pages` pages from `page` lie in, with the pages of each.
-    fn steps_of(page: u32, pages: u32) -> impl Iterator<Item = (usize, u32)> {
-        let end = page + pages;
-        (page / STEP_PAGES..end.div_ceil(STEP_PAGES)).map(move |s| {
-            let (from, to) = ((s * STEP_PAGES).max(page), ((s + 1) * STEP_PAGES).min(end));
-            (s as usize, to - from)
-        })
+    /// The range of `steps` steps from `first` in the arena.
+    fn piece_range(&self, first: u32, steps: u32) -> (usize, usize) {
+        let from = first as usize * self.grain as usize * PAGE;
+        (self.base + from, (steps as usize * self.grain as usize * PAGE).min(self.pages as usize * PAGE - from))
     }
 
-    /// A step's range in the arena.
-    fn step_range(&self, step: usize) -> (usize, usize) {
-        let from = step * STEP;
-        (self.base + from, STEP.min(self.pages as usize * PAGE - from))
+    /// The pieces the steps `[from, to)` touch, by their first step.
+    fn pieces_in(&self, from: u32, to: u32) -> Vec<(u32, Piece)> {
+        let before = self.pieces.range(..from).next_back().filter(|&(&first, p)| first + p.steps > from);
+        before.into_iter().chain(self.pieces.range(from..to)).map(|(&first, &p)| (first, p)).collect()
+    }
+
+    /// The pieces `pages` pages from `page` lie in, with the pages of each.
+    fn pieces_of(&self, page: u32, pages: u32) -> Vec<(u32, u32)> {
+        let end = page + pages;
+        self.pieces_in(page / self.grain, end.div_ceil(self.grain))
+            .into_iter()
+            .map(|(first, p)| (first, ((first + p.steps) * self.grain).min(end) - (first * self.grain).max(page)))
+            .collect()
+    }
+
+    /// A piece that is not committed yet: `steps` steps from `first`, with nothing handed out. False if the host refused.
+    fn add_piece(&mut self, first: u32, steps: u32) -> bool {
+        let (at, len) = self.piece_range(first, steps);
+        if !(self.committer)(at, len, first * self.grain >= self.half) {
+            return false;
+        }
+        self.pieces.insert(first, Piece { steps, live: 0, decommitting: false, idle: Some(std::time::Instant::now()) });
+        IDLE_PIECES.fetch_add(1, Relaxed);
+        note_piece(first, steps, true);
+        add(COMMITS, u64::from(steps));
+        COMMITTED.fetch_add(len as u64, Relaxed);
+        true
+    }
+
+    /// The piece at `first` went back to the system.
+    fn drop_piece(&mut self, first: u32) {
+        let Some(p) = self.pieces.remove(&first) else { return };
+        note_piece(first, p.steps, false);
+        add(DECOMMITS, u64::from(p.steps));
+        COMMITTED.fetch_sub(self.piece_range(first, p.steps).1 as u64, Relaxed);
     }
 
     /// Counts `pages` pages from `page`, which a hand-out takes from the
-    /// free ones, as handed out, their steps committed and wrapped that are
-    /// not (mac: not the pages themselves); false if the host
+    /// free ones, as handed out, the steps they lie in committed as one piece
+    /// (mac: not the pages themselves); false if the host
     /// refused, and then nothing is counted.
     fn commit(&mut self, page: u32, pages: u32) -> bool {
-        for (step, _) in Self::steps_of(page, pages) {
-            if self.steps[step].decommitting {
+        let (from, to) = (page / self.grain, (page + pages).div_ceil(self.grain));
+        let there = self.pieces_in(from, to);
+        if there.iter().any(|(_, p)| p.decommitting) {
+            return false;
+        }
+        // One in use that holds them all, or an empty one of just these steps, stays as it is.
+        let fits = |&(first, p): &(u32, Piece)| {
+            if p.live != 0 { first <= from && first + p.steps >= to } else { first == from && p.steps == to - from }
+        };
+        if !(there.len() == 1 && fits(&there[0])) {
+            // Empty ones of another size go back first. What cannot keeps its buffer, and the rest gets some of its own:
+            // the hand-out then lies across the edges between them ([`CROSSING`]).
+            for &(first, p) in there.iter().filter(|(_, p)| p.live == 0) {
+                let (at, len) = self.piece_range(first, p.steps);
+                if (self.replaceable)(at, first * self.grain >= self.half) && (self.decommitter)(at, len) {
+                    IDLE_PIECES.fetch_sub(1, Relaxed);
+                    self.drop_piece(first);
+                }
+            }
+            let mut next = from;
+            for (first, p) in self.pieces_in(from, to) {
+                if first > next && !self.add_piece(next, first - next) {
+                    return false;
+                }
+                next = first + p.steps;
+            }
+            if next < to && !self.add_piece(next, to - next) {
                 return false;
             }
-            if self.steps[step].committed {
-                continue;
-            }
-            let (at, len) = self.step_range(step);
-            if !(self.committer)(at, len, step as u32 * STEP_PAGES >= self.half) {
-                return false;
-            }
-            self.steps[step].committed = true;
-            add(COMMITS, 1);
-            COMMITTED.fetch_add(len as u64, Relaxed);
         }
-        for (step, n) in Self::steps_of(page, pages) {
-            let s = &mut self.steps[step];
-            if s.live == 0 && s.idle.take().is_some() {
-                IDLE_STEPS.fetch_sub(1, Relaxed);
+        for (i, (first, n)) in self.pieces_of(page, pages).into_iter().enumerate() {
+            if let Some(p) = self.pieces.get_mut(&first) {
+                if p.live == 0 && p.idle.take().is_some() {
+                    IDLE_PIECES.fetch_sub(1, Relaxed);
+                }
+                p.live += n;
             }
-            s.live += n;
-        }
-        for edge in edges_across(page, pages) {
-            if let Some(c) = CROSSING.get(edge) {
+            if i > 0 && let Some(c) = CROSSING.get(first as usize) {
                 c.fetch_add(1, Relaxed);
             }
         }
@@ -823,72 +905,71 @@ impl State {
     /// ones, are handed out no more; a step left with none stands idle from
     /// now, and goes back to the system after [`IDLE`] ([`reaper`]).
     fn decommit(&mut self, page: u32, pages: u32) {
-        for edge in edges_across(page, pages) {
-            if let Some(c) = CROSSING.get(edge) {
-                c.fetch_sub(1, Relaxed);
+        for (i, (first, n)) in self.pieces_of(page, pages).into_iter().enumerate() {
+            if let Some(p) = self.pieces.get_mut(&first) {
+                p.live = p.live.saturating_sub(n);
+                if p.live == 0 && p.idle.is_none() {
+                    p.idle = Some(std::time::Instant::now());
+                    IDLE_PIECES.fetch_add(1, Relaxed);
+                }
             }
-        }
-        for (step, n) in Self::steps_of(page, pages) {
-            let s = &mut self.steps[step];
-            s.live = s.live.saturating_sub(n);
-            if s.live == 0 && s.committed && s.idle.is_none() {
-                s.idle = Some(std::time::Instant::now());
-                IDLE_STEPS.fetch_add(1, Relaxed);
+            if i > 0 && let Some(c) = CROSSING.get(first as usize) {
+                c.fetch_sub(1, Relaxed);
             }
         }
     }
 
-    /// Marks idle steps eligible for decommit and returns their `(step, at, len)`
-    /// tuples plus the decommitter so the caller can invoke `VirtualFree` /
-    /// Metal unwrap outside the pager lock. The longest idle go first, but as
-    /// many empty steps as [`keep_steps`] stay committed for the next hand-outs.
-    fn collect_reap(&mut self, before: std::time::Instant) -> (Vec<(usize, usize, usize)>, fn(usize, usize) -> bool) {
-        let empty = self.steps.iter().filter(|s| s.committed && !s.decommitting && s.live == 0).count();
-        let mut idle: Vec<(std::time::Instant, usize)> = (0..self.steps.len())
-            .filter_map(|step| {
-                let s = self.steps[step];
-                let since = s.idle.filter(|&since| since <= before)?;
-                (s.committed && !s.decommitting && s.live == 0).then_some((since, step))
-            })
-            .collect();
+    /// Marks up to `most` idle pieces as going back and returns their `(first step, at, len)`
+    /// plus the decommitter, so that the caller can invoke `VirtualFree` /
+    /// Metal unwrap outside the pager lock. The longest idle go first, but
+    /// [`keep_steps`] empty steps stay committed for the next hand-outs.
+    fn collect_reap(&mut self, before: std::time::Instant, most: usize) -> (Vec<(u32, usize, usize)>, fn(usize, usize) -> bool) {
+        let empty = self.pieces.iter().filter(|(_, p)| !p.decommitting && p.live == 0);
+        let mut left: usize = empty.clone().map(|(_, p)| p.steps as usize).sum();
+        let mut idle: Vec<(std::time::Instant, u32, u32)> =
+            empty.filter_map(|(&first, p)| Some((p.idle.filter(|&since| since <= before)?, first, p.steps))).collect();
         idle.sort_unstable();
         let mut due = Vec::new();
-        for &(_, step) in idle.iter().take(empty.saturating_sub(keep_steps())) {
-            self.steps[step].decommitting = true;
-            self.steps[step].idle = None;
-            IDLE_STEPS.fetch_sub(1, Relaxed);
-            let (at, len) = self.step_range(step);
-            due.push((step, at, len));
+        for (_, first, steps) in idle {
+            if due.len() == most || left <= keep_steps() {
+                break;
+            }
+            if left - (steps as usize) < keep_steps() {
+                continue;
+            }
+            left -= steps as usize;
+            if let Some(p) = self.pieces.get_mut(&first) {
+                p.decommitting = true;
+                p.idle = None;
+                IDLE_PIECES.fetch_sub(1, Relaxed);
+            }
+            let (at, len) = self.piece_range(first, steps);
+            due.push((first, at, len));
         }
         (due, self.decommitter)
     }
 
-    /// Finalizes steps whose off-lock decommit completed.
-    fn finish_reap(&mut self, results: &[(usize, usize, bool)]) -> usize {
+    /// Finalizes pieces whose off-lock decommit completed.
+    fn finish_reap(&mut self, results: &[(u32, bool)]) -> usize {
         let mut gone = 0;
-        for &(step, len, ok) in results {
+        for &(first, ok) in results {
             if ok {
-                self.steps[step] = Step::default();
-                add(DECOMMITS, 1);
-                COMMITTED.fetch_sub(len as u64, Relaxed);
+                self.drop_piece(first);
                 gone += 1;
-            } else {
+            } else if let Some(p) = self.pieces.get_mut(&first) {
                 // Refused (said): stays committed and is not asked again.
-                self.steps[step].decommitting = false;
+                p.decommitting = false;
             }
         }
         gone
     }
 
-    /// mac: the steps that have stood empty since before `before` go back
+    /// Gives the pieces with no page handed out since before `before` back
     /// to the system: unwrapped, then decommitted. How many went.
     #[cfg(test)]
     fn reap(&mut self, before: std::time::Instant) -> usize {
-        let (due, decommitter) = self.collect_reap(before);
-        let results: Vec<(usize, usize, bool)> = due
-            .into_iter()
-            .map(|(step, at, len)| (step, len, decommitter(at, len)))
-            .collect();
+        let (due, decommitter) = self.collect_reap(before, usize::MAX);
+        let results: Vec<(u32, bool)> = due.into_iter().map(|(first, at, len)| (first, decommitter(at, len))).collect();
         self.finish_reap(&results)
     }
 
@@ -1705,23 +1786,27 @@ pub(crate) fn line(frames: f64) {
     }
     // Not waited for: the thread that gives steps back holds the lock while it waits for the GPU.
     let Ok(g) = STATE.try_lock() else { return };
-    let (counted, resting, steps) = g.as_ref().map_or((0, 0, [0usize; 5]), |s| {
-        let mut steps = [0usize; 5];
-        for (i, step) in s.steps.iter().enumerate() {
-            let gpu = usize::from(i as u32 * STEP_PAGES >= s.half);
-            if step.committed {
-                steps[gpu] += 1;
-                if step.live == 0 {
-                    steps[2 + gpu] += 1;
-                }
-                if gpu == 0 && !crate::metal::memory::step_waits(s.step_range(i).0) {
-                    steps[4] += 1;
-                }
-            }
+    let (counted, resting, now) = g.as_ref().map_or((0, 0, [[0usize; 4]; 2]), |s| {
+        // By half: pieces, their MiB, the MiB of empty ones, the MiB not in the GPU's memory.
+        let mut now = [[0usize; 4]; 2];
+        for (&first, p) in &s.pieces {
+            let gpu = first * s.grain >= s.half;
+            let (at, len) = s.piece_range(first, p.steps);
+            let half = &mut now[usize::from(gpu)];
+            half[0] += 1;
+            half[1] += len >> 20;
+            half[2] += if p.live == 0 { len >> 20 } else { 0 };
+            half[3] += if waits(at, gpu) { len >> 20 } else { 0 };
         }
-        (s.counted, s.resting.len(), steps)
+        (s.counted, s.resting.len(), now)
     });
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    let held = (count::on() && LINES.fetch_add(1, Relaxed) % 6 == 5).then(|| g.as_ref().map(count::take)).flatten();
     drop(g);
+    if let Some(mut held) = held {
+        crate::metal::texture::levels_in_memory(|from, to, copied| held.level(from, to, copied));
+        count::say(&held);
+    }
     let (used, budget) = title_use();
     tracing::info!(
         "streamed memory per frame (the layer's allocator, SILICA_PAGER_ARENA): handed out {:.1} CPU blocks, {:.1} GPU \
@@ -1729,9 +1814,9 @@ pub(crate) fn line(frames: f64) {
          blocks, {:.1} CPU slot runs, {:.1} GPU slot runs ({:.1} small pages emptied, {:.2} trims, {:.2} blocks made \
          small pages); refused {:.2} for the budget, {:.2} maps undone, {:.2} for room in the arena; blocks given back \
          under a read {:.2} (resting now {}, {:.1} asks whether a read writes a block); now in use {:.1} MB by its \
-         count, {:.1} MB by the title's (g_mem_stream_pool_used, budget {:.1} MB); the arena's steps of 32 MiB \
-         committed now: {} of the CPU's half ({} of them empty, {} resident because GPU work was handed them), {} of the \
-         GPU's half ({} empty), {:.0} MB in all; \
+         count, {:.1} MB by the title's (g_mem_stream_pool_used, budget {:.1} MB); committed \
+         now in steps of {} MiB: the CPU's half {} MiB in {} pieces ({} MiB empty, {} not in the GPU's memory), the GPU's \
+         half {} MiB in {} pieces ({} MiB empty, {} not in the GPU's memory), {:.0} MB in all; \
          since the last line {} steps committed and {} given back, {:.1} ms in the system's and the bridge's calls; \
          broken invariants since the start {}",
         c[BLOCKS_CPU],
@@ -1755,11 +1840,15 @@ pub(crate) fn line(frames: f64) {
         mb(counted),
         mb(used),
         mb(budget),
-        steps[0],
-        steps[2],
-        steps[4],
-        steps[1],
-        steps[3],
+        step_pages() as usize * PAGE >> 20,
+        now[0][1],
+        now[0][0],
+        now[0][2],
+        now[0][3],
+        now[1][1],
+        now[1][0],
+        now[1][2],
+        now[1][3],
         mb(COMMITTED.load(Relaxed)),
         n[COMMITS],
         n[DECOMMITS],
@@ -1768,29 +1857,29 @@ pub(crate) fn line(frames: f64) {
     );
 }
 
-/// mac: by step's edge, the hand-outs standing now whose committed pages
-/// lie across it (blocks of over 32 MiB): with none, nothing the title was
-/// handed lies across that edge ([`within_step`]).
+/// mac: by the step a piece begins at, the hand-outs standing now that begin in the piece before it and lie across that
+/// edge. None do as long as empty pieces can go back at once ([`State::commit`]).
 static CROSSING: [AtomicU32; EDGES] = [const { AtomicU32::new(0) }; EDGES];
-/// The steps' edges there are counts for: an arena of 64 GiB.
-const EDGES: usize = 2048;
+/// mac: by step, the piece that holds it: its first step and its steps; 0 for none ([`within_step`], with no lock).
+static PIECE_AT: [AtomicU64; EDGES] = [const { AtomicU64::new(0) }; EDGES];
+/// The steps there are entries for: an arena of 64 GiB in steps of 2 MiB.
+const EDGES: usize = 1 << 15;
 
-/// The edges (by the step that begins at each) that `pages` pages from
-/// `page` lie across.
-fn edges_across(page: u32, pages: u32) -> std::ops::Range<usize> {
-    if pages == 0 {
-        return 0..0;
+/// Notes in [`PIECE_AT`] that the piece of `steps` steps from `first` is there, or is gone.
+fn note_piece(first: u32, steps: u32, there: bool) {
+    let piece = if there { u64::from(first) << 32 | u64::from(steps) } else { 0 };
+    for at in PIECE_AT.iter().skip(first as usize).take(steps as usize) {
+        at.store(piece, Relaxed);
     }
-    (page / STEP_PAGES + 1) as usize..((page + pages - 1) / STEP_PAGES + 1) as usize
 }
 
 /// mac: the window `[lo, hi)` the Metal backend would look for wraps in
 /// around the address `at` of a view whose length it does not know
-/// (`crate::metal::memory::translate_root_view`), cut to the step `at` lies
-/// in: for an address in the arena, at each of the step's two edges that no
-/// hand-out lies across. Otherwise as it came. The steps are buffers of their own, wrapped
+/// (`crate::metal::memory::translate_root_view`), cut to the piece `at` lies
+/// in: for an address in the arena, at each of the piece's two edges that no
+/// hand-out lies across. Otherwise as it came. The pieces are buffers of their own, wrapped
 /// side by side, and a window that ran over two had a third buffer made
-/// over both: 64 MiB each, made and released as the wraps changed, which
+/// over both (steps of 32 MiB then): 64 MiB each, made and released as the wraps changed, which
 /// the GPU's driver answered by unwiring and wiring gigabytes (the picture
 /// went black or white, and command buffers faulted).
 pub(crate) fn within_step(at: usize, lo: usize, hi: usize) -> (usize, usize) {
@@ -1803,10 +1892,15 @@ pub(crate) fn within_step(at: usize, lo: usize, hi: usize) -> (usize, usize) {
     if size == 0 || at < base || at - base >= size {
         return (lo, hi);
     }
-    let step = (at - base) / STEP;
-    let clean = |edge: usize| CROSSING.get(edge).is_some_and(|c| c.load(Relaxed) == 0);
-    let from = base + step * STEP;
-    (if clean(step) { lo.max(from) } else { lo }, if clean(step + 1) { hi.min(from + STEP) } else { hi })
+    let step = step_pages() as usize * PAGE;
+    let i = (at - base) / step;
+    let Some(piece) = PIECE_AT.get(i).map(|p| p.load(Relaxed)) else { return (lo, hi) };
+    let (first, end) = if piece == 0 { (i, i + 1) } else { ((piece >> 32) as usize, (piece >> 32) as usize + piece as u32 as usize) };
+    let clean = |edge: usize| CROSSING.get(edge).is_none_or(|c| c.load(Relaxed) == 0);
+    (
+        if clean(first) { lo.max(base + first * step) } else { lo },
+        if clean(end) { hi.min(base + end * step) } else { hi },
+    )
 }
 
 /// mac (diagnostics): the Metal backend makes a buffer over the run of
@@ -1815,7 +1909,9 @@ pub(crate) fn within_step(at: usize, lo: usize, hi: usize) -> (usize, usize) {
 /// the first 48 are said, with what the allocator handed out there.
 pub(crate) fn span_made(at: usize, len: usize, first: usize, run: usize) {
     static SAID: AtomicUsize = AtomicUsize::new(0);
-    if ARENA[1].load(Relaxed) == 0 || run < STEP || SAID.fetch_add(1, Relaxed) >= 48 {
+    // Outside the arena only the large ones.
+    let least = if in_arena(at, 1) { 2 * step_pages() as usize * PAGE } else { 32 << 20 };
+    if ARENA[1].load(Relaxed) == 0 || run < least || SAID.fetch_add(1, Relaxed) >= 48 {
         return;
     }
     if !in_arena(at, 1) {
@@ -1854,14 +1950,14 @@ pub(crate) fn span_made(at: usize, len: usize, first: usize, run: usize) {
         len = format_args!("{len:#x}"),
         run = format_args!("{first:#x}+{run:#x}"),
         gpu_half,
-        "streamed memory: a range that runs over a step's edge of the arena got a buffer of its own over both steps; \
+        "streamed memory: a range that runs over a step's edge of the arena got a buffer of its own over the pieces it lies in; \
          at its start lies {held}"
     );
 }
 
-/// mac: steps standing idle now ([`State::decommit`]): with none [`reaper`]
+/// mac: pieces standing idle now ([`State::decommit`]): with none [`reaper`]
 /// takes no lock.
-static IDLE_STEPS: AtomicUsize = AtomicUsize::new(0);
+static IDLE_PIECES: AtomicUsize = AtomicUsize::new(0);
 
 /// mac: the thread that gives steps back: twice a second, the steps that
 /// have stood empty for [`IDLE`] go back to the system. A thread of its own,
@@ -1873,23 +1969,21 @@ static IDLE_STEPS: AtomicUsize = AtomicUsize::new(0);
 fn reaper() {
     loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        if IDLE_STEPS.load(Relaxed) == 0 {
+        if IDLE_PIECES.load(Relaxed) == 0 {
             continue;
         }
         let Some(before) = std::time::Instant::now().checked_sub(IDLE) else { continue };
-        let started = std::time::Instant::now();
-        let batch = state().as_mut().map(|s| s.collect_reap(before));
-        let Some((due, decommitter)) = batch else { continue };
-        if due.is_empty() {
-            continue;
-        }
-        let results: Vec<(usize, usize, bool)> = due
-            .into_iter()
-            .map(|(step, at, len)| (step, len, decommitter(at, len)))
-            .collect();
-        let gone = state().as_mut().map_or(0, |s| s.finish_reap(&results));
-        if gone != 0 {
+        // A few at a time: a hand-out that comes to lie in one of them meanwhile is refused.
+        loop {
+            let started = std::time::Instant::now();
+            let batch = state().as_mut().map(|s| s.collect_reap(before, 8));
+            let Some((due, decommitter)) = batch.filter(|(due, _)| !due.is_empty()) else { break };
+            let results: Vec<(u32, bool)> = due.into_iter().map(|(first, at, len)| (first, decommitter(at, len))).collect();
+            let gone = state().as_mut().map_or(0, |s| s.finish_reap(&results));
             add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+            if gone == 0 {
+                break;
+            }
         }
     }
 }
@@ -1913,11 +2007,26 @@ fn in_window_b(at: usize) -> Option<usize> {
 /// show, by the step's address.
 static HEAPS: Mutex<BTreeMap<usize, crate::alias::MetalPhysicalHeap>> = Mutex::new(BTreeMap::new());
 
-/// mac: makes the step `[at, at + len)` of the arena memory the title and
+/// mac: whether the empty piece at `at` can go back with no wait for the GPU: one of Metal's own buffers, which live until
+/// the GPU's work is past them, or one of the title's pages that no GPU work was ever handed.
+fn replaceable(at: usize, gpu: bool) -> bool {
+    (gpu && DIRECT.load(Relaxed)) || crate::metal::memory::step_waits(at)
+}
+
+/// mac (diagnostics): whether the piece at `at` is not in the GPU's memory: nothing has handed it to GPU work yet.
+fn waits(at: usize, gpu: bool) -> bool {
+    if gpu && let Some(heap) = HEAPS.lock().unwrap_or_else(|e| e.into_inner()).get(&at) {
+        return crate::metal::memory::section_waits(heap.slice(0).0);
+    }
+    crate::metal::memory::step_waits(at)
+}
+
+/// mac: makes the piece `[at, at + len)` of the arena memory the title and
 /// the GPU can use; false if the host refused (said).
 ///
 /// One of the GPU's half (`gpu`), in a direct reservation: a Metal buffer of
-/// the step's size is made, resident for its life, and its pages are shown
+/// the piece's size is made, resident from the first GPU work that is handed
+/// it ([`lazy`]) for its life, and its pages are shown
 /// in the step, as the pool's pages were shown in the title's windows; the
 /// GPU reads the buffer, not a wrap of the title's pages. (As first built
 /// every step was the title's own committed pages under a wrap. With 1.5
@@ -1933,7 +2042,8 @@ fn commit_step(at: usize, len: usize, gpu: bool) -> bool {
     let started = std::time::Instant::now();
     let direct = DIRECT.load(Relaxed);
     if gpu && direct {
-        let Some(heap) = crate::alias::MetalPhysicalHeap::new(len) else {
+        use crate::alias::MetalPhysicalHeap;
+        let Some(heap) = (if lazy() { MetalPhysicalHeap::new_lazy(len) } else { MetalPhysicalHeap::new_own(len) }) else {
             tracing::error!(len, "streamed memory: no Metal buffer for a step of the arena; the hand-out is refused");
             return false;
         };
@@ -2081,14 +2191,27 @@ mod tests {
     static STEPS_COMMITTED: AtomicUsize = AtomicUsize::new(0);
     static STEPS_GONE: AtomicUsize = AtomicUsize::new(0);
 
-    fn counted_commit(_: usize, _: usize, _: bool) -> bool {
+    /// What the tests' committer made and the decommitter has not taken back: address and length.
+    static THERE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+    const MIB: usize = 1 << 20;
+
+    fn counted_commit(at: usize, len: usize, _: bool) -> bool {
         STEPS_COMMITTED.fetch_add(1, Relaxed);
+        let mut there = THERE.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(there.range(..at + len).next_back().is_none_or(|(&a, &l)| a + l <= at), "{at:#x}+{len:#x} is there already");
+        there.insert(at, len);
         true
     }
 
-    fn counted_decommit(_: usize, _: usize) -> bool {
+    fn counted_decommit(at: usize, len: usize) -> bool {
         STEPS_GONE.fetch_add(1, Relaxed);
+        assert_eq!(THERE.lock().unwrap_or_else(|e| e.into_inner()).remove(&at), Some(len), "only what is there goes back");
         true
+    }
+
+    fn there(from: usize) -> Vec<(usize, usize)> {
+        let there = THERE.lock().unwrap_or_else(|e| e.into_inner());
+        there.range(from..).map(|(&at, &len)| ((at - from) / MIB, len / MIB)).collect()
     }
 
     /// An arena of 1 GiB at an address nothing is read at, its steps counted
@@ -2110,12 +2233,14 @@ mod tests {
             categories: 0,
         }));
         let mut st = State::new(BASE, (1 << 30) / PAGE as u32);
-        (st.committer, st.decommitter) = (counted_commit, counted_decommit);
+        (st.committer, st.decommitter, st.replaceable) = (counted_commit, counted_decommit, |_, _| true);
         ARENA[0].store(BASE, Relaxed);
         ARENA[1].store(1 << 30, Relaxed);
         *state() = Some(st);
-        IDLE_STEPS.store(0, Relaxed);
+        IDLE_PIECES.store(0, Relaxed);
         CROSSING.iter().for_each(|c| c.store(0, Relaxed));
+        PIECE_AT.iter().for_each(|c| c.store(0, Relaxed));
+        THERE.lock().unwrap_or_else(|e| e.into_inner()).clear();
         STEPS_COMMITTED.store(0, Relaxed);
         STEPS_GONE.store(0, Relaxed);
         (title, BASE)
@@ -2158,30 +2283,234 @@ mod tests {
         assert!(at[0] >= base && at[0] < half && at[1] >= base && at[1] < half, "the CPU's chunks in the lower half");
         assert!(at[2] >= half && at[3] >= half, "the GPU's chunks in the upper half");
         assert_eq!(at[2], half, "the lowest free block that fits");
-        // The 40 MiB block lies across the edge between its two steps: a window there is cut at the step's
-        // start and left as it comes at that edge; past the block, at the edge it does not reach.
-        assert_eq!(within_step(half + 100, half - (8 << 20), half + (48 << 20)), (half, half + (48 << 20)));
-        assert_eq!(within_step(half + STEP + 100, half - (8 << 20), half + (80 << 20)), (half - (8 << 20), half + 2 * STEP));
+        // The 40 MiB block is one piece: a window in it is cut at the piece's two ends, wherever in it the address lies.
+        assert_eq!(within_step(half + 100, half - 8 * MIB, half + 48 * MIB), (half, half + 40 * MIB));
+        assert_eq!(within_step(half + 33 * MIB, half - 8 * MIB, half + 48 * MIB), (half, half + 40 * MIB));
         assert_eq!(destination(&m, 0), u64::from_le_bytes(m[8..16].try_into().unwrap()) as usize, "the map's base");
         // Blocks by their 64 KiB, a small page each for the two classes.
         assert_eq!(used(title), (128 << 10) + (40 << 20) + 2 * (64 << 10));
-        // One step for the CPU's two; for the GPU's the block's two (40 MiB
-        // of the 64 MiB block are committed) and the small page's, which
-        // lies after the block.
-        assert_eq!(STEPS_COMMITTED.load(Relaxed), 4);
+        // One piece for the CPU's two; for the GPU's the block's 40 of its 64 MiB, and the small page's step after the block.
+        assert_eq!(there(base), [(0, 2), (512, 40), (512 + 64, 2)]);
         // Given back: the count goes to nothing and every step stands idle.
         // SAFETY: as above.
         unsafe { free_map_locked(m.as_mut_ptr(), Locked::of(title)) };
         assert_eq!(used(title), 0);
-        assert_eq!(IDLE_STEPS.load(Relaxed), 4);
+        assert_eq!(IDLE_PIECES.load(Relaxed), 3);
         let now = std::time::Instant::now();
         let st_reaped = |before| state().as_mut().unwrap().reap(before);
         assert_eq!(st_reaped(now - Duration::from_secs(3600)), 0, "not before they have stood idle");
-        assert_eq!(st_reaped(now + Duration::from_secs(1)), 4);
-        assert_eq!((STEPS_GONE.load(Relaxed), IDLE_STEPS.load(Relaxed)), (4, 0));
+        assert_eq!(st_reaped(now + Duration::from_secs(1)), 3);
+        assert_eq!((there(base), IDLE_PIECES.load(Relaxed)), (vec![], 0));
         assert_eq!(BREACHES.load(Relaxed), 0);
         *state() = None;
         ARENA[1].store(0, Relaxed);
+    }
+
+    /// An empty piece of another size makes way for the hand-out's own at once; where it cannot, it keeps its buffer, the
+    /// rest gets one, and no window is cut at the edge the hand-out lies across.
+    #[test]
+    fn an_empty_piece_of_another_size_makes_way() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let (title, base) = arena(64 << 20);
+        let half = base + (512 << 20);
+        // SAFETY: maps of the title's shape, ours.
+        let take = |bytes: usize| {
+            let mut m = map(&[], &[bytes as u64]);
+            assert!(unsafe { alloc_map_locked(m.as_mut_ptr(), Locked::of(title)) }.is_ok());
+            assert_eq!(destination(&m, 0), half);
+            m
+        };
+        let give = |mut m: Vec<u8>| unsafe { free_map_locked(m.as_mut_ptr(), Locked::of(title)) };
+        let m = take(8 * MIB);
+        assert_eq!(there(half), [(0, 8)]);
+        give(m);
+        let m = take(3 * MIB);
+        assert_eq!((there(half), IDLE_PIECES.load(Relaxed)), (vec![(0, 4)], 0), "8 MiB went, 3 lie in 4");
+        give(m);
+        let m = take(4 * MIB);
+        assert_eq!((there(half), STEPS_COMMITTED.load(Relaxed)), (vec![(0, 4)], 2), "of the same steps: it stays");
+        give(m);
+        state().as_mut().unwrap().replaceable = |_, _| false;
+        let m = take(16 * MIB);
+        assert_eq!(there(half), [(0, 4), (4, 12)]);
+        assert_eq!(within_step(half + MIB, half - MIB, half + 32 * MIB), (half, half + 32 * MIB));
+        assert_eq!(within_step(half + 5 * MIB, half - MIB, half + 32 * MIB), (half - MIB, half + 16 * MIB));
+        give(m);
+        assert_eq!(IDLE_PIECES.load(Relaxed), 2);
+        assert_eq!(within_step(half + MIB, half - MIB, half + 32 * MIB), (half, half + 4 * MIB), "nothing lies across now");
+        // One that goes back right now is not handed out of.
+        let (due, _) = state().as_mut().unwrap().collect_reap(Instant::now() + Duration::from_secs(1), 1);
+        assert_eq!(due, [(256, half, 4 * MIB)]);
+        let mut m = map(&[], &[MIB as u64]);
+        // SAFETY: as above.
+        assert!(unsafe { alloc_map_locked(m.as_mut_ptr(), Locked::of(title)) }.is_err());
+        assert_eq!(state().as_mut().unwrap().finish_reap(&[(256, counted_decommit(half, 4 * MIB))]), 1);
+        give(take(MIB));
+        assert_eq!(BREACHES.load(Relaxed), 0);
+        *state() = None;
+        ARENA[1].store(0, Relaxed);
+    }
+
+    /// Thousands of hand-outs of all sizes in a random order: every one lies in one piece, pieces never overlap, a window
+    /// around it holds it whole, and what is empty goes back to the last step.
+    #[test]
+    fn every_hand_out_lies_in_one_piece() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let (title, base) = arena(400 << 20);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut held: Vec<(Vec<u8>, [usize; 2])> = Vec::new();
+        for turn in 0..6000 {
+            if held.len() > 40 && random(5) < 3 || held.len() > 200 {
+                let (mut m, _) = held.swap_remove(random(held.len() as u64) as usize);
+                // SAFETY: maps of the title's shape, ours.
+                unsafe { free_map_locked(m.as_mut_ptr(), Locked::of(title)) };
+            } else {
+                // From 1 KiB to 20 MiB, the small ones far more often.
+                let mut size = || {
+                    let more = 4 << 20 >> random(12);
+                    (1024 << random(15)) + random(more)
+                };
+                let sizes = [size(), size()];
+                let mut m = map(&sizes[..1], &sizes[1..]);
+                // SAFETY: as above.
+                if unsafe { alloc_map_locked(m.as_mut_ptr(), Locked::of(title)) }.is_ok() {
+                    held.push((m, sizes.map(|s| s as usize)));
+                }
+            }
+            if turn % 7 == 0 {
+                state().as_mut().unwrap().reap(Instant::now() + Duration::from_secs(1));
+            }
+            if turn % 50 == 0 {
+                let there = THERE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                for (m, sizes) in &held {
+                    for (i, &len) in sizes.iter().enumerate() {
+                        let at = destination(m, i);
+                        let (&piece, &size) = there.range(..=at).next_back().expect("committed");
+                        assert!(at + len <= piece + size, "{at:#x}+{len:#x} in {piece:#x}+{size:#x}");
+                        for inside in [at, at + len / 2, at + len - 1] {
+                            assert_eq!(within_step(inside, 0, usize::MAX), (piece, piece + size));
+                        }
+                    }
+                }
+                let committed: usize = there.values().sum();
+                let st = state();
+                assert_eq!(st.as_ref().unwrap().pieces.values().map(|p| p.steps as usize * 2 * MIB).sum::<usize>(), committed);
+            }
+        }
+        assert!(held.len() > 20 && CROSSING.iter().all(|c| c.load(Relaxed) == 0));
+        for (mut m, _) in held {
+            // SAFETY: as above.
+            unsafe { free_map_locked(m.as_mut_ptr(), Locked::of(title)) };
+        }
+        state().as_mut().unwrap().reap(Instant::now() + Duration::from_secs(1));
+        assert_eq!((there(base), used(title), IDLE_PIECES.load(Relaxed)), (vec![], 0, 0));
+        assert!(PIECE_AT.iter().all(|p| p.load(Relaxed) == 0));
+        assert_eq!(BREACHES.load(Relaxed), 0);
+        *state() = None;
+        ARENA[1].store(0, Relaxed);
+    }
+
+    /// With Metal's own buffers in a real reservation: a piece is out of the GPU's memory until a lookup hands it to GPU
+    /// work, the GPU reads what the processor wrote there, also when the piece is given back and its place handed out
+    /// again before that work ran, and the next one there starts with zeros.
+    #[test]
+    fn a_piece_is_the_gpus_from_its_first_use_and_until_its_work_is_done() {
+        use crate::metal::memory::{section_waits, translate, wrap};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let name = "a_piece_is_the_gpus_from_its_first_use_and_until_its_work_is_done";
+        let Some(m) = crate::metal::metal().filter(|_| crate::alias::metal_physical_heaps()) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        const SIZE: usize = 128 * MIB;
+        let (title, _) = arena(64 << 20);
+        // SAFETY: fresh memory, never given back: the arena, and what the GPU copies to.
+        let fresh = |len| unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        let (base, out) = (fresh(SIZE), fresh(8 * MIB));
+        assert!(base != 0 && out != 0);
+        wrap(out, 8 * MIB);
+        // `SILICA_ARENA_STEP_MB` 1, 2 and 4 can be tried here.
+        STEP_PAGES.store(step_asked(std::env::var("SILICA_ARENA_STEP_MB").ok().as_deref()), Relaxed);
+        DIRECT.store(true, Relaxed);
+        ARENA[0].store(base, Relaxed);
+        ARENA[1].store(SIZE, Relaxed);
+        *state() = Some(State::new(base, (SIZE / PAGE) as u32));
+        let half = base + SIZE / 2;
+        let handle = |at: usize| HEAPS.lock().unwrap_or_else(|e| e.into_inner()).get(&at).expect("a piece").slice(0).0;
+        // SAFETY: handed out, or the test's own, and used by nothing else.
+        let words = |at: usize, len: usize| unsafe { std::slice::from_raw_parts_mut(at as *mut u32, len / 4) };
+        for round in 0..24u32 {
+            // By turns a block of 5 MiB (a piece of three steps) and one of 1 MiB (of one), at the same place.
+            let len = if round % 2 == 0 { 5 * MIB } else { MIB };
+            let mut held = map(&[], &[len as u64]);
+            // SAFETY: a map of the title's shape, ours.
+            assert!(unsafe { alloc_map_locked(held.as_mut_ptr(), Locked::of(title)) }.is_ok());
+            assert_eq!(destination(&held, 0), half);
+            assert!(words(half, len).iter().all(|&w| w == 0), "zeros at first, round {round}");
+            words(half, len).iter_mut().enumerate().for_each(|(i, w)| *w = (i as u32).wrapping_mul(0x9e37_79b9) ^ round);
+            let buffer = handle(half);
+            assert_eq!(section_waits(buffer), lazy(), "nothing has handed it to the GPU");
+            let from = translate(half as u64, len as u64).expect("wrapped");
+            assert!(from.left >= len && !section_waits(buffer), "one buffer holds it, and it is the GPU's now");
+            let to = translate(out as u64, len as u64).expect("wrapped");
+            let mut s = crate::metal::Stream::default();
+            s.copy((from.handle, from.offset), (to.handle, to.offset), len as u64);
+            let serial = m.submit(&mut s).expect("submitted");
+            // Given back at once: the next round's block takes its place while the copy may still run.
+            // SAFETY: as above.
+            unsafe { free_map_locked(held.as_mut_ptr(), Locked::of(title)) };
+            let mut next = map(&[], &[(if round % 2 == 0 { MIB } else { 5 * MIB }) as u64]);
+            // SAFETY: as above.
+            assert!(unsafe { alloc_map_locked(next.as_mut_ptr(), Locked::of(title)) }.is_ok());
+            assert_ne!(handle(half), buffer, "another piece");
+            assert!(m.wait(serial, Duration::from_secs(10)) >= serial);
+            let right = words(out, len).iter().enumerate().all(|(i, &w)| w == (i as u32).wrapping_mul(0x9e37_79b9) ^ round);
+            assert!(right, "the GPU read the piece as it was, round {round}");
+            // SAFETY: as above.
+            unsafe { free_map_locked(next.as_mut_ptr(), Locked::of(title)) };
+            state().as_mut().unwrap().reap(Instant::now() + Duration::from_secs(1));
+        }
+        assert!(HEAPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "all went back");
+        // The CPU's half shows the title's own pages. A piece the GPU was handed does not make way at once: a larger
+        // block then lies in two, and the GPU still reads it whole.
+        for (round, len) in [(1u32, 5 * MIB), (2, MIB), (3, 8 * MIB), (4, 2 * MIB), (5, 7 * MIB)] {
+            let mut held = map(&[len as u64], &[]);
+            // SAFETY: a map of the title's shape, ours.
+            assert!(unsafe { alloc_map_locked(held.as_mut_ptr(), Locked::of(title)) }.is_ok());
+            assert_eq!(destination(&held, 0), base);
+            words(base, len).iter_mut().enumerate().for_each(|(i, w)| *w = (i as u32).wrapping_mul(0x9e37_79b9) ^ round);
+            let from = translate(base as u64, len as u64).expect("wrapped");
+            assert!(from.left >= len, "one buffer over all of it, round {round}");
+            let to = translate(out as u64, len as u64).expect("wrapped");
+            let mut s = crate::metal::Stream::default();
+            s.copy((from.handle, from.offset), (to.handle, to.offset), len as u64);
+            let serial = m.submit(&mut s).expect("submitted");
+            assert!(m.wait(serial, Duration::from_secs(10)) >= serial);
+            let right = words(out, len).iter().enumerate().all(|(i, &w)| w == (i as u32).wrapping_mul(0x9e37_79b9) ^ round);
+            assert!(right, "the GPU read the CPU's block, round {round}");
+            // SAFETY: as above.
+            unsafe { free_map_locked(held.as_mut_ptr(), Locked::of(title)) };
+        }
+        state().as_mut().unwrap().reap(Instant::now() + Duration::from_secs(1));
+        assert!(state().as_ref().unwrap().pieces.is_empty() && CROSSING.iter().all(|c| c.load(Relaxed) == 0));
+        assert_eq!(BREACHES.load(Relaxed), 0);
+        *state() = None;
+        DIRECT.store(false, Relaxed);
+        STEP_PAGES.store(STEP_DEFAULT, Relaxed);
+        ARENA[1].store(0, Relaxed);
+    }
+
+    #[test]
+    fn a_step_is_a_power_of_two_up_to_32_mib() {
+        assert_eq!([None, Some("1"), Some(" 4 "), Some("32")].map(step_asked), [32, 16, 64, 512]);
+        assert_eq!([Some("0"), Some("3"), Some("64"), Some("x")].map(step_asked), [STEP_DEFAULT; 4]);
     }
 
     /// A step handed out of again before it went back stays, a map over the
@@ -2198,13 +2527,13 @@ mod tests {
             assert!(alloc_map_locked(a.as_mut_ptr(), Locked::of(title)).is_ok());
             free_map_locked(a.as_mut_ptr(), Locked::of(title));
         }
-        assert_eq!(IDLE_STEPS.load(Relaxed), 1);
+        assert_eq!(IDLE_PIECES.load(Relaxed), 1);
         let mut b = map(&[], &[2 << 20]);
         // SAFETY: as above.
         assert!(unsafe { alloc_map_locked(b.as_mut_ptr(), Locked::of(title)) }.is_ok());
-        assert_eq!((destination(&b, 0), IDLE_STEPS.load(Relaxed), STEPS_COMMITTED.load(Relaxed)), (half, 0, 1));
+        assert_eq!((destination(&b, 0), IDLE_PIECES.load(Relaxed), STEPS_COMMITTED.load(Relaxed)), (half, 0, 1));
         // No hand-out lies across a step's edge: a window around an address in the arena ends with its step.
-        assert_eq!(within_step(half + 100, half - (8 << 20), half + (48 << 20)), (half, half + STEP));
+        assert_eq!(within_step(half + 100, half - (8 << 20), half + (48 << 20)), (half, half + 2 * MIB));
         assert_eq!(within_step(base - 1, 0, usize::MAX), (0, usize::MAX), "outside the arena as it came");
         assert_eq!(state().as_mut().unwrap().reap(std::time::Instant::now() + Duration::from_secs(60)), 0);
         // Over the budget: refused, the title told, nothing handed out.
