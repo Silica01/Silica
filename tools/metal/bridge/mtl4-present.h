@@ -1,0 +1,482 @@
+// SILICA_MTL4_PRESENT=1 (with the Metal 4 command path): the frame between, its corrections and both pictures shown
+// are made on the Metal 4 queue itself. Otherwise they go on a Metal 3 queue, the two queues waiting for each other
+// by an event at each frame's end.
+//
+// Two orders, by fences. `mtl4_fence` is the title's: only the copies of its output and its overlay are in it, so the
+// next frame waits for them and for nothing after them. `p4_fence` is this file's: the copies, the interpolator, the
+// corrections and the drawable passes, one after the other; the next present's copies wait for its end, before they
+// write what those read. The depth and motion copies are written by the title's own submissions, ahead of the next
+// present's copies: there are two of each, taken in turn, so the interpolator never reads one being written.
+//
+// Included after mtl4-fx.h; `present` calls `mtl4_present` under submit_lock.
+
+#if SILICA_HAVE_MTL4 && SILICA_HAVE_MTL4FX
+
+enum { P4_RING = 6, P4_BYTES = 4096 };
+static __strong id p4_queue; // the queue `p4_fence` and the layer's residency set belong to
+static id<MTLFence> p4_fence;
+static int p4_fence_armed;
+static __strong id p4_alloc[P4_RING][2], p4_cb[P4_RING][2];
+static dispatch_semaphore_t p4_sem[P4_RING];
+static id<MTLBuffer> p4_buf[P4_RING];
+static u64 p4_next;
+static __strong id p4_at_c, p4_at_v, p4_at_f;
+static id<MTLTexture> p4_depth, p4_motion; // the pair the title does not write at the moment
+static u64 p4_dw, p4_dh, p4_dfmt, p4_dusage, p4_mw, p4_mh, p4_mfmt, p4_musage;
+
+static int mtl4_present_on(void)
+{
+    static int asked = -1, said;
+    if (asked < 0) {
+        const char *e = getenv("SILICA_MTL4_PRESENT");
+        asked = e && !strcmp(e, "1");
+    }
+    if (!asked || !mtl4_cmd_is_active || !mtl4_fx_is_ready) return 0;
+    if (!said) {
+        said = 1;
+        fprintf(stderr, "silica_metal: SILICA_MTL4_PRESENT=1: the frame between and the pictures shown are made on the Metal 4 queue\n");
+    }
+    return 1;
+}
+
+API_AVAILABLE(macos(26.0))
+static int p4_ready(id<MTL4CommandQueue> q4)
+{
+    static int made; // 1 all there, -1 failed
+    if (!made) {
+        made = -1;
+        for (int i = 0; i < P4_RING; i++) {
+            for (int k = 0; k < 2; k++) {
+                p4_alloc[i][k] = [device newCommandAllocator];
+                p4_cb[i][k] = [device newCommandBuffer];
+                if (!p4_alloc[i][k] || !p4_cb[i][k]) return 0;
+            }
+            p4_sem[i] = dispatch_semaphore_create(1);
+            p4_buf[i] = [device newBufferWithLength:P4_BYTES options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+            if (!p4_sem[i] || !p4_buf[i]) return 0;
+            make_resident(p4_buf[i]);
+        }
+        p4_at_c = mtl4_make_arg_table(2, 5, 0, NO);
+        p4_at_v = mtl4_make_arg_table(1, 0, 0, NO);
+        p4_at_f = mtl4_make_arg_table(0, 2, 0, NO);
+        if (!p4_at_c || !p4_at_v || !p4_at_f) return 0;
+        made = 1;
+    }
+    if (made < 0) return 0;
+    if (p4_queue != (id)q4) {
+        // The first present, or a queue made anew after a fault: nothing on it has updated the fence.
+        id<MTLFence> f = [device newFence];
+        if (!f) return 0;
+        [q4 addResidencySet:layer.residencySet];
+        p4_fence = f;
+        p4_fence_armed = 0;
+        p4_queue = q4;
+    }
+    return 1;
+}
+
+API_AVAILABLE(macos(26.0))
+static id<MTL4FXFrameInterpolator> p4_interpolator(MTLPixelFormat color, MTLPixelFormat motion,
+                                                   NSUInteger in_w, NSUInteger in_h, NSUInteger out_w, NSUInteger out_h)
+{
+    static __strong id made;
+    static u64 key[6];
+    u64 want[6] = { color, motion, in_w, in_h, out_w, out_h };
+    if (key[0] && !memcmp(key, want, sizeof key)) return made;
+    MTLFXFrameInterpolatorDescriptor *d = [MTLFXFrameInterpolatorDescriptor new];
+    d.colorTextureFormat = color;
+    d.outputTextureFormat = color;
+    d.depthTextureFormat = MTLPixelFormatR32Float;
+    d.motionTextureFormat = motion;
+    d.inputWidth = in_w;
+    d.inputHeight = in_h;
+    d.outputWidth = out_w;
+    d.outputHeight = out_h;
+    u64 t = now_ns();
+    // One replaced may still be at work: its last command buffer holds it.
+    made = [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:device]
+        ? [d newFrameInterpolatorWithDevice:device compiler:(id<MTL4Compiler>)mtl4_fx_compiler] : nil;
+    memcpy(key, want, sizeof key);
+    fprintf(stderr, "silica_metal: MetalFX 4 frame interpolator %lux%lu -> %lux%lu %s in %.0f ms\n", (unsigned long)in_w, (unsigned long)in_h,
+            (unsigned long)out_w, (unsigned long)out_h, made ? "made" : "failed", (now_ns() - t) / 1e6);
+    return made;
+}
+
+// SILICA_METAL_PRESENT_FILTER=metalfx: `picture` scaled to `target`'s size by Apple's spatial scaler, as fx_prepare's.
+// The scaler waits for a fence here, so it reads the picture itself and no copy of it. Two outputs, `which` 0 for the
+// frame between and 1 for the real one, so both are scaled ahead of the drawable passes. `picture` where it does not fit.
+API_AVAILABLE(macos(26.0))
+static id<MTLTexture> p4_scale(id<MTL4CommandBuffer> cb, id<MTLTexture> picture, id<MTLTexture> target, int which)
+{
+    static __strong id made;
+    static id<MTLTexture> out[2];
+    static u64 key[6];
+    if (picture.width > target.width || picture.height > target.height) return nil;
+    u64 want[6] = { picture.pixelFormat, picture.width, picture.height, target.pixelFormat, target.width, target.height };
+    if (!key[0] || memcmp(key, want, sizeof key)) {
+        memcpy(key, want, sizeof key);
+        MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
+        d.inputWidth = picture.width;
+        d.inputHeight = picture.height;
+        d.outputWidth = target.width;
+        d.outputHeight = target.height;
+        d.colorTextureFormat = picture.pixelFormat;
+        d.outputTextureFormat = target.pixelFormat;
+        d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+        id<MTL4FXSpatialScaler> n = [MTLFXSpatialScalerDescriptor supportsMetal4FX:device]
+            ? [d newSpatialScalerWithDevice:device compiler:(id<MTL4Compiler>)mtl4_fx_compiler] : nil;
+        for (int i = 0; i < 2; i++) {
+            if (out[i]) defer_unresident(out[i]);
+            out[i] = nil;
+            if (!n) continue;
+            MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target.pixelFormat width:target.width height:target.height mipmapped:NO];
+            t.storageMode = MTLStorageModePrivate;
+            t.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+            t.usage = n.outputTextureUsage | MTLTextureUsageShaderRead;
+            out[i] = [device newTextureWithDescriptor:t];
+            if (out[i]) make_resident(out[i]);
+        }
+        made = out[0] && out[1] ? n : nil;
+        fprintf(stderr, "silica_metal: MetalFX 4 spatial scaler %lux%lu -> %lux%lu %s\n", (unsigned long)picture.width, (unsigned long)picture.height,
+                (unsigned long)target.width, (unsigned long)target.height, made ? "made" : "failed");
+    }
+    id<MTL4FXSpatialScaler> s = made;
+    if (!s || (picture.usage & s.colorTextureUsage) != s.colorTextureUsage) return nil;
+    s.colorTexture = picture;
+    s.outputTexture = out[which];
+    s.inputContentWidth = picture.width;
+    s.inputContentHeight = picture.height;
+    s.fence = p4_fence;
+    [s encodeToCommandBuffer:cb];
+    return out[which];
+}
+
+// The passes over the drawable: the picture with the title's overlay, then the counter and the panels.
+API_AVAILABLE(macos(26.0))
+static void p4_show(id<MTL4CommandBuffer> cb, id<MTLTexture> target, id<MTLTexture> picture, id<MTLTexture> over,
+                    id<MTLRenderPipelineState> plain, int filter, int slot, size_t *used, int real, NSMutableArray *held)
+{
+    MTL4RenderPassDescriptor *d = [MTL4RenderPassDescriptor new];
+    d.colorAttachments[0].texture = target;
+    d.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    d.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTL4RenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:d];
+    id<MTL4ArgumentTable> av = (id<MTL4ArgumentTable>)p4_at_v, af = (id<MTL4ArgumentTable>)p4_at_f;
+    [r waitForFence:p4_fence beforeEncoderStages:MTLStageFragment];
+    [r setArgumentTable:av atStages:MTLRenderStageVertex];
+    [r setArgumentTable:af atStages:MTLRenderStageFragment];
+    int linear = filter == 1 && present_linear_pipeline, merge = over && present_overlay_pipeline && !linear;
+    [r setRenderPipelineState:merge ? present_overlay_pipeline : linear ? present_linear_pipeline : plain];
+    [af setTexture:picture.gpuResourceID atIndex:0];
+    if (merge) [af setTexture:over.gpuResourceID atIndex:1];
+    [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (!merge && over && overlay_pipeline) {
+        [r setRenderPipelineState:overlay_pipeline];
+        [af setTexture:over.gpuResourceID atIndex:0];
+        [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+    id<MTLBuffer> buf = p4_buf[slot];
+    panel_via = ^(id<MTLRenderPipelineState> with, const struct panel_rect *u, id<MTLTexture> t) {
+        if (*used + sizeof *u > P4_BYTES) return;
+        memcpy((uint8_t *)buf.contents + *used, u, sizeof *u);
+        // Replaced by the next one while this one is still read.
+        [held addObject:t];
+        [r setRenderPipelineState:with];
+        [av setAddress:buf.gpuAddress + *used atIndex:0];
+        [af setTexture:t.gpuResourceID atIndex:0];
+        [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        *used += (sizeof *u + 15) & ~(size_t)15;
+    };
+    if (fps_overlay_enabled()) {
+        if (real) hud_frame((float)target.height, mfx_fg_enabled && mfx_fg_ok);
+        draw_hud(nil, target);
+    }
+    draw_panels(nil, target);
+    panel_via = nil;
+    [r updateFence:p4_fence afterEncoderStages:MTLStageFragment];
+    [r endEncoding];
+}
+
+// 1: presented. 0: not taken on (nothing encoded), the caller presents as before.
+API_AVAILABLE(macos(26.0))
+static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between, id<CAMetalDrawable> real,
+                             id<MTLRenderPipelineState> plain, int filter)
+{
+    id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)mtl4_queue;
+    if (!q4 || atomic_load(&mtl4_gpu_halted) || !p4_ready(q4)) return 0;
+    id<MTLTexture> src = OBJ(a->texture), title_over = a->overlay ? OBJ(a->overlay) : nil, target = real.texture;
+    if (src.textureType != MTLTextureType2D || src.sampleCount != 1) return 0;
+    id<MTLRenderPipelineState> take = title_over ? pd_take_pipeline(title_over, target.width, target.height) : nil;
+    id<MTLTexture> over = !title_over ? nil : take ? pd_take_tex(title_over, target.width, target.height, &pd_overlay)
+                                                   : pd_copy_tex(title_over, &pd_overlay);
+    if (title_over && !over) return 0;
+
+    // What this frame is: with one made in between, the first of a history (kept for the next), or neither.
+    NSMutableArray *held = [NSMutableArray new];
+    NSUInteger out_w = src.width, out_h = src.height, in_w = fg_snap_w, in_h = fg_snap_h;
+    id<MTL4FXFrameInterpolator> fg = nil;
+    id<MTLTexture> picture = nil, made = nil, edge = nil;
+    if (mfx_fg_enabled && mfx_fg_ok) {
+        int snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel) && fg_depth_r32f && fg_motion_snap;
+        fg_snap_w = 0;
+        fg_snap_h = 0;
+        if (snap) fg = p4_interpolator(src.pixelFormat, fg_motion_snap.pixelFormat, in_w, in_h, out_w, out_h);
+        if (fg && ((fg_depth_r32f.usage & fg.depthTextureUsage) != fg.depthTextureUsage
+                   || (fg_motion_snap.usage & fg.motionTextureUsage) != fg.motionTextureUsage)) fg = nil;
+        if (!fg) {
+            // No depth and motion of this frame (a menu): the history ends.
+            atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
+            fg_need_reset = 1;
+        } else {
+            MTLTextureUsage col_u = MTLTextureUsageShaderRead | fg.colorTextureUsage;
+            MTLTextureUsage out_u = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite | fg.outputTextureUsage;
+            int follows = atomic_load_explicit(&fg_prev_ready, memory_order_acquire) && fg_prev_color
+                && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h && fg_prev_fmt == (u64)src.pixelFormat
+                && (fg_prev_usage & (u64)col_u) == (u64)col_u;
+            if (follows && between) {
+                picture = mfx_ensure_private_tex(&fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
+                                                 out_w, out_h, src.pixelFormat, col_u, held);
+                made = mfx_ensure_private_tex(&fg_interp_out, &fg_out_w, &fg_out_h, &fg_out_fmt, &fg_out_usage,
+                                              out_w, out_h, src.pixelFormat, out_u, held);
+                if (picture && made && fg_edge_pipeline())
+                    edge = mfx_ensure_private_tex(&fg_edge_out, &fg_edge_w, &fg_edge_h, &fg_edge_fmt, &fg_edge_usage,
+                                                  out_w, out_h, src.pixelFormat, out_u, held);
+                if (!picture || !made) { picture = nil; made = nil; }
+                static int found_resident;
+                if (edge && !found_resident) { make_resident(fg_ride_found); found_resident = 1; }
+            } else {
+                picture = mfx_ensure_private_tex(&fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
+                                                 out_w, out_h, src.pixelFormat, col_u, held);
+                atomic_store_explicit(&fg_prev_ready, picture ? 1 : 0, memory_order_release);
+                fg_need_reset = 1;
+                fg_prev_time_ns = now_ns();
+            }
+        }
+    }
+    if (!picture) picture = pd_copy_tex(src, &pd_plane);
+    if (!picture) return 0;
+    int slot = (int)(p4_next % P4_RING);
+    if (!mtl4_wait_sem(p4_sem[slot], "present")) return 0;
+    p4_next++;
+    size_t used = 0;
+    id<MTLBuffer> buf = p4_buf[slot];
+    id<MTL4CommandBuffer> one = (id<MTL4CommandBuffer>)p4_cb[slot][0], two = (id<MTL4CommandBuffer>)p4_cb[slot][1];
+    for (int k = 0; k < 2; k++) [(id<MTL4CommandAllocator>)p4_alloc[slot][k] reset];
+
+    // First what the next frame waits for: the title's output and its overlay, taken over.
+    [one beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)p4_alloc[slot][0]];
+    id<MTL4ComputeCommandEncoder> c = [one computeCommandEncoder];
+    [c waitForFence:mtl4_fence beforeEncoderStages:MTLStageBlit];
+    if (mtl4_rfence_armed) [c waitForFence:mtl4_rfence beforeEncoderStages:MTLStageBlit];
+    if (p4_fence_armed) [c waitForFence:p4_fence beforeEncoderStages:MTLStageBlit];
+    if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
+        [c barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit
+                 visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
+        mtl4_need_queue_bar = 0;
+    }
+    [c copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(out_w, out_h, 1)
+             toTexture:picture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    if (over && !take) [c copyFromTexture:title_over toTexture:over];
+    [c updateFence:mtl4_fence afterEncoderStages:MTLStageBlit];
+    [c updateFence:p4_fence afterEncoderStages:MTLStageBlit];
+    [c endEncoding];
+    p4_fence_armed = 1;
+    if (over && take) {
+        MTL4RenderPassDescriptor *d = [MTL4RenderPassDescriptor new];
+        d.colorAttachments[0].texture = over;
+        d.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        d.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTL4RenderCommandEncoder> r = [one renderCommandEncoderWithDescriptor:d];
+        [r waitForFence:mtl4_fence beforeEncoderStages:MTLStageFragment];
+        [r waitForFence:p4_fence beforeEncoderStages:MTLStageFragment];
+        [r setArgumentTable:(id<MTL4ArgumentTable>)p4_at_v atStages:MTLRenderStageVertex];
+        [r setArgumentTable:(id<MTL4ArgumentTable>)p4_at_f atStages:MTLRenderStageFragment];
+        [(id<MTL4ArgumentTable>)p4_at_f setTexture:title_over.gpuResourceID atIndex:0];
+        [r setRenderPipelineState:take];
+        [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [r updateFence:mtl4_fence afterEncoderStages:MTLStageFragment];
+        [r updateFence:p4_fence afterEncoderStages:MTLStageFragment];
+        [r endEncoding];
+    }
+    // The title's next encoder waits for `mtl4_fence` alone: the copies waited for both.
+    mtl4_rfence_armed = 0;
+    mtl4_last_was_render = 0;
+
+    double half_dt = 0.0;
+    if (made) {
+        u64 now_fg = now_ns();
+        double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns) ? (double)(now_fg - fg_prev_time_ns) * 1e-9 : (1.0 / 30.0);
+        fg_prev_time_ns = now_fg;
+        if (elapsed_s > 0.25) {
+            fg_need_reset = 1;
+            fg_ema_dt = 1.0 / 30.0;
+        } else {
+            fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * (elapsed_s < 0.008 ? 0.008 : elapsed_s > 0.125 ? 0.125 : elapsed_s);
+        }
+        int clean = fg_clean();
+        float dt = (clean && fg_snap_dt > 0.0f && isfinite(fg_snap_dt)) ? fg_snap_dt : (float)elapsed_s;
+        dt = dt < 0.004f ? 0.004f : dt > 0.25f ? 0.25f : dt;
+        half_dt = fg_ema_dt * 0.35;
+        half_dt = half_dt < 0.004 ? 0.004 : half_dt > 0.014 ? 0.014 : half_dt;
+        float mv_sx = fg_mv_scale_custom ? fg_mv_sx : fg_snap_mv_sx, mv_sy = fg_mv_scale_custom ? fg_mv_sy : fg_snap_mv_sy;
+        float near_p = (clean && isfinite(fg_snap_near) && fg_snap_near > 0.0f) ? fg_snap_near : 0.1f;
+        float far_p = (clean && isfinite(fg_snap_far) && fg_snap_far > near_p) ? fg_snap_far : 1000.0f;
+        float fov_d = (clean && isfinite(fg_snap_fov) && fg_snap_fov > 0.0f && fg_snap_fov < 180.0f) ? fg_snap_fov : 60.0f;
+        fg.colorTexture = picture;
+        fg.prevColorTexture = fg_prev_color;
+        fg.depthTexture = fg_depth_r32f;
+        fg.motionTexture = fg_motion_snap;
+        fg.uiTexture = nil;
+        fg.uiTextureComposited = NO;
+        fg.outputTexture = made;
+        fg.motionVectorScaleX = mv_sx;
+        fg.motionVectorScaleY = mv_sy;
+        fg.jitterOffsetX = 0.0f;
+        fg.jitterOffsetY = 0.0f;
+        fg.deltaTime = dt;
+        fg.nearPlane = near_p;
+        fg.farPlane = far_p;
+        fg.fieldOfView = fov_d;
+        fg.aspectRatio = (float)out_w / (float)out_h;
+        fg.shouldResetHistory = (fg_need_reset || fg_snap_reset) ? YES : NO;
+        fg.depthReversed = fg_snap_depth_rev ? YES : NO;
+        fg.fence = p4_fence;
+        [fg encodeToCommandBuffer:one];
+        if (edge && !fg_need_reset && !fg_snap_reset) {
+            struct fg_edge_args ea = { (float)in_w, (float)in_h, mv_sx, mv_sy, (uint32_t)fg_edge_on, (uint32_t)fg_ride_on };
+            memcpy((uint8_t *)buf.contents + used, &ea, sizeof ea);
+            id<MTL4ArgumentTable> at = (id<MTL4ArgumentTable>)p4_at_c;
+            id<MTLTexture> et[5] = { made, fg_prev_color, picture, fg_motion_snap, edge };
+            for (NSUInteger i = 0; i < 5; i++) [at setTexture:et[i].gpuResourceID atIndex:i];
+            [at setAddress:buf.gpuAddress + used atIndex:0];
+            [at setAddress:fg_ride_found.gpuAddress atIndex:1];
+            used += (sizeof ea + 15) & ~(size_t)15;
+            id<MTL4ComputeCommandEncoder> e = [one computeCommandEncoder];
+            [e waitForFence:p4_fence beforeEncoderStages:MTLStageDispatch];
+            [e setArgumentTable:at];
+            if (fg_ride_on) {
+                [e setComputePipelineState:fg_ride_pso];
+                for (NSUInteger m = 0; m < 3; m++) [e setThreadgroupMemoryLength:FG_RIDE_THREADS * 4 atIndex:m];
+                [e setThreadgroupMemoryLength:48 atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(FG_RIDE_THREADS, 1, 1)];
+                [e barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+            }
+            [e setComputePipelineState:fg_edge_pipeline()];
+            [e dispatchThreads:MTLSizeMake(out_w, out_h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            [e updateFence:p4_fence afterEncoderStages:MTLStageDispatch];
+            [e endEncoding];
+            made = edge;
+        }
+        fg_need_reset = 0;
+        if (++fg_interp_count == 1)
+            fprintf(stderr, "silica_metal: MetalFX Frame Generation active on the Metal 4 queue (world=%lux%lu fmt=%lu, mv/depth=%lux%lu, mv_scale=%.2f,%.2f, near=%.3f far=%.1f fov=%.1f dt=%.4f, drawable=%lux%lu)\n",
+                    (unsigned long)out_w, (unsigned long)out_h, (unsigned long)src.pixelFormat, (unsigned long)in_w, (unsigned long)in_h,
+                    mv_sx, mv_sy, near_p, far_p, fov_d, dt, (unsigned long)between.texture.width, (unsigned long)between.texture.height);
+    }
+    // Both pictures at the display's size, where the spatial scaler is asked for.
+    id<MTLTexture> show_made = made, show = picture;
+    if (filter == 2) {
+        if (made) show_made = p4_scale(one, made, between.texture, 0) ?: made;
+        show = p4_scale(one, picture, target, 1) ?: picture;
+    }
+    [one endCommandBuffer];
+
+    [two beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)p4_alloc[slot][1]];
+    // The counter over the frame between is the last real frame's.
+    if (made) p4_show(two, between.texture, show_made, over, plain, filter, slot, &used, 0, held);
+    p4_show(two, target, show, over, plain, filter, slot, &used, 1, held);
+    [two endCommandBuffer];
+
+    os_unfair_lock_lock(&residency_lock);
+    drain_pending_residency();
+    if (residency_dirty) {
+        pace_residency(residency);
+        if (keep_ms() || detach_on()) keep_resident();
+        residency_dirty = 0;
+    }
+    os_unfair_lock_unlock(&residency_lock);
+
+    // What the two command buffers read is held until the second is done.
+    for (id t in @[ src, picture, target, show ]) [held addObject:t];
+    if (title_over) { [held addObject:title_over]; [held addObject:over]; }
+    if (made) {
+        for (id t in @[ made, show_made, fg, fg_prev_color, fg_depth_r32f, fg_motion_snap, between ]) [held addObject:t];
+    }
+    NSMutableArray<id<MTLAllocation>> *gone = defer_unresident_take();
+    dispatch_semaphore_t sem = p4_sem[slot];
+    uint32_t gen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
+    u64 serial = last_serial, commit_ns = now_ns();
+    int counted = made != nil;
+    for (int k = 0; k < 2; k++) {
+        MTL4CommitOptions *opts = [MTL4CommitOptions new];
+        [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+            mtl4_slow_note(k ? "pictures on the Metal 4 queue" : "frame between on the Metal 4 queue", commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
+            if (fb.error) {
+                if (error_word) atomic_fetch_add(error_word, 1);
+                mtl4_note_fault_gen("present", serial, gen, fb.error);
+            } else if (fb.GPUEndTime > fb.GPUStartTime && fb.GPUEndTime - fb.GPUStartTime < 60.0) {
+                if (qt_on()) qt_note(k ? 10 : 9, fb.GPUStartTime, fb.GPUEndTime);
+                if (!k && counted && gpu_word) atomic_fetch_add(gpu_word, (u64)((fb.GPUEndTime - fb.GPUStartTime) * 1e9));
+            }
+            if (k) {
+                defer_unresident_drain(gone);
+                (void)held;
+                dispatch_semaphore_signal(sem);
+            }
+        }];
+        // The wait for the display's own reads stands after the frame between, so it costs only what is left of it.
+        if (k) {
+            if (counted) [q4 waitForDrawable:between];
+            [q4 waitForDrawable:real];
+        }
+        id<MTL4CommandBuffer> cb = k ? two : one;
+        [q4 commit:&cb count:1 options:opts];
+    }
+    mtl4_last_on_m3 = 0;
+    if (counted) {
+        [q4 signalDrawable:between];
+        [between present];
+        fg_note_shown();
+    }
+    [q4 signalDrawable:real];
+    // With a frame made in between, the real one follows it by half a frame's time.
+    if (counted) [real presentAfterMinimumDuration:half_dt];
+    else [real present];
+
+    if (counted) {
+        id<MTLTexture> t = fg_prev_color; fg_prev_color = fg_curr_color; fg_curr_color = t;
+#define P4_SWAP(x, y) do { u64 _t = x; x = y; y = _t; } while (0)
+        P4_SWAP(fg_prev_w, fg_curr_w); P4_SWAP(fg_prev_h, fg_curr_h);
+        P4_SWAP(fg_prev_fmt, fg_curr_fmt); P4_SWAP(fg_prev_usage, fg_curr_usage);
+        t = fg_depth_r32f; fg_depth_r32f = p4_depth; p4_depth = t;
+        P4_SWAP(fg_depth_w, p4_dw); P4_SWAP(fg_depth_h, p4_dh); P4_SWAP(fg_depth_fmt, p4_dfmt); P4_SWAP(fg_depth_usage, p4_dusage);
+        t = fg_motion_snap; fg_motion_snap = p4_motion; p4_motion = t;
+        P4_SWAP(fg_mv_w, p4_mw); P4_SWAP(fg_mv_h, p4_mh); P4_SWAP(fg_mv_fmt, p4_mfmt); P4_SWAP(fg_mv_usage, p4_musage);
+#undef P4_SWAP
+    }
+#ifdef SILICA_HAVE_FSR4
+    // As the Metal 3 present counts them: an upscale that does not follow the last by one present starts its history again.
+    if (fsr4_requested() && atomic_fetch_add(&fsr4_presents, 1) == 1799 && !atomic_load(&fsr4_encoded))
+        fprintf(stderr, "silica_metal: FSR 4 requested but no neural frame encoded in 1800 presents; check the temporal input path\n");
+#endif
+    return 1;
+}
+
+static int mtl4_present(struct present_args *a, id<CAMetalDrawable> between, id<CAMetalDrawable> real,
+                        id<MTLRenderPipelineState> plain, int filter)
+{
+    if (@available(macOS 26.0, *)) return mtl4_present_impl(a, between, real, plain, filter);
+    return 0;
+}
+
+#else
+
+static int mtl4_present_on(void) { return 0; }
+static int mtl4_present(struct present_args *a, id<CAMetalDrawable> between, id<CAMetalDrawable> real,
+                        id<MTLRenderPipelineState> plain, int filter)
+{
+    (void)a; (void)between; (void)real; (void)plain; (void)filter;
+    return 0;
+}
+
+#endif

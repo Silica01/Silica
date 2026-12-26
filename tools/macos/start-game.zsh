@@ -146,13 +146,19 @@ export SILICA_MTL4_EARLY_GEO=${SILICA_MTL4_EARLY_GEO:-0}
 # Run 2359 (Metal 4, FSR 4, FG off, DETACH=0, 1.8 min): 0 stalls, 0 channel errors, 23.6 fps, GPU 40.3 ms.
 # 26 Dec: on with Metal 3, off with Metal 4. On Metal 4 it won about 1 fps (the same 3.5 min drive: 42.6 ms a frame where
 # four drives without it took 44.4 to 45.6), but the second drive stood still for 3 s with the kernel's "AGX: Channel
-# error 2" again. No run without it had that since 24 Dec, and Metal 3 never did.
+# error 2" again. Metal 4 has that stall without it too, but less often: 5 of 61 runs since 24 Dec (404 min), against 9 in
+# an hour with it on 20 Dec. The Metal 4 queue then waits for a signal of the Metal 3 queue that does not come, and macOS
+# lets it go on after 4 s. Metal 3 alone has no such wait and never had the stall.
 if [ "$SILICA_METAL4_CMD" = 0 ]; then
     export SILICA_METAL_PRESENT_DETACH=${SILICA_METAL_PRESENT_DETACH:-1}
 else
     export SILICA_METAL_PRESENT_DETACH=${SILICA_METAL_PRESENT_DETACH:-0}
 fi
 export SILICA_METAL_PRESENT_QUEUE=${SILICA_METAL_PRESENT_QUEUE:-1}
+# 26 Dec: with Metal 4, the frame between and the pictures shown made on the Metal 4 queue itself (mtl4-present.h), so
+# the next frame starts beside them and the frame's end waits for no second queue. Two drives with it: 42.7 and 42.9 ms a
+# frame where five without it took 44.4 to 45.6. 0 = the way before. Does nothing with Metal 3.
+export SILICA_MTL4_PRESENT=${SILICA_MTL4_PRESENT:-1}
 # 20 Dec: the rest of the original project's 7973888 default set (its m4max-seriesx switches, 34.4 -> 38.5 fps upstream on a
 # 24 GB M5 Pro without frame generation). Its shader translation switches come from play-main-mac.sh already. Not
 # taken: METAL_MTL4_COMPILER (upstream's whole pipeline cache; load time only), SYNC_SCRATCH (no gain here, removed),

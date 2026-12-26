@@ -2107,6 +2107,12 @@ static void hud_frame(float target_h, int fg_armed)
     });
 }
 
+static int mtl4_present_on(void);
+struct present_args;
+static int mtl4_present(struct present_args *a, id<CAMetalDrawable> between, id<CAMetalDrawable> real,
+                        id<MTLRenderPipelineState> plain, int filter);
+// Set while the Metal 4 queue's present draws (mtl4-present.h): it draws the rectangle in the encoder's place.
+static void (^panel_via)(id<MTLRenderPipelineState>, const struct panel_rect *, id<MTLTexture>);
 // `t` with its top left corner at `x`, `y` of `target`.
 static void draw_panel(id<MTLRenderCommandEncoder> encoder, id<MTLTexture> target, id<MTLRenderPipelineState> with, id<MTLTexture> t, float x, float y)
 {
@@ -2114,6 +2120,7 @@ static void draw_panel(id<MTLRenderCommandEncoder> encoder, id<MTLTexture> targe
         .rect = { x, y, (float)t.width, (float)t.height },
         .inv_target = { target.width ? 1.0f / target.width : 0.0f, target.height ? 1.0f / target.height : 0.0f },
     };
+    if (panel_via) { panel_via(with, &u, t); return; }
     [encoder setRenderPipelineState:with];
     [encoder setVertexBytes:&u length:sizeof u atIndex:0];
     [encoder setFragmentTexture:t atIndex:0];
@@ -2137,6 +2144,7 @@ static void draw_hud(id<MTLRenderCommandEncoder> encoder, id<MTLTexture> target)
         id<MTLTexture> t = [device newTextureWithDescriptor:d];
         if (t) {
             [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:ready.bytes bytesPerRow:w * 4];
+            if (mtl4_present_on()) make_resident(t);
             if (hud_tex) defer_unresident(hud_tex);
             hud_tex = t;
         }
@@ -2221,6 +2229,37 @@ static id<MTLTexture> pd_copy_tex(id<MTLTexture> src, id<MTLTexture> __strong *s
     d.textureType = src.textureType; d.pixelFormat = src.pixelFormat; d.width = src.width; d.height = src.height; d.depth = src.depth;
     d.mipmapLevelCount = src.mipmapLevelCount; d.arrayLength = src.arrayLength; d.sampleCount = src.sampleCount;
     d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead;
+    t = [device newTextureWithDescriptor:d];
+    if (t) [residency addAllocation:t], residency_dirty = 1;
+    *slot = t;
+    return t;
+}
+// The overlay plane as a display smaller than it shows it: of each pixel the texel the present passes would read
+// (overlay_fragment, the same triangle at the same size), so they read their own pixel of it. Half the cost of copying
+// a plane of 3840x2160 whole. NULL where that does not fit: the caller copies then.
+static id<MTLRenderPipelineState> pd_take_pipeline(id<MTLTexture> over, NSUInteger w, NSUInteger h)
+{
+    static id<MTLRenderPipelineState> pso;
+    static MTLPixelFormat fmt = MTLPixelFormatInvalid;
+    if (over.textureType != MTLTextureType2D || over.sampleCount != 1 || over.width < w || over.height < h || over.width * over.height <= w * h) return nil;
+    if (fmt == over.pixelFormat) return pso;
+    fmt = over.pixelFormat;
+    NSError *e = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:PRESENT_SOURCE options:nil error:&e];
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [lib newFunctionWithName:@"present_vertex"];
+    d.fragmentFunction = [lib newFunctionWithName:@"overlay_fragment"];
+    d.colorAttachments[0].pixelFormat = fmt;
+    pso = lib ? [device newRenderPipelineStateWithDescriptor:d error:&e] : nil;
+    if (!pso) fprintf(stderr, "silica_metal: the overlay is copied whole: %s\n", e.localizedDescription.UTF8String ?: "?");
+    return pso;
+}
+static id<MTLTexture> pd_take_tex(id<MTLTexture> over, NSUInteger w, NSUInteger h, id<MTLTexture> __strong *slot)
+{
+    id<MTLTexture> t = *slot;
+    if (t && t.width == w && t.height == h && t.pixelFormat == over.pixelFormat && (t.usage & MTLTextureUsageRenderTarget)) return t;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:over.pixelFormat width:w height:h mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     t = [device newTextureWithDescriptor:d];
     if (t) [residency addAllocation:t], residency_dirty = 1;
     *slot = t;
@@ -2378,6 +2417,7 @@ static id<MTLComputePipelineState> fg_edge_pipeline(void)
         id<MTLLibrary> lib = [device newLibraryWithSource:fg_edge_src options:nil error:&err];
         id<MTLFunction> fn = [lib newFunctionWithName:@"fg_edge"], ride = [lib newFunctionWithName:@"fg_ride"];
         fg_ride_pso = ride ? [device newComputePipelineStateWithFunction:ride error:&err] : nil;
+        if (fg_ride_pso.maxTotalThreadsPerThreadgroup < FG_RIDE_THREADS) fg_ride_on = 0;
         fg_ride_found = [device newBufferWithLength:32 options:MTLResourceStorageModePrivate];
         if (fn && fg_ride_pso && fg_ride_found) pso = [device newComputePipelineStateWithFunction:fn error:&err];
         fprintf(stderr, "silica_metal: the frame between: edges mended (SILICA_METALFX_FG_EDGE): %s, the shadow and road at the car (SILICA_METALFX_FG_RIDE): %s\n",
@@ -2651,6 +2691,7 @@ static NTSTATUS panel(void *p)
             if (!t) return 0;
             [t replaceRegion:MTLRegionMake2D(0, 0, a->width, a->height) mipmapLevel:0
                    withBytes:commands ? drawn.bytes : HOST_IN(a->pixels) bytesPerRow:commands ? a->width * 4 : a->pitch];
+            if (mtl4_present_on()) make_resident(t);
             id<MTLTexture> old_panel = nil;
             os_unfair_lock_lock(&panel_lock);
             old_panel = panel_tex[a->slot];
@@ -3151,13 +3192,24 @@ static NTSTATUS present(void *p)
         pthread_mutex_lock(&submit_lock);
         id<MTLTexture> src = a->texture ? OBJ(a->texture) : nil;
         int filter = pipeline ? present_filter() : 0;
+        // SILICA_MTL4_PRESENT: all of it on the Metal 4 queue (mtl4-present.h), but for the measures.
+        if (pipeline && src && cap_at() < 0 && !frame_levels_on() && mtl4_present_on()
+            && mtl4_present(a, drawable_interp, drawable, pipeline, filter)) {
+            pthread_mutex_unlock(&submit_lock);
+            a->width = target.width;
+            a->height = target.height;
+            a->cpu_ns = now_ns() - start;
+            a->ok = 1;
+            return 0;
+        }
         id<MTLTexture> present_src = src;
         // SILICA_METAL_PRESENT_DETACH: the title's output and UI overlay copied, so the drawable passes read only ours.
         // MetalFX spatial scaling (filter 2) reads the copy too: its blit waits on the present side's fence (pqf).
         int detach = present_detach() && pfence;
         id<MTLTexture> ov_tex = a->overlay ? OBJ(a->overlay) : nil;
         if (detach && (ov_tex || src)) {
-            id<MTLTexture> ovc = ov_tex ? pd_copy_tex(ov_tex, &pd_overlay) : nil;
+            id<MTLRenderPipelineState> take = ov_tex ? pd_take_pipeline(ov_tex, target.width, target.height) : nil;
+            id<MTLTexture> ovc = !ov_tex ? nil : take ? pd_take_tex(ov_tex, target.width, target.height, &pd_overlay) : pd_copy_tex(ov_tex, &pd_overlay);
             id<MTLTexture> plc = src ? pd_copy_tex(src, &pd_plane) : nil;
             if ((ov_tex && !ovc) || (src && !plc)) {
                 detach = 0;
@@ -3169,10 +3221,25 @@ static NTSTATUS present(void *p)
                 id<MTLCommandBuffer> pc = [queue commandBuffer];
                 mtl4_sync_to_m3(pc);
                 if (pqueue) [pc encodeWaitForEvent:pdone value:pdone_seq];
+                if (ovc && take) {
+                    MTLRenderPassDescriptor *tp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    tp.colorAttachments[0].texture = ovc;
+                    tp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                    tp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLRenderCommandEncoder> te = [pc renderCommandEncoderWithDescriptor:tp];
+                    [te waitForFence:fence beforeStages:MTLRenderStageFragment];
+                    [te waitForFence:pfence beforeStages:MTLRenderStageFragment];
+                    [te setRenderPipelineState:take];
+                    [te setFragmentTexture:ov_tex atIndex:0];
+                    [te drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    [te updateFence:fence afterStages:MTLRenderStageFragment];
+                    [te endEncoding];
+                }
                 id<MTLBlitCommandEncoder> pb = [pc blitCommandEncoder];
                 [pb waitForFence:fence];
                 [pb waitForFence:pfence];
-                if (ovc) { [pb copyFromTexture:ov_tex toTexture:ovc]; ov_tex = ovc; }
+                if (ovc && !take) [pb copyFromTexture:ov_tex toTexture:ovc];
+                if (ovc) ov_tex = ovc;
                 if (plc) { [pb copyFromTexture:src toTexture:plc]; present_src = plc; }
                 [pb updateFence:fence];
                 [pb endEncoding];
@@ -3332,7 +3399,9 @@ static NTSTATUS present(void *p)
                                     [ee setBuffer:fg_ride_found offset:0 atIndex:1];
                                     if (fg_ride_on) {
                                         [ee setComputePipelineState:fg_ride_pso];
-                                        [ee dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                                        for (NSUInteger m = 0; m < 3; m++) [ee setThreadgroupMemoryLength:FG_RIDE_THREADS * 4 atIndex:m];
+                                        [ee setThreadgroupMemoryLength:48 atIndex:3];
+                                        [ee dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(FG_RIDE_THREADS, 1, 1)];
                                     }
                                     [ee setComputePipelineState:edge_pso];
                                     [ee dispatchThreads:MTLSizeMake(out_w, out_h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -7490,6 +7559,7 @@ static void raise_completion(u64 serial)
 #include "mtl4-compat.h"
 #include "mtl4-cmd-state.h"
 #include "mtl4-fx.h"
+#include "mtl4-present.h"
 #include "mtl4-cmd-submit.h"
 
 // bindings_enabled, bound_args and same_args (upstream 0642fba) live in mtl4-compat.h.
