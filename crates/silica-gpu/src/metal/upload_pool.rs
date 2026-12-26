@@ -5,8 +5,8 @@
 //! cores with ten storage workers and the shader translation, and the title's execute waits for the slowest of them
 //! (`upload_wait_ms`, 11 ms a frame in runs 1748 and 1810). `alt` in every other frame-summary window.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -114,9 +114,64 @@ pub(super) fn run<P: Send, R: Send>(parts: Vec<P>, f: impl Fn(P) -> R + Sync + S
     out
 }
 
+/// `SILICA_METAL_UNTRACK_ASIDE=1` (off unless set): the write watches of textures no slot shows any more are let go on
+/// a thread of their own. Each gives its pages write access back, a call into the system a page, and the title's
+/// execute waited for all of them (part of `look_ms`, 2.5 ms a frame where the processor holds the frame up).
+pub(super) fn aside_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("SILICA_METAL_UNTRACK_ASIDE");
+        if on {
+            tracing::info!("SILICA_METAL_UNTRACK_ASIDE=1: write watches of textures no longer shown are let go on a thread of their own");
+        }
+        on
+    })
+}
+
+/// Watches handed to the thread and not let go yet: past [`WAITING_MOST`] the caller lets its own go.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+const WAITING_MOST: usize = 4096;
+
+/// Lets `gone` go on the thread, or here where there is none or it is far behind. The textures have given them up
+/// already: until they are gone, a write into their pages costs a fault and marks nothing anyone reads.
+pub(super) fn let_go(gone: Vec<crate::watch::Tracked>) {
+    static THREAD: OnceLock<Option<Mutex<mpsc::Sender<Vec<crate::watch::Tracked>>>>> = OnceLock::new();
+    let n = gone.len();
+    if n == 0 {
+        return;
+    }
+    DETACHED.fetch_add(n as u64, Relaxed);
+    let thread = THREAD.get_or_init(|| {
+        let (to, from) = mpsc::channel::<Vec<crate::watch::Tracked>>();
+        let run = move || {
+            // It holds the watch's locks, which the title's threads wait for: as urgent as they are.
+            super::bridge::promote_current_thread_qos(false);
+            for gone in from {
+                let n = gone.len();
+                drop(gone);
+                WAITING.fetch_sub(n, Relaxed);
+            }
+        };
+        std::thread::Builder::new().name("silica untrack".into()).spawn(run).ok().map(|_| Mutex::new(to))
+    });
+    if WAITING.load(Relaxed) < WAITING_MOST
+        && let Some(to) = thread
+    {
+        WAITING.fetch_add(n, Relaxed);
+        let sent = to.lock().unwrap_or_else(|e| e.into_inner()).send(gone);
+        if sent.is_err() {
+            // The thread is gone: `send` gave them back, and they went with the error.
+            WAITING.fetch_sub(n, Relaxed);
+        }
+    }
+}
+
 // Since the last line. Times in ns.
 pub(super) static LOOK: AtomicU64 = AtomicU64::new(0);
 pub(super) static TAKE: AtomicU64 = AtomicU64::new(0);
+/// Of [`LOOK`]: letting the watches of textures no longer shown go, and how many.
+pub(super) static DETACH: AtomicU64 = AtomicU64::new(0);
+pub(super) static DETACHED: AtomicU64 = AtomicU64::new(0);
 static WALL: AtomicU64 = AtomicU64::new(0);
 static WORK: AtomicU64 = AtomicU64::new(0);
 static LONGEST: AtomicU64 = AtomicU64::new(0);
@@ -147,6 +202,8 @@ pub(super) fn window_ended(frames: f64) {
     tracing::info!(
         pool = side,
         look_ms = %ms(&LOOK),
+        detach_ms = %ms(&DETACH),
+        detached = %per(&DETACHED),
         take_ms = %ms(&TAKE),
         detile_ms = %ms(&WALL),
         longest_ms = %ms(&LONGEST),

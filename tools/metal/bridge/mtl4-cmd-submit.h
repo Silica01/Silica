@@ -15,6 +15,81 @@
 #define GT_AMBIENT 0xA8B100ull
 #endif
 
+// SILICA_METAL_ENCODER_TRACE=<n> (diagnostics, off when unset): a compute encoder of n or more commands, after 60 s,
+// is logged once with what it holds in the order encoded: each dispatch's pipeline (the handle `compute pipeline made`
+// lines name) and groups, blits and structure builds, and whether a barrier went ahead of it. Runs of the same
+// pipeline with the same barrier pattern are folded into one line. Four encoders a run, one every 10 s at most.
+// Records nothing the GPU sees and does not change the timing.
+struct etr_e { u64 pipe; uint32_t gx, gy, gz, records; uint8_t bar; };
+#define ETR_MAX 8192
+static __thread struct etr_e etr_buf[ETR_MAX];
+static __thread int etr_n, etr_bar;
+// SILICA_METAL_ENCODER_SPLIT=<i>,<i>,... (diagnostics, with SILICA_METAL_ENCODER_TRACE): in an encoder whose first
+// dispatch has SILICA_METAL_ENCODER_SPLIT_GX groups in x (5980: the one 7c90a988 opens), the encoder is ended ahead
+// of command i (the trace's numbering, counted across the splits), so GPU_TIMES times each part on its own.
+static __thread int etr_base, etr_big, etr_split_pending;
+static int etr_split[256], etr_nsplit = -1;
+static uint32_t etr_split_gx;
+static int etr_split_here(int have_ce4)
+{
+    if (etr_nsplit < 0) {
+        etr_nsplit = 0;
+        const char *e = getenv("SILICA_METAL_ENCODER_SPLIT"), *g = getenv("SILICA_METAL_ENCODER_SPLIT_GX");
+        etr_split_gx = g ? (uint32_t)atoi(g) : 5980;
+        while (e && *e && etr_nsplit < 256) { etr_split[etr_nsplit++] = atoi(e); e = strchr(e, ','); if (e) e++; }
+    }
+    if (!etr_nsplit || !have_ce4 || !etr_big) return 0;
+    int i = etr_base + etr_n;
+    for (int q = 0; q < etr_nsplit; q++) if (etr_split[q] == i) return 1;
+    return 0;
+}
+static int etr_min = -1;
+static _Atomic int etr_dumps;
+static u64 etr_first_ns, etr_last_ns;
+static void etr_open(void)
+{
+    if (etr_min < 0) { const char *e = getenv("SILICA_METAL_ENCODER_TRACE"); etr_min = e && atoi(e) > 0 ? atoi(e) : 0; }
+    if (!etr_big) etr_base = 0;
+    etr_n = 0; etr_bar = 0;
+}
+static void etr_add(u64 pipe, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t records)
+{
+    if (etr_min <= 0) return;
+    if (etr_n == 0 && etr_base == 0) etr_big = etr_nsplit > 0 && gx == etr_split_gx;
+    if (etr_n < ETR_MAX) etr_buf[etr_n++] = (struct etr_e){ pipe, gx, gy, gz, records, (uint8_t)etr_bar };
+    etr_bar = 0;
+}
+static void etr_close_dump(void);
+static void etr_close(void)
+{
+    if (etr_split_pending) { etr_split_pending = 0; etr_base += etr_n; return; }
+    etr_big = 0;
+    etr_close_dump();
+}
+static void etr_close_dump(void)
+{
+    if (etr_min <= 0 || etr_n < etr_min) return;
+    u64 t = now_ns();
+    if (!etr_first_ns) { etr_first_ns = t; return; }
+    if (t - etr_first_ns < 60000000000ull || (etr_last_ns && t - etr_last_ns < 10000000000ull)) return;
+    int k = atomic_fetch_add(&etr_dumps, 1);
+    if (k >= 4) return;
+    etr_last_ns = t;
+    int bars = 0;
+    for (int i = 0; i < etr_n; i++) bars += etr_buf[i].bar;
+    fprintf(stderr, "silica_metal: encoder trace %d: %d commands, %d with a barrier ahead\n", k, etr_n, bars);
+    for (int i = 0; i < etr_n;) {
+        int j = i + 1;
+        while (j < etr_n && etr_buf[j].pipe == etr_buf[i].pipe && etr_buf[j].bar == etr_buf[i].bar) j++;
+        const struct etr_e *e = &etr_buf[i];
+        uint32_t gmin = ~0u, gmax = 0;
+        for (int q = i; q < j; q++) { uint32_t g = etr_buf[q].gx * etr_buf[q].gy * etr_buf[q].gz; if (g < gmin) gmin = g; if (g > gmax) gmax = g; }
+        if (e->records) fprintf(stderr, "silica_metal:   et %d-%d x%d %s pipeline %#llx indirect (%u records)\n", i, j - 1, j - i, e->bar ? "BAR" : "   ", e->pipe, e->records);
+        else fprintf(stderr, "silica_metal:   et %d-%d x%d %s pipeline %#llx groups %ux%ux%u (all: %u..%u)\n", i, j - 1, j - i, e->bar ? "BAR" : "   ", e->pipe, e->gx, e->gy, e->gz, gmin, gmax);
+        i = j;
+    }
+}
+
 #define M4_CE_ALL3 (MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure)
 #define M4_ALL_RENDER (MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh)
 #define M4_GEOMETRY (MTLStageVertex | MTLStageObject | MTLStageMesh)
@@ -195,7 +270,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 {
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
+        u64 ft_in = ft_on() ? now_ns() : 0;
         pthread_mutex_lock(&submit_lock);
+        if (ft_in) ft_span("enter", ft_in, now_ns());
         if (fg_composite_target && fg_tail_target_write_op(fg_composite_target, w, 0, a->words)) fg_composite_target = nil;
         mtl4_check_queue_health_locked();
 
@@ -235,6 +312,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const int rt_split = mtl4_rt_split_n();
         const int gt_level = gt_env_level();
         const int gt_split = (gt_level >= 2);
+        const int pc = pc_on() ? pc_how() : 0; // pieces.h
 
         static int serial_compute = -1;
         if (serial_compute < 0) {
@@ -486,6 +564,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     if (gt_cur) { \
         gt_cur->pre_copies = gt_pre[0]; gt_cur->pre_fills = gt_pre[1]; \
         gt_cur->pre_tex = gt_pre[2]; gt_cur->pre_bytes = gt_pre_bytes; \
+        gt_cur->how = (uint8_t)pc; gt_cur->head = 1; \
     } \
     gt_pre[0] = gt_pre[1] = gt_pre[2] = 0; gt_pre_bytes = 0; \
 } while (0)
@@ -508,6 +587,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     if (r4) { \
         eg_did |= M4_ALL_RENDER; eg_px_ran = 1; eg_px_asked = 0; \
         if (eg_pass_writes) eg_wrote = 3; \
+        if (gt4_heap && gt_cur && gt_cur->how == 2) { /* pieces.h: when the geometry is done */ \
+            [r4 writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed \
+                                   afterStage:MTLRenderStageVertex | MTLRenderStageObject | MTLRenderStageMesh \
+                                     intoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * GT_MAX + gt_n)]; \
+            gt_cur->head |= 2; \
+        } \
         if (tbdr_pipe) { \
             [r4 updateFence:mtl4_rfence afterEncoderStages:M4_ALL_RENDER]; \
             mtl4_rfence_armed = 1; \
@@ -535,6 +620,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     if (ce4) { \
         if ((ce4_bar_disp | ce4_bar_blit | ce4_bar_accel) && profile_cpu) atomic_fetch_add(&bar_skipped, 1); \
         if (profile_cpu) m4_run_flush(3); \
+        etr_close(); \
         if (ce4_ahead) { [ce4 updateFence:eg_args_fence afterEncoderStages:M4_CE_ALL3]; eg_args_armed = 1; } \
         else [ce4 updateFence:mtl4_fence afterEncoderStages:M4_CE_ALL3]; \
         [ce4 endEncoding]; \
@@ -564,6 +650,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         } else { gt_cur = NULL; } \
         ce4 = [cb4 computeCommandEncoder]; \
         if (!ce4) { ok = 0; break; } \
+        etr_open(); \
         [ce4 setArgumentTable:at_c]; \
         if (ce4_ahead) { \
             if (eg_due_args) [ce4 barrierAfterQueueStages:eg_due_args beforeStages:MTLStageDispatch \
@@ -597,6 +684,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                    beforeEncoderStages:MTLStageDispatch \
                      visibilityOptions:_v]; \
         if (ce4_bar_disp && profile_cpu) atomic_fetch_add(&bar_sent, 1); \
+        etr_bar = 1; \
         ce4_bar_disp = 0; ce4_vis_disp = 0; \
         if (_w & MTLStageBlit) { ce4_stages_dirty &= ~MTLStageBlit; M4_BLIT_RESET(); } \
         if (_w & MTLStageAccelerationStructure) { ce4_stages_dirty &= ~MTLStageAccelerationStructure; acc_n = 0; acc_has_blas = 0; acc_has_tlas = 0; } \
@@ -631,11 +719,13 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                    beforeEncoderStages:MTLStageBlit \
                      visibilityOptions:_v]; \
         if (ce4_bar_blit && profile_cpu) atomic_fetch_add(&bar_sent, 1); \
+        etr_bar = 1; \
         ce4_bar_blit = 0; ce4_vis_blit = 0; \
         if (_w & MTLStageDispatch) { ce4_stages_dirty &= ~MTLStageDispatch; compute_dirty = 0; } \
         if (_w & MTLStageAccelerationStructure) { ce4_stages_dirty &= ~MTLStageAccelerationStructure; acc_n = 0; acc_has_blas = 0; acc_has_tlas = 0; } \
         if (_w & MTLStageBlit) { M4_BLIT_RESET(); } \
     } \
+    etr_add(0xB117ull, 0, 0, 0, 0); \
 } while (0)
 #define M4_PREP_ACCEL() do { \
     M4_OPEN_CE4(); \
@@ -649,11 +739,13 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                    beforeEncoderStages:MTLStageAccelerationStructure \
                      visibilityOptions:_v]; \
         if (ce4_bar_accel && profile_cpu) atomic_fetch_add(&bar_sent, 1); \
+        etr_bar = 1; \
         ce4_bar_accel = 0; ce4_vis_accel = 0; \
         if (_w & MTLStageDispatch) { ce4_stages_dirty &= ~MTLStageDispatch; compute_dirty = 0; } \
         if (_w & MTLStageBlit) { ce4_stages_dirty &= ~MTLStageBlit; M4_BLIT_RESET(); } \
         if (_w & MTLStageAccelerationStructure) { acc_n = 0; acc_has_blas = 0; acc_has_tlas = 0; } \
     } \
+    etr_add(GT_ACCEL, 0, 0, 0, 0); \
 } while (0)
 #define M4_BLIT_BARRIER() do { \
     [ce4 barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit \
@@ -662,9 +754,16 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 } while (0)
 #define M4_GT_OWN(tag) do { \
     if (gt_split && ce4 && gt_cur && gt_cur->calls > 0 && gt_cur->last_pipe != (tag)) { M4_END_CE4(); } \
+    if (pc >= 2 && ce4 && gt_cur && gt_cur->calls > 0 && gt_n + 1 < GT_MAX && \
+        ((ce4_bar_disp | ce4_bar_blit | ce4_bar_accel) || (pc == 3 && gt_cur->last_pipe != (tag)))) { \
+        [ce4 writeTimestampWithGranularity:MTL4TimestampGranularityPrecise \
+                                  intoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)]; \
+        gt_cur = &gt_rec[++gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); gt_cur->how = (uint8_t)pc; \
+    } \
 } while (0)
 #define M4_GT_OWNED(tag) do { \
     if (gt_cur && ce4) { \
+        pc_note(gt_cur, (tag)); \
         if (gt_cur->calls++ == 0) { gt_cur->pipe = (tag); gt_cur->pipes = 1; } \
         else if (gt_cur->last_pipe != (tag)) gt_cur->pipes++; \
         gt_cur->last_pipe = (tag); \
@@ -791,6 +890,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (cur_trail) { cur_trail->dispatches++; mtl4_trail_add_pipe(cur_trail, o[0]); }
                 if (profile_cpu) atomic_fetch_add(&disp_n, 1);
                 FP_COUNT(o[0]);
+                if (etr_split_here(ce4 != nil)) { etr_split_pending = 1; M4_END_CE4(); }
                 M4_GT_OWN(o[0]);
                 M4_PREP_TITLE_DISPATCH();
                 if (!ok) break;
@@ -806,7 +906,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         compute_dirty = 0;
                     }
                 }
+                etr_add(o[0], (uint32_t)o[5], (uint32_t)o[6], (uint32_t)o[7], 0);
                 if (gt_cur) {
+                    pc_note(gt_cur, o[0]);
                     if (gt_cur->calls == 0) {
                         gt_cur->pipe = o[0]; gt_cur->pipes = 1; gt_cur->last_pipe = o[0];
                         gt_cur->gx = (uint32_t)o[5]; gt_cur->gy = (uint32_t)o[6]; gt_cur->gz = (uint32_t)o[7];
@@ -1167,6 +1269,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (!records) break;
                 u64 off = ~0ull;
                 if (o[0] == 2) {
+                    if (etr_split_here(ce4 != nil)) { etr_split_pending = 1; M4_END_CE4(); }
                     M4_GT_OWN(o[8]);
                     M4_PREP_TITLE_DISPATCH();
                     if (!ok) break;
@@ -1263,7 +1366,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         if (!ok) break;
                         rt_ind_count = 1;
                     }
+                    etr_add(o[8], 0, 0, 0, (uint32_t)records);
                     if (gt_cur) {
+                        pc_note(gt_cur, o[8]);
                         if (gt_cur->calls == 0) {
                             gt_cur->pipe = o[8]; gt_cur->pipes = 1; gt_cur->last_pipe = o[8];
                             gt_cur->tx = (uint32_t)o[13]; gt_cur->ty = (uint32_t)o[14]; gt_cur->tz = (uint32_t)o[15];
@@ -1325,6 +1430,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (!off || off == ~0ull) break;
                 render_dirty = 1;
                 r_draws += records;
+                if (pc && r4 && gt_cur) gt_cur->tx += (uint32_t)records;
                 uint64_t sgpu = scratch.gpuAddress;
                 if (o[0] == 4 || o[0] == 5) {
                     uint32_t vertices = (uint32_t)o[8], prims = (uint32_t)o[9];
@@ -1727,6 +1833,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)];
                     gt_cur = &gt_rec[gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); M4_GT_PRE();
                     gt_cur->kind = 1; gt_cur->w = (uint32_t)o[48]; gt_cur->h = (uint32_t)o[49];
+                    if (pc) pc_targets(gt_cur, o);
                 } else {
                     gt_cur = NULL;
                 }
@@ -1797,6 +1904,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (len != 3 || !r4) { ok = 0; break; }
                 if (cur_trail) mtl4_trail_add_pipe(cur_trail, o[0]);
                 fp_rp = o[0];
+                if (pc && gt_cur) pc_bind(gt_cur, o[0]);
                 if (cur_rpipe != o[0]) { [r4 setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; }
                 if (cur_rdstate != o[1]) {
                     [r4 setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth];

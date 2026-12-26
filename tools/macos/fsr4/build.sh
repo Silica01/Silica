@@ -205,6 +205,10 @@ int silica_fsr4_encode(id<MTLCommandBuffer> cb, id<MTLFXTemporalScaler> scaler, 
 // orders itself against the queue with barriers. The caller keeps the textures alive until the buffer completes.
 int silica_fsr4_encode_mtl4(id cb4, id key, id<MTLDevice> device, const SilicaFSR4Frame *frame);
 void silica_fsr4_invalidate(void);
+// Makes ahead what the first frame would otherwise make (kernels, weights, pipelines), for the frame an earlier run
+// left in the file `path`, and keeps this run's first frame there for the next one. Blocks: call it on a thread of
+// its own. Without the file, or for a frame of another kind, the first frame makes them as before.
+void silica_fsr4_prepare(id<MTLDevice> device, NSString *path);
 
 #ifdef __cplusplus
 }
@@ -237,6 +241,8 @@ struct State {
     // frame is encoded, three failures in a row leave one try in 300 frames.
     unsigned failures = 0, waited = 0;
     bool encoded = false;
+    // Made by silica_fsr4_prepare: the first real frame's queue takes it over.
+    bool prepared = false;
 
     State(id q, id<MTLDevice> device, const std::string &root, const std::string &mode)
         : queue(q), runtime(device, root, root + "/build") {
@@ -277,6 +283,31 @@ const char *requested_mode() {
 std::mutex gate;
 std::unique_ptr<State> active;
 std::atomic<bool> gpuFailed{false};
+
+// What the prepared kernels and the stand-in textures follow from; as kept on disk.
+struct FrameKind {
+    uint32_t version, inWidth, inHeight, outWidth, outHeight, color, depth, motion, exposure;
+    uint32_t depthReversed, jitteredMV, outputResMV, autoExposure;
+};
+constexpr uint32_t kFrameKindVersion = 1;
+__strong NSString *kindPath = nil;
+
+FrameKind kind_of(const SilicaFSR4Frame &f) {
+    return {kFrameKindVersion, f.inWidth, f.inHeight, f.outWidth, f.outHeight, uint32_t(f.color.pixelFormat),
+            uint32_t(f.depth.pixelFormat), uint32_t(f.motion.pixelFormat), uint32_t(f.exposure ? f.exposure.pixelFormat : 0),
+            uint32_t(!!f.depthReversed), uint32_t(!!f.jitteredMV), uint32_t(!!f.outputResMV), uint32_t(!!f.autoExposure)};
+}
+
+// Keeps `f`'s kind for the next start, off the frame's thread, when it is not the one kept last.
+void keep_kind(const SilicaFSR4Frame &f) {
+    static FrameKind last = {};
+    const FrameKind now = kind_of(f);
+    if (!kindPath || !memcmp(&last, &now, sizeof now)) return;
+    last = now;
+    NSData *bytes = [NSData dataWithBytes:&now length:sizeof now];
+    NSString *path = kindPath;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ [bytes writeToFile:path atomically:YES]; });
+}
 
 int skip(const char *reason) {
     if (active) active->view.invalidate();
@@ -345,6 +376,10 @@ int encode(id anycb, id key, id<MTLDevice> device, bool m4, const SilicaFSR4Fram
         f.outWidth != f.output.width || f.outHeight != f.output.height ||
         !f.mvScaleX || !f.mvScaleY)
         return skip("invalid resolution or motion scale");
+    if (active && active->prepared && active->queue != key) {
+        active->queue = key;
+        active->prepared = false;
+    }
     if (!active || active->queue != key) {
         const char *root = getenv("SILICA_FSR4_ROOT");
         if (!root || *root != '/') return skip("set SILICA_FSR4_ROOT to the native runtime folder");
@@ -398,6 +433,7 @@ int encode(id anycb, id key, id<MTLDevice> device, bool m4, const SilicaFSR4Fram
         return skip(error.c_str());
     }
     s.encoded = true;
+    keep_kind(f);
     static std::string last;
     if (last != s.view.variantKey) {
         last = s.view.variantKey;
@@ -444,6 +480,80 @@ static int encode_guarded(id cb, id key, id<MTLDevice> device, bool m4, const Si
     } @catch (NSException *exception) {
         return skip(exception.reason.UTF8String);
     }
+}
+
+void silica_fsr4_prepare(id<MTLDevice> device, NSString *path) {
+    const char *on = getenv("SILICA_FSR4_PREPARE");
+    if (!device || !path || (on && !strcmp(on, "0"))) return;
+    std::lock_guard<std::mutex> lock(gate);
+    if (active) return;
+    kindPath = path;
+    FrameKind k = {};
+    NSData *kept = [NSData dataWithContentsOfFile:path];
+    if (kept.length != sizeof k) return;
+    memcpy(&k, kept.bytes, sizeof k);
+    if (k.version != kFrameKindVersion || !k.inWidth || !k.inHeight || k.outWidth < k.inWidth || k.outHeight < k.inHeight ||
+        k.outWidth > 8192 || k.outHeight > 8192)
+        return;
+    const uint64_t began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    int ok = 0;
+    @autoreleasepool {
+        @try {
+            try {
+                auto texture = [&](uint32_t format, uint32_t w, uint32_t h, MTLTextureUsage usage) {
+                    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)format
+                                                                                                 width:w height:h mipmapped:NO];
+                    d.storageMode = MTLStorageModePrivate;
+                    d.usage = usage;
+                    return [device newTextureWithDescriptor:d];
+                };
+                id<MTLTexture> color = texture(k.color, k.inWidth, k.inHeight, MTLTextureUsageShaderRead);
+                id<MTLTexture> depth = texture(k.depth, k.inWidth, k.inHeight, MTLTextureUsageShaderRead);
+                const bool wide = k.outputResMV;
+                id<MTLTexture> motion = texture(k.motion, wide ? k.outWidth : k.inWidth, wide ? k.outHeight : k.inHeight,
+                                                MTLTextureUsageShaderRead);
+                id<MTLTexture> output = texture(MTLPixelFormatRGBA16Float, k.outWidth, k.outHeight,
+                                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+                id<MTLTexture> exposure = k.exposure ? texture(k.exposure, 1, 1, MTLTextureUsageShaderRead) : nil;
+                id<MTLCommandQueue> queue = [device newCommandQueue];
+                // Recorded and dropped, never committed: only what recording it makes is wanted.
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                static char stream;
+                SilicaFSR4Frame f = {};
+                f.owner = &stream;
+                f.color = color;
+                f.depth = depth;
+                f.motion = motion;
+                f.output = output;
+                f.exposure = exposure;
+                f.inWidth = k.inWidth;
+                f.inHeight = k.inHeight;
+                f.outWidth = k.outWidth;
+                f.outHeight = k.outHeight;
+                f.mvScaleX = f.mvScaleY = f.preExposure = 1;
+                f.reset = 1;
+                f.depthReversed = k.depthReversed;
+                f.jitteredMV = k.jitteredMV;
+                f.outputResMV = k.outputResMV;
+                f.autoExposure = k.autoExposure;
+                if (queue && cb && color && depth && motion && output) ok = encode(cb, queue, device, false, f);
+            } catch (const std::exception &e) {
+                skip(e.what());
+            }
+        } @catch (NSException *exception) {
+            skip(exception.reason.UTF8String);
+        }
+        if (ok) {
+            // The stream starts as new: its targets and slots were the dropped buffer's.
+            active->view = fsr411::View();
+            active->owner = nullptr;
+            active->prepared = true;
+        } else {
+            active.reset();
+        }
+    }
+    fprintf(stderr, "silica_fsr4: prepared ahead for %ux%u -> %ux%u in %.0f ms (SILICA_FSR4_PREPARE)%s\n", k.inWidth, k.inHeight,
+            k.outWidth, k.outHeight, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began) / 1e6, ok ? "" : ": failed");
 }
 
 int silica_fsr4_encode_frame(id<MTLCommandBuffer> cb, const SilicaFSR4Frame *f) {

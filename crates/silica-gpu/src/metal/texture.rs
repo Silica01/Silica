@@ -1437,14 +1437,19 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     // outside all descriptor/VIEWED locks so dead textures leave `GUARDS`.
     // `SILICA_WATCH_BATCHES`: in one hold of the
     // guard lock (`Tracked::drop_many`).
-    if crate::watch::batches() {
+    let detaching = std::time::Instant::now();
+    if upload_pool::aside_on() {
+        upload_pool::let_go(to_detach.iter().filter_map(|t| t.take_tracked()).collect());
+    } else if crate::watch::batches() {
         let trackers: Vec<crate::watch::Tracked> = to_detach.iter().filter_map(|t| t.take_tracked()).collect();
         crate::watch::Tracked::drop_many(trackers);
     } else {
         for t in to_detach {
+            upload_pool::DETACHED.fetch_add(1, Ordering::Relaxed);
             t.detach_tracked();
         }
     }
+    upload_pool::lap(&upload_pool::DETACH, detaching);
     if compact && sweep {
         TRACKERS_SWEPT.store(TRACKERS_TAKEN.load(Ordering::Acquire), Ordering::Relaxed);
     }

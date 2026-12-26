@@ -159,6 +159,9 @@ export SILICA_METAL_PRESENT_QUEUE=${SILICA_METAL_PRESENT_QUEUE:-1}
 # the next frame starts beside them and the frame's end waits for no second queue. Two drives with it: 42.7 and 42.9 ms a
 # frame where five without it took 44.4 to 45.6. 0 = the way before. Does nothing with Metal 3.
 export SILICA_MTL4_PRESENT=${SILICA_MTL4_PRESENT:-1}
+# And they get a Metal 4 queue of their own, so the next frame's ray tracing work does not stand behind them: the gap at a
+# frame's end 5.4 -> 2.3 ms, the frame about 0.5 ms shorter, within the scatter of the drives (26 Dec). 0 = one queue.
+export SILICA_MTL4_PRESENT_QUEUE=${SILICA_MTL4_PRESENT_QUEUE:-1}
 # 20 Dec: the rest of the original project's 7973888 default set (its m4max-seriesx switches, 34.4 -> 38.5 fps upstream on a
 # 24 GB M5 Pro without frame generation). Its shader translation switches come from play-main-mac.sh already. Not
 # taken: METAL_MTL4_COMPILER (upstream's whole pipeline cache; load time only), SYNC_SCRATCH (no gain here, removed),
@@ -212,13 +215,13 @@ export SILICA_SKIP_RESOLVE=${SILICA_SKIP_RESOLVE:-1}
 # 3.4 -> 2.0 ms a frame. be6ce5d849d51127 and 922e1d0ee1e19a85 stay out (17 Dec: suspected tree-shadow flicker in
 # sunlight). Empty (SILICA_HALVES_LOCAL_FOR=) turns it off.
 export SILICA_HALVES_LOCAL_FOR=${SILICA_HALVES_LOCAL_FOR-0a5d4f9047b3dce4,0c028454b58543f0,11eeb27c2d15980d,136986812880cead,17af15c4015cb4b6,191ecaed66eea3b1,2809db6c31de483d,2cc4c197ee29e291,2cfa4a6ad9ef005a,2da4beb386509b77,2f03a2df10503cef,31d703207b51549a,51e19585b4753814,55679a0547649d0b,5c6224a6bc3a4066,65de113e23fa4fdd,7168dd781ca7efb9,71883e40620a567a,7b2c3c1db2298f44,804b342cb4b9d1e9,a53a7977fe762268,ab5455fc6abb804f,b7953a05b189dfc1,bad01f53f53248e5,c4183d3cbee28e8e,d3e5b737ea7cc150,fdd56d97a806bcca}
-# The wind's pressure smoothed 4 times a frame in place of 10 (an even number): 25 Dec, standing: 1.2 -> 0.4 ms a frame.
-# The wind is a little less exact. 0 turns it off.
-export SILICA_WIND_STEPS=${SILICA_WIND_STEPS-4}
 # Four wave64 programs that share group memory get the waits a console wave does not need: the brightness grid (fd465200)
 # and three that find a tile's smallest and largest value. Without them a 32-lane half read what the other had not yet
 # written: 1 to 2 % of the grid's values were wrong, at random (26 Dec, test program). No GPU time. Empty turns it off.
 export SILICA_HALVES_LDS_ORDER=${SILICA_HALVES_LDS_ORDER-9809b8d965b04935,a2f1004f8d6d7aad,bdf438d5731d36cc,fd46520032208bed}
+# The wind's pressure smoothed 4 times a frame in place of 10 (an even number): 25 Dec, standing: 1.2 -> 0.4 ms a frame.
+# The wind is a little less exact. 0 turns it off.
+export SILICA_WIND_STEPS=${SILICA_WIND_STEPS-4}
 # Heap slots the title changed are made ahead on a thread of ours, not all at
 # once before each submit: ~4.8 ms a frame less, +1 fps (A/B, 2026-12-10;
 # Silica d85467c, on by default there too). 0 turns it off.
@@ -345,6 +348,15 @@ export SILICA_METAL_TEX_HEAP_MB=${SILICA_METAL_TEX_HEAP_MB:-8}
 # The title's shared pool for passing images (297 MB) in pieces of 1 MB that get memory only when something uses them:
 # 93 MB of it are never used while driving. 0 is as it was.
 export SILICA_METAL_ALIAS_LAZY=${SILICA_METAL_ALIAS_LAZY:-1}
+# Kept buffer entries go with their own memory only, not with every move of any; and the write watches of textures no
+# longer shown are let go on a thread of their own. 0 turns each off.
+export SILICA_METAL_BUFFER_KEEP=${SILICA_METAL_BUFFER_KEEP:-1}
+export SILICA_METAL_UNTRACK_ASIDE=${SILICA_METAL_UNTRACK_ASIDE:-1}
+# The positions' pool of the ray tracing: up to 512 MB in pieces of 16 MB, resident only while copies are in them. In one
+# block of 256 MB it was full while the world loaded, and up to 789 copies were refused, whose reflections go without
+# (25 Dec). PIECE_MB=0 with MB=256 is as it was.
+export SILICA_METAL_RT_POSITIONS_MB=${SILICA_METAL_RT_POSITIONS_MB:-512}
+export SILICA_METAL_RT_POSITIONS_PIECE_MB=${SILICA_METAL_RT_POSITIONS_PIECE_MB:-16}
 # Not set: IMMUTABLE_ARGS and FUSE_BARRIERS (11 Dec: noise / no gain).
 # From vodka (Silica 2026-12-11, all on in the build, no switch needed here): faster XMA
 # decoder, libopus, libdeflate, empty streaming memory kept (SILICA_ARENA_KEEP, 0

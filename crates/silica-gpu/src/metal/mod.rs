@@ -13,6 +13,7 @@ pub(crate) mod governor;
 pub(crate) mod memory;
 pub(crate) mod mipcard;
 pub(crate) mod pages;
+pub(crate) mod places;
 pub(crate) mod poolheap;
 pub(crate) mod program_uses;
 pub(crate) mod queue;
@@ -250,6 +251,15 @@ impl Metal {
         let mut a = ResidentArgs { handle };
         // SAFETY: the entry's struct; the handle is a live buffer's.
         unsafe { self.bridge.call(Call::Resident, &mut a) };
+    }
+
+    /// Gives the memory of a buffer of [`Metal::wrap_deferred`] back while nothing uses it, step by step
+    /// ([`bridge::Rest`]); the buffer and its GPU address stay.
+    pub(crate) fn rest(&self, handle: Handle, at: usize, len: usize, what: bridge::Rest) -> bool {
+        let mut a = bridge::RestArgs { handle, at: at as u64, len: len as u64, what: what as u64, ok: 0 };
+        // SAFETY: the entry's struct; the handle is a live buffer's over that memory, which the caller owns.
+        unsafe { self.bridge.call(Call::Rest, &mut a) };
+        a.ok != 0
     }
 
     /// Allocates a shared, untracked Metal buffer of `len` zeroed bytes,
@@ -1037,6 +1047,7 @@ impl Metal {
             // mac: pages left open for the title's every-frame writes (`SILICA_HOT_OPEN`; nothing without it).
             crate::hot_pages::log(frames);
             memory::zero_scan(frame);
+            memory::large_scan(frame);
             {
                 let [calls, read, textures, buffers, skipped] = crate::list::metal::barrier_group_counts();
                 if read != 0 {

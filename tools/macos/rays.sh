@@ -27,6 +27,9 @@ d SILICA_METAL_RT_ORDERED 1
 # The scene's lists of objects are updated where they stand instead of built anew each frame: on an M5 0.05 ms against
 # 0.44 ms for one of 4,780 objects, the same hits. 0 builds them anew; a change translates the ray programs again.
 d SILICA_METAL_RT_TOP_PLACES 1
+# The triangle lists of structures updated frame after frame are decoded once and kept in this many MiB instead of at
+# every update. 0 decodes them each time: a character or vehicle torn or missing in reflections would be this.
+d SILICA_METAL_RT_KEEP_INDICES_MB 16
 # The positions' pool: 512 MiB on Macs with 24 GB or more, 256 MiB below. At full crowd, traffic and draw scale a
 # city drive peaked at 276 MiB (#250, M4 Max 36 GB): 256 refused 141 copies, frames took 106-261 ms for minutes and
 # interiors went black on return; 512 refused none. The Series X profile also passes 256 (#230, ~360 MiB peak).

@@ -305,7 +305,7 @@ pub use alias::{
 };
 // mac: in every build (`SILICA_ALIAS_PHYSICAL=cpu`).
 #[cfg(windows)]
-pub use alias::{MetalPhysicalHeap, PhysicalHeap, metal_detach_view, metal_physical_heaps, physical_heap};
+pub use alias::{MetalPhysicalHeap, PhysicalHeap, metal_detach_view, metal_large_from, metal_lazy_group, metal_physical_heaps, physical_heap};
 
 /// Registers a direct-mapped Metal physical-page reservation `[base, base + len)`
 /// with the write watch so vetting needs no `VirtualQuery` syscalls.

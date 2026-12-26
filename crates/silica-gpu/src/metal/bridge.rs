@@ -20,7 +20,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 35;
+pub(crate) const ABI: u64 = 36;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -57,6 +57,29 @@ pub(crate) enum Call {
     /// Native DualSense (`tools/metal/bridge/dualsense.h`, `crate::dualsense`).
     DualSense = 27,
     MemoryWritable = 28,
+    Rest = 29,
+}
+
+/// What [`super::Metal::rest`] does with a buffer's memory.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Rest {
+    /// The buffer leaves the residency set.
+    Leave = 0,
+    /// Its pages, unwired by now, go back to macOS; what they held is gone.
+    HandBack = 1,
+    /// They are taken again, before the buffer is made resident.
+    Take = 2,
+}
+
+/// `rest`'s.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct RestArgs {
+    pub(crate) handle: u64,
+    pub(crate) at: u64,
+    pub(crate) len: u64,
+    pub(crate) what: u64,
+    pub(crate) ok: u64,
 }
 
 /// Alias `[src, src + size)` onto `[target, target + size)` in this task (`vm_remap`).

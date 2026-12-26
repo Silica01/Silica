@@ -2810,6 +2810,47 @@ fn a_program_bound_as_a_replacement_reads_its_views_through_the_lists() {
     }
 }
 
+/// mac (`SILICA_METAL_DIRECT_PLACES`): an address is found by its place as by the search, in every wrap and to its end
+/// only; once its wrap goes it is not, and memory wrapped there again is the new wrap's.
+#[test]
+fn an_address_is_found_at_its_place_until_its_wrap_goes() {
+    let name = "an_address_is_found_at_its_place_until_its_wrap_goes";
+    let Some(_) = bridge(name) else { return };
+    const STEP: usize = 1 << 16;
+    let memory = Memory::new(4 * STEP);
+    let base = memory.at as usize;
+    let place = |va: u64, len: u64, direct: bool| {
+        super::places::side_for_test(if direct { 2 } else { 0 });
+        let _building = memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+        let _cache = memory::WrapCacheGuard::enter();
+        let p = memory::translate(va, len).map(|p| (p.handle, p.offset, p.wrap_offset, p.gpu, p.left, p.id, p.wrap_id));
+        (p, direct.then(|| super::places::held(va, va + len).is_some()))
+    };
+    (0..2).for_each(|i| memory::wrap(base + i * STEP, STEP));
+    let mut before = Vec::new();
+    for (at, len) in [(0, 64), (256, 1024), (STEP - 256, 256), (STEP, 16), (2 * STEP - 16, 16)] {
+        let va = (base + at) as u64;
+        let searched = place(va, len, false).0;
+        assert!(searched.is_some(), "wrapped");
+        for turn in 0..2 {
+            assert_eq!(place(va, len, true), (searched, Some(true)), "at {at:#x}, turn {turn}");
+        }
+        before.extend(searched);
+    }
+    // Over the end of the first: not its place's to say.
+    super::places::side_for_test(2);
+    assert_eq!(super::places::held((base + STEP - 256) as u64, (base + STEP + 256) as u64), None);
+    memory::unwrap(base, STEP);
+    assert_eq!(place(base as u64, 64, true), (None, Some(false)), "its wrap went");
+    assert_eq!(place((base + STEP) as u64, 16, true).0, Some(before[3]), "the other is there still");
+    memory::wrap(base, STEP);
+    let again = place(base as u64, 64, true).0.expect("wrapped again");
+    assert_ne!(again.6, before[0].6, "a wrap of its own");
+    assert_eq!(Some(again), place(base as u64, 64, false).0);
+    super::places::side_for_test(0);
+    (0..2).for_each(|i| memory::unwrap(base + i * STEP, STEP));
+}
+
 /// The roadmap's Stage 3: a bottom level built to allow updates and compaction is refitted after
 /// its vertices moved and the moved triangles are hit; the title's compacting copy of it is a
 /// smaller Metal structure of its own that traces the same; and structures ended (as a free
@@ -2947,6 +2988,26 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     assert!(near(refreshed, 65536 * 9 / 64), "the resized square after rebuilding: {refreshed} hits");
     assert_eq!(rt::stage3()[0], after[0], "the scheduled build did not refit");
     assert_eq!(rt::structure(bottom).expect("it").object.handle, first);
+    // With the index lists kept: decoded by the first of these updates, read by the others without a pass, the hits
+    // those of the vertices as they are then.
+    rt::switches_for_test(7 | 32);
+    let lists = rt::kept_indices::counts_for_test();
+    for (side, part) in [(0.5, 16), (1.0, 4), (0.25, 64), (0.75, 0)] {
+        place(side);
+        let (more, _pins) = memory::collecting(|| {
+            let mut kept = rt::record_jobs(m, &mut s, vec![grid(3 | 0x20)], false);
+            kept.extend(rt::record_jobs(m, &mut s, vec![over(top, bottom)], false));
+            kept
+        });
+        trace(&mut s, top);
+        let hits = run(&mut s);
+        rt::handed_over(&more);
+        kept.extend(more);
+        let want = if part == 0 { refreshed } else { 65536 / part };
+        assert!(near(hits, want), "a square of side {side} with kept index lists: {hits} hits");
+    }
+    let after_lists = rt::kept_indices::counts_for_test();
+    assert_eq!([after_lists[0] - lists[0], after_lists[1] - lists[1]], [3, 1], "decoded once, read three times");
     rt::switches_for_test(7);
     // The title's compacting copy: a structure of its own, smaller, that traces the same.
     let source_size = rt::structure(bottom).expect("it").object.size;

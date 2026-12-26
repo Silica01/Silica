@@ -920,6 +920,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         return 0;
     };
     if silica_gpu::metal_physical_heaps() {
+        if silica_gpu::metal_large_from().is_some_and(|from| size >= from) {
+            tracing::info!(mib = size >> 20, flags = format_args!("{flags:#x}"), by = super::kernel::callers(), "large physical pages asked for");
+        }
         // mac (`SILICA_METAL_ALIAS_LAZY`): the alias pool's pages as small sections, each a buffer that is not
         // resident until something uses it (`silica_gpu::metal::poolheap`).
         let lazy = silica_gpu::alias_pool_lazy_section(n);
@@ -954,6 +957,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             unsafe { count.write(0) };
             return 0;
         };
+        if lazy {
+            let buffers = sections.iter().filter_map(|(_, s)| s.metal.as_ref().map(|m| m.slice(0).0)).collect();
+            silica_gpu::metal_lazy_group(size, buffers);
+        }
         tracing::debug!(
             n,
             flags = format_args!("{flags:#x}"),

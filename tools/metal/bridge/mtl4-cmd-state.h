@@ -350,6 +350,7 @@ static uint64_t mtl4_tlab_push(
 // once on stderr with where its time went: before the GPU started it (queued or waiting for an event) or on the GPU.
 static void mtl4_slow_note(const char *where, u64 commit_ns, double ks, double ke, double gs, double ge)
 {
+    ft_buffer(where, commit_ns, gs, ge);
     static int lim = -1;
     if (lim < 0) { const char *e = getenv("SILICA_MTL4_SLOW_MS"); lim = (e && e[0]) ? atoi(e) : 500; }
     if (lim <= 0) return;
@@ -751,7 +752,7 @@ static id mtl4_gt_acquire(u64 words) API_AVAILABLE(macos(26.0))
         os_unfair_lock_unlock(&gt4_pool_lock);
         MTL4CounterHeapDescriptor *cd = [MTL4CounterHeapDescriptor new];
         cd.type = MTL4CounterHeapTypeTimestamp;
-        cd.count = 2 * GT_MAX;
+        cd.count = (pc_on() ? 3 : 2) * GT_MAX; // the third for pieces.h
         NSError *err = nil;
         id<MTL4CounterHeap> created = [device newCounterHeapWithDescriptor:cd error:&err];
         if (!created) {
@@ -761,12 +762,12 @@ static id mtl4_gt_acquire(u64 words) API_AVAILABLE(macos(26.0))
             os_unfair_lock_unlock(&gt4_pool_lock);
             return nil;
         }
-        [created invalidateCounterRange:NSMakeRange(0, 2 * GT_MAX)];
+        [created invalidateCounterRange:NSMakeRange(0, cd.count)];
         return created;
     }
     os_unfair_lock_unlock(&gt4_pool_lock);
     if (h) {
-        [(id<MTL4CounterHeap>)h invalidateCounterRange:NSMakeRange(0, 2 * GT_MAX)];
+        [(id<MTL4CounterHeap>)h invalidateCounterRange:NSMakeRange(0, (pc_on() ? 3 : 2) * GT_MAX)];
     }
     return h;
 }
@@ -790,7 +791,10 @@ static void mtl4_gt_account_and_release(id h, const struct gt_rec *rec, int n) A
         id<MTL4CounterHeap> ch = (id<MTL4CounterHeap>)h;
         NSData *data = [ch resolveCounterRange:NSMakeRange(0, (NSUInteger)(2 * n))];
         if (data && data.length >= (NSUInteger)(16 * n)) {
+            NSData *geometry = pc_on() ? [ch resolveCounterRange:NSMakeRange(2 * GT_MAX, (NSUInteger)n)] : nil;
+            if (geometry.length >= (NSUInteger)(8 * n)) pc_geometry = geometry.bytes;
             gt_account_timestamps((const uint64_t *)data.bytes, rec, n, 1);
+            pc_geometry = NULL;
         }
     }
     mtl4_gt_release(h);

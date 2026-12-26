@@ -104,8 +104,22 @@ pub const LAZY_PAGES: usize = 16;
 /// Whether an allocation of `pages` physical pages is the alias pool's and
 /// is to be made as sections left out of the residency set until used
 /// (`SILICA_METAL_ALIAS_LAZY=1`, off unless set).
+///
+/// Or one of `SILICA_METAL_PHYSICAL_LAZY_MB=<n>` and more: on a Series S the title takes 220 and 185 MiB besides the pool
+/// at its start, of which 123 and 103 were ever written.
 pub fn lazy_section(pages: usize) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    static FROM: OnceLock<Option<usize>> = OnceLock::new();
+    let from = *FROM.get_or_init(|| {
+        let from = pages_asked(std::env::var("SILICA_METAL_PHYSICAL_LAZY_MB").ok().as_deref()).filter(|_| super::on());
+        if let Some(from) = from {
+            tracing::info!("SILICA_METAL_PHYSICAL_LAZY_MB: physical memory asked for in {} MiB and more is made of sections of 1 MiB that are not wired until something uses them", from / 16);
+        }
+        from
+    });
+    if !POOL_PAGES.contains(&pages) && from.is_some_and(|from| pages >= from) {
+        return true;
+    }
     POOL_PAGES.contains(&pages)
         && *ON.get_or_init(|| {
             let on = super::on() && crate::switch::on("SILICA_METAL_ALIAS_LAZY");
@@ -117,6 +131,11 @@ pub fn lazy_section(pages: usize) -> bool {
             }
             on
         })
+}
+
+/// The 64 KiB pages of `<n>` MiB; none for 0 and what is no number.
+fn pages_asked(value: Option<&str>) -> Option<usize> {
+    value?.trim().parse::<usize>().ok().filter(|&mb| mb > 0).map(|mb| mb * 16)
 }
 
 /// The pool's reservations now (start, end), and the bounds of them all for
@@ -648,12 +667,13 @@ pub(crate) fn frame(frame: u64) {
                 "metal alias pool lazy (SILICA_METAL_ALIAS_LAZY): frame {frame}, {sections} sections of the pool's pages, {} \
                  MiB, made without residency; {used} of them, {} MiB, made resident since because something used them \
                  ({by_lookup} at a lookup, {by_page} at a page named in the page tables); views mapped onto them now {} \
-                 MiB, of them handed to GPU work by a lookup {} MiB; the distinct 64 KiB pages used so: {} MiB",
+                 MiB, of them handed to GPU work by a lookup {} MiB; the distinct 64 KiB pages used so: {} MiB; sections in use by what the title asked for at once: {}",
                 bytes >> 20,
                 used_bytes >> 20,
                 mapped >> 20,
                 touched >> 20,
                 pages >> 20,
+                super::memory::lazy_groups(),
             );
         }
     }
@@ -852,6 +872,12 @@ fn census(s: &mut State, frame: u64, placement: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pages_are_asked_for_in_mib() {
+        assert_eq!(pages_asked(Some("128")), Some(2048));
+        assert_eq!((pages_asked(None), pages_asked(Some("0")), pages_asked(Some("x"))), (None, None, None));
+    }
 
     #[test]
     fn only_sharers_of_a_page_overlap_and_the_largest_goes_first() {

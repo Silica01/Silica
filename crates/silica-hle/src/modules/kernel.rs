@@ -429,7 +429,6 @@ pub(crate) fn module() -> HleModule {
 }
 
 /// The return addresses above the caller, as `module+rva`, for logs.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn callers() -> String {
     host::callers()
 }

@@ -43,6 +43,8 @@
 //! address is built at again or a build there is refused. An update is a full build; a copy
 //! shares its source's structure (`crate::rt`).
 
+pub(crate) mod kept_indices;
+mod pieces;
 mod places;
 
 use std::collections::{BTreeMap, HashSet};
@@ -175,8 +177,10 @@ impl Runs {
 /// level's copy's offset, or [`NONE`]) is not in the pool but in the top level's own buffer,
 /// written on the CPU with its records; and a build always takes a new range (not written in
 /// place where the size is the same), so a list recorded before reads the copy it was bound to.
+/// With `SILICA_METAL_RT_POSITIONS_PIECE_MB=<MiB>` the pool has memory only where there are copies ([`pieces`]).
 struct Pool {
-    buffer: super::pages::Ours,
+    /// What the copies' offsets count from.
+    base: u64,
     /// The replacements' ray counters (`u252 space1`): a replacement adds to 16 dwords from byte 34000.
     counts: super::pages::Ours,
     size: u64,
@@ -184,7 +188,7 @@ struct Pool {
 }
 
 struct PoolState {
-    free: Runs,
+    pieces: pieces::Pieces,
     used: u64,
     most: u64,
     copies: u64,
@@ -227,7 +231,7 @@ fn rests() -> bool {
 fn give_back(p: &Pool, ranges: &[(u64, u64, u64, u64)]) {
     let mut s = p.state.lock().unwrap_or_else(|e| e.into_inner());
     for &(_, at, len, triangles) in ranges {
-        s.free.give(at, len);
+        s.pieces.give(at, len);
         s.used -= len;
         s.copies -= 1;
         s.triangles -= triangles;
@@ -245,6 +249,9 @@ fn settle() {
         done
     };
     give_back(p, &done);
+    if let Some(m) = super::metal() {
+        p.state.lock().unwrap_or_else(|e| e.into_inner()).pieces.rest(m, Instant::now());
+    }
 }
 
 impl Drop for Range {
@@ -282,17 +289,24 @@ fn pool() -> Option<&'static Pool> {
         return None;
     }
     POOL.get_or_init(|| {
-        let size = mb << 20;
+        let mut size = mb << 20;
+        let piece = std::env::var("SILICA_METAL_RT_POSITIONS_PIECE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(mb) << 20;
         let made = (|| {
+            let m = super::metal()?;
+            let pieces = pieces::Pieces::new(m, size, piece).or_else(|| {
+                size = size.min(256 << 20);
+                tracing::warn!("SILICA_METAL_RT_POSITIONS_PIECE_MB: the pool is in one block of {} MiB, resident whole", size >> 20);
+                pieces::Pieces::new(m, size, 0)
+            })?;
             Some(Pool {
-                buffer: super::pages::Ours::new(size as usize)?,
+                base: pieces.base(),
                 counts: super::pages::Ours::new(1 << 16)?,
                 size,
-                state: Mutex::new(PoolState { free: Runs(BTreeMap::from([(0, size)])), used: 0, most: 0, copies: 0, triangles: 0, refused: 0 }),
+                state: Mutex::new(PoolState { pieces, used: 0, most: 0, copies: 0, triangles: 0, refused: 0 }),
             })
         })();
         match &made {
-            Some(_) => tracing::info!("SILICA_METAL_RT_POSITIONS_MB={mb}: each bottom level built has a copy of its triangles' positions in a pool of {mb} MiB"),
+            Some(_) => tracing::info!("SILICA_METAL_RT_POSITIONS_MB={mb}: each bottom level built has a copy of its triangles' positions in a pool of {mb} MiB, in pieces of {} MiB (0: in one)", piece >> 20),
             None => tracing::warn!("SILICA_METAL_RT_POSITIONS_MB={mb}: the pool could not be made; no positions are copied"),
         }
         made
@@ -309,7 +323,7 @@ pub(crate) fn positions_on() -> bool {
 /// The GPU addresses a replacement that declares positions is given at `u254 space1` (the pool)
 /// and `u252 space1` (the ray counters).
 pub(crate) fn positions_views() -> Option<(u64, u64)> {
-    pool().map(|p| (p.buffer.gpu, p.counts.gpu))
+    pool().map(|p| (p.base, p.counts.gpu))
 }
 
 /// The pool on for the tests of this process, `mb` MiB (unless it was made already).
@@ -323,9 +337,9 @@ pub(crate) fn positions_for_test(mb: u64) -> bool {
 #[cfg(test)]
 pub(crate) fn positions_read(at: u64, dwords: usize) -> Vec<u32> {
     let p = pool().expect("the pool");
-    assert!(at + 4 * dwords as u64 <= p.size);
-    // SAFETY: inside the pool (checked); the test reads when the GPU is done.
-    unsafe { std::slice::from_raw_parts(p.buffer.at.add(at as usize).cast::<u32>(), dwords) }.to_vec()
+    let copy = p.state.lock().unwrap_or_else(|e| e.into_inner()).pieces.at(at, 4 * dwords as u64);
+    // SAFETY: inside a piece of the pool (checked); the test reads when the GPU is done.
+    unsafe { std::slice::from_raw_parts(copy.cast::<u32>(), dwords) }.to_vec()
 }
 
 /// A bottom level's copy: its range taken, its header written, and one pass a geometry recorded
@@ -335,9 +349,9 @@ fn write_copy(pool: &Pool, stream: &mut Stream, p: &Placed, unmapped: Handle) ->
     let geometries = p.words.len() as u64;
     let header = 4 * (geometries + 2);
     let len = (header + 36 * p.triangles).next_multiple_of(16);
-    let at = {
+    let taken = {
         let mut s = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(at) = s.free.take(len) else {
+        let Some(taken) = super::metal().and_then(|m| s.pieces.take(m, len)) else {
             s.refused += 1;
             return None;
         };
@@ -345,16 +359,16 @@ fn write_copy(pool: &Pool, stream: &mut Stream, p: &Placed, unmapped: Handle) ->
         s.most = s.most.max(s.used);
         s.copies += 1;
         s.triangles += p.triangles;
-        at
+        taken
     };
-    let range = Arc::new(Range { at, len, triangles: p.triangles, stale: std::sync::atomic::AtomicBool::new(false) });
+    let range = Arc::new(Range { at: taken.offset, len, triangles: p.triangles, stale: std::sync::atomic::AtomicBool::new(false) });
     let mut head = Vec::with_capacity(geometries as usize + 2);
     head.push(geometries as u32);
     let mut first = 0u64;
     for (i, words) in p.words.iter().enumerate() {
         head.push(first as u32);
         if words[7] > 0 {
-            stream.rt_positions((pool.buffer.handle(), at), header, first, p.job.geometries[i].described.vertices, unmapped, words);
+            stream.rt_positions(taken.buffer, header, first, p.job.geometries[i].described.vertices, unmapped, words);
             let base = RT_BOTTOM_HEAD + RT_GEOMETRY * i;
             for &(operand, va, bytes) in p.fixes.iter().filter(|f| (base..base + RT_GEOMETRY).contains(&f.0)) {
                 let operand = RT_POSITIONS_HEAD + operand - base;
@@ -365,7 +379,7 @@ fn write_copy(pool: &Pool, stream: &mut Stream, p: &Placed, unmapped: Handle) ->
     }
     head.push(first as u32);
     // SAFETY: the range's own first bytes in the pool, which no pass writes (they write from `header` on).
-    unsafe { std::ptr::copy_nonoverlapping(head.as_ptr().cast::<u8>(), pool.buffer.at.add(at as usize), 4 * head.len()) };
+    unsafe { std::ptr::copy_nonoverlapping(head.as_ptr().cast::<u8>(), taken.at, 4 * head.len()) };
     Some(range)
 }
 
@@ -406,6 +420,8 @@ pub(crate) struct Built {
     updates: u32,
     /// A bottom level built to allow compaction: where its compacted size is written.
     compacted: Option<Arc<SizeSlot>>,
+    /// A bottom level updated in a row: its index lists, decoded once ([`kept_indices`]).
+    indices: Option<Arc<kept_indices::Kept>>,
 }
 
 /// Where the instance array begins in a top level's own buffer of `capacity` instances
@@ -451,6 +467,8 @@ pub(crate) enum Kept {
     /// A structure the list builds, refits or copies into.
     Building(Arc<Built>),
     Buffer(Arc<Buffer>),
+    /// Index lists its builds read, or its passes write.
+    Indices(Arc<kept_indices::Kept>),
 }
 
 /// The Metal structures by name: the title address the console's structure is built at.
@@ -590,6 +608,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, compact: bool) {
             sizes: from.sizes,
             updates: from.updates,
             compacted: from.compacted.clone(),
+            indices: None,
         })
     };
     if !from.shared {
@@ -644,7 +663,7 @@ fn usage_with(flags: u32, top: bool, fast: u8) -> u64 {
 
 thread_local! {
     /// Stage 3's switches as a test sets them for its own thread (bit 0 refit, 1 copy, 2 compact, 3 force refresh,
-    /// 4 places).
+    /// 4 places, 5 kept index lists).
     static TEST_SWITCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -773,6 +792,7 @@ pub(crate) fn copy_into(m: &Metal, stream: &mut Stream, dest: u64, source: u64, 
         sizes: from.sizes,
         updates: from.updates,
         compacted: None,
+        indices: None,
     });
     map().insert(dest, built.clone());
     count(C_COPIES, 1);
@@ -853,24 +873,35 @@ fn decoded_indices32(triangles: u32) -> u64 {
     (u64::from(triangles) * 12).next_multiple_of(256)
 }
 
-/// The bytes of a call's decoded inputs that `g` takes ([`Decoded`]).
-fn decoded_bytes(g: &Geometry) -> u64 {
+/// The bytes of `g`'s decoded indices, 0 where its build reads the title's.
+fn index_bytes(g: &Geometry) -> u64 {
     let triangles = g.triangles();
     if triangles == 0 {
         return 0;
     }
-    let indices = match g.described.index_format {
+    match g.described.index_format {
         53 => decoded_indices(triangles),
         57 if plain_clamp_on() => decoded_indices(triangles),
         42 if plain_clamp_on() => decoded_indices32(triangles),
         _ => 0,
-    };
-    let positions = match g.described.vertex_format {
+    }
+}
+
+/// The bytes of a call's decoded inputs that `g` takes ([`Decoded`]).
+fn decoded_bytes(g: &Geometry) -> u64 {
+    index_bytes(g) + position_bytes(g)
+}
+
+/// The bytes of `g`'s decoded positions, 0 where its build reads the title's.
+fn position_bytes(g: &Geometry) -> u64 {
+    if g.triangles() == 0 {
+        return 0;
+    }
+    match g.described.vertex_format {
         16 => decoded_positions(g.described.vertices),
         6 if sanitize_float3_on() => decoded_positions(g.described.vertices),
         _ => 0,
-    };
-    indices + positions
+    }
 }
 
 /// The bytes the positions' pass writes for `vertices` vertices, on 256 bytes: 12 a vertex
@@ -880,13 +911,14 @@ fn decoded_positions(vertices: u32) -> u64 {
 }
 
 /// One decode pass of a call: from title memory at `va` (`len` bytes; `source` is where that
-/// is now, resolved again at submission) to `out` bytes into the call's buffer.
+/// is now, resolved again at submission) to `out`, a place in the call's buffer or among the
+/// kept index lists.
 struct Pass {
     pass: RtPass,
     source: (Handle, u64),
     va: u64,
     len: u64,
-    out: u64,
+    out: (Handle, u64),
     count: u32,
     argument: u32,
     most: u32,
@@ -897,9 +929,19 @@ struct Pass {
 /// The list keeps the buffer until it has run ([`Kept`]); it is then released as every layer
 /// buffer is, once no submission may still name it.
 struct Decoded {
-    buffer: Arc<Buffer>,
+    /// `None`: every decoded input of the call is a kept index list.
+    buffer: Option<Arc<Buffer>>,
     at: u64,
     passes: Vec<Pass>,
+}
+
+impl Decoded {
+    /// `len` bytes of the call's buffer.
+    fn take(&mut self, len: u64) -> Option<(Handle, u64)> {
+        let place = (self.buffer.as_ref()?.handle, self.at);
+        self.at += len;
+        Some(place)
+    }
 }
 
 /// `SILICA_METAL_RT_CHECK=1`: what the check found, since the start: geometries read,
@@ -1034,6 +1076,8 @@ fn place(
     zeros: &Buffer,
     transform: Option<(Handle, u64)>,
     mut decoded: Option<&mut Decoded>,
+    // Where the decoded indices are kept, and whether they are there already.
+    kept: Option<((Handle, u64), bool)>,
 ) -> Result<(RtGeometry, Vec<(usize, u64, u64)>), Refusal> {
     let d = &g.described;
     let opaque = u64::from(d.flags & 1 != 0);
@@ -1055,18 +1099,16 @@ fn place(
         if source.offset % 4 != 0 || d.stride % 4 != 0 {
             return Err(Refusal::Alignment);
         }
-        let at = out.at;
-        out.at += decoded_positions(d.vertices);
+        let at = out.take(decoded_positions(d.vertices)).ok_or(Refusal::Quantised)?;
         out.passes.push(Pass { pass: RtPass::Positions, source: (source.handle, source.offset), va: header, len, out: at, count: d.vertices, argument: d.stride as u32, most: 0 });
-        (out.buffer.handle, at, 12, FLOAT3, 12 * u64::from(d.vertices))
-    } else if d.vertex_format == 6 && sanitize_float3_on() && decoded.is_some() {
+        (at.0, at.1, 12, FLOAT3, 12 * u64::from(d.vertices))
+    } else if d.vertex_format == 6 && sanitize_float3_on() && decoded.as_ref().is_some_and(|d| d.buffer.is_some()) {
         let vertices = held(d.vb, g.vertex_len)?;
         if vertices.offset % 4 != 0 || d.stride % 4 != 0 {
             return Err(Refusal::Alignment);
         }
         let out = decoded.as_deref_mut().unwrap();
-        let at = out.at;
-        out.at += decoded_positions(d.vertices);
+        let at = out.take(decoded_positions(d.vertices)).ok_or(Refusal::Quantised)?;
         out.passes.push(Pass {
             pass: RtPass::Float3Positions,
             source: (vertices.handle, vertices.offset),
@@ -1077,7 +1119,7 @@ fn place(
             argument: d.stride as u32,
             most: 0,
         });
-        (out.buffer.handle, at, 12, FLOAT3, 12 * u64::from(d.vertices))
+        (at.0, at.1, 12, FLOAT3, 12 * u64::from(d.vertices))
     } else {
         let format = attribute(d.vertex_format).ok_or(Refusal::VertexFormat)?;
         let vertices = held(d.vb, g.vertex_len)?;
@@ -1095,11 +1137,15 @@ fn place(
             if packed.offset % 4 != 0 {
                 return Err(Refusal::Alignment);
             }
-            let at = out.at;
-            out.at += decoded_indices(triangles);
+            let (at, there) = match kept {
+                Some(k) => k,
+                None => (out.take(decoded_indices(triangles)).ok_or(Refusal::Packed)?, false),
+            };
             // An index names one of the geometry's vertices: the pass keeps no other.
-            out.passes.push(Pass { pass: RtPass::Indices, source: (packed.handle, packed.offset), va: d.ib, len: g.index_len, out: at, count: triangles, argument: u32::from(d.swap), most: d.vertices });
-            (out.buffer.handle, at, 1, 6 * u64::from(triangles))
+            if !there {
+                out.passes.push(Pass { pass: RtPass::Indices, source: (packed.handle, packed.offset), va: d.ib, len: g.index_len, out: at, count: triangles, argument: u32::from(d.swap), most: d.vertices });
+            }
+            (at.0, at.1, 1, 6 * u64::from(triangles))
         }
         f => {
             let size = if f == 57 { 2 } else { 4 };
@@ -1110,24 +1156,28 @@ fn place(
             if plain_clamp_on()
                 && let Some(out) = decoded.as_deref_mut()
             {
-                let at = out.at;
                 let (pass, need, index_bytes) = if f == 57 {
                     (RtPass::PlainIndices16, decoded_indices(triangles), 6 * u64::from(triangles))
                 } else {
                     (RtPass::PlainIndices32, decoded_indices32(triangles), 12 * u64::from(triangles))
                 };
-                out.at += need;
-                out.passes.push(Pass {
-                    pass,
-                    source: (indices.handle, indices.offset),
-                    va: d.ib,
-                    len: g.index_len,
-                    out: at,
-                    count: triangles,
-                    argument: 0,
-                    most: d.vertices,
-                });
-                (out.buffer.handle, at, size / 2, index_bytes)
+                let (at, there) = match kept {
+                    Some(k) => k,
+                    None => (out.take(need).ok_or(Refusal::Packed)?, false),
+                };
+                if !there {
+                    out.passes.push(Pass {
+                        pass,
+                        source: (indices.handle, indices.offset),
+                        va: d.ib,
+                        len: g.index_len,
+                        out: at,
+                        count: triangles,
+                        argument: 0,
+                        most: d.vertices,
+                    });
+                }
+                (at.0, at.1, size / 2, index_bytes)
             } else {
                 fixes.push((4, d.ib, g.index_len));
                 (indices.handle, indices.offset, size / 2, g.index_len)
@@ -1357,6 +1407,8 @@ struct Placed {
     triangles: u64,
     /// A top level's places (`SILICA_METAL_RT_TOP_PLACES`).
     plan: Option<places::Plan>,
+    /// A bottom level's kept index lists, for its record.
+    indices: Option<Arc<kept_indices::Kept>>,
 }
 
 impl Placed {
@@ -1421,30 +1473,37 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
     // the call. Without
     // one, the structures that need it get none.
-    let decoded_len: u64 = jobs.iter().flat_map(|j| &j.geometries).map(decoded_bytes).sum();
-    let mut jobs = jobs;
+    let mut jobs: Vec<(Job, kept_indices::Plan)> = jobs
+        .into_iter()
+        .map(|j| {
+            let plan = if rehydrate { Default::default() } else { kept_indices::plan(&j, structure(j.dest).as_deref()) };
+            (j, plan)
+        })
+        .collect();
+    let needs = |(j, plan): &(Job, kept_indices::Plan)| -> u64 {
+        j.geometries.iter().map(|g| if plan.lists.is_some() { position_bytes(g) } else { decoded_bytes(g) }).sum()
+    };
+    let decoded_len: u64 = jobs.iter().map(needs).sum();
     let mut decoded = if decoded_len > 0 {
-        match Buffer::new(m, decoded_len as usize) {
-            Some(buffer) => Some(Decoded { buffer, at: 0, passes: Vec::new() }),
-            None => {
-                jobs.retain(|j| {
-                    let needs = j.geometries.iter().any(|g| decoded_bytes(g) > 0);
-                    if needs {
-                        count(C_NO_MEMORY, 1);
-                        ended(j.dest);
-                    }
-                    !needs
-                });
-                None
-            }
+        let buffer = Buffer::new(m, decoded_len as usize);
+        if buffer.is_none() {
+            jobs.retain(|j| {
+                let needs = needs(j) > 0;
+                if needs {
+                    count(C_NO_MEMORY, 1);
+                    ended(j.0.dest);
+                }
+                !needs
+            });
         }
+        Some(Decoded { buffer, at: 0, passes: Vec::new() })
     } else {
-        None
+        jobs.iter().any(|j| j.1.lists.is_some()).then(|| Decoded { buffer: None, at: 0, passes: Vec::new() })
     };
     let mut matrix = 0usize;
     let mut placed = Vec::with_capacity(jobs.len());
-    for job in jobs {
-        let mut p = Placed { job, words: Vec::new(), fixes: Vec::new(), triangles: 0, plan: None };
+    for (job, indices) in jobs {
+        let mut p = Placed { job, words: Vec::new(), fixes: Vec::new(), triangles: 0, plan: None, indices: None };
         let mut refused = None;
         let passes = decoded.as_ref().map_or(0, |d| d.passes.len());
         for (i, g) in p.job.geometries.iter().enumerate() {
@@ -1467,7 +1526,8 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             if crate::mac_switches::metal_rt_check() {
                 check(p.job.dest, i, g);
             }
-            match place(g, &stand.vertices, transform, decoded.as_mut()) {
+            let home = indices.lists.as_ref().and_then(|k| k.place(i)).map(|at| (at, !indices.decode));
+            match place(g, &stand.vertices, transform, decoded.as_mut(), home) {
                 Ok((words, fixes)) => {
                     p.triangles += words[7];
                     p.words.push(words);
@@ -1489,7 +1549,13 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                     d.passes.truncate(passes);
                 }
             }
-            None => placed.push(p),
+            None => {
+                if let Some(k) = indices.lists {
+                    kept.push(Kept::Indices(k));
+                }
+                p.indices = indices.carried;
+                placed.push(p);
+            }
         }
     }
     if places_on() {
@@ -1538,7 +1604,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
     if let Some(mut d) = decoded {
         d.passes.sort_by_key(|p| p.pass as u8);
         for p in &d.passes {
-            stream.rt_decode(p.pass, p.source, (d.buffer.handle, p.out), p.count, p.argument, p.most, unmapped);
+            stream.rt_decode(p.pass, p.source, p.out, p.count, p.argument, p.most, unmapped);
             stream.fix_place(1, 2, p.va, p.len);
             match p.pass {
                 RtPass::Indices | RtPass::PlainIndices16 | RtPass::PlainIndices32 => count(C_DECODED, 1),
@@ -1549,7 +1615,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 RtPass::Float3Positions => {}
             }
         }
-        kept.push(Kept::Buffer(d.buffer));
+        kept.extend(d.buffer.map(Kept::Buffer));
     }
     // The copies of the bottom levels' positions, after the decode passes whose output they read.
     let pool = pool();
@@ -1570,7 +1636,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
     let mut pending_side_copies: Vec<((Handle, u64), (Handle, u64), u64)> = Vec::new();
     for (p, copy) in placed.into_iter().zip(copies) {
         let n = p.records();
-        let Placed { job, words, fixes, triangles, plan } = p;
+        let Placed { job, words, fixes, triangles, plan, indices } = p;
         if size_dests.contains(&job.dest) {
             for (handle, slot) in pending_sizes.drain(..) {
                 stream.rt_size(handle, slot);
@@ -1595,6 +1661,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 sizes: [0; 3],
                 updates: 0,
                 compacted: None,
+                indices: None,
             });
             map().insert(job.dest, built);
             continue;
@@ -1616,6 +1683,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         let previous = standing.as_ref().map_or(0, |s| s.updates);
         let refresh = eligible && refresh_due(job.dest, previous, refresh_interval());
         let refit = eligible && !refresh;
+        let indices = indices.filter(|_| eligible);
         let updates = if eligible { previous.wrapping_add(1) } else { 0 };
         if job.flags & 0x20 != 0 {
             if refit {
@@ -1678,7 +1746,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 object, top: true, empty: false, shared: false, usage: desc.usage,
                 data: Some(data), holds, members: n, positions: None, ranges, side,
                 shape: Vec::new(), sizes: [desc.size, desc.scratch, desc.refit_scratch],
-                updates: 0, compacted: None,
+                updates: 0, compacted: None, indices: None,
             });
             if let Some(view) = view {
                 stream.rt_view(built.object.handle, None, VIEW_SIZE, view);
@@ -1704,7 +1772,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             let compacted = compacted.or_else(|| standing_slot.clone().filter(|_| refit));
             count(C_BOTTOMS, 1);
             count(C_TRIANGLES, triangles);
-            Arc::new(Built { object, top: false, empty: false, shared: false, usage: desc.usage, data: None, holds: Vec::new(), members: triangles, positions: copy, ranges: Vec::new(), side: None, shape, sizes: [desc.size, desc.scratch, desc.refit_scratch], updates, compacted })
+            Arc::new(Built { object, top: false, empty: false, shared: false, usage: desc.usage, data: None, holds: Vec::new(), members: triangles, positions: copy, ranges: Vec::new(), side: None, shape, sizes: [desc.size, desc.scratch, desc.refit_scratch], updates, compacted, indices })
         };
         if rehydrate {
             count(C_REHYDRATES, 1);
@@ -1993,8 +2061,10 @@ pub(crate) fn handed_over(kept: &[Kept]) {
     }
     AHEAD[0].fetch_add(1, Ordering::Relaxed);
     for k in kept {
-        if let Kept::Building(b) = k {
-            b.object.submitted.store(true, Ordering::Relaxed);
+        match k {
+            Kept::Building(b) => b.object.submitted.store(true, Ordering::Relaxed),
+            Kept::Indices(i) => i.handed_over(),
+            _ => {}
         }
     }
     for k in kept {
@@ -2234,8 +2304,9 @@ pub(crate) fn tick() {
     if let Some(p) = pool() {
         let s = p.state.lock().unwrap_or_else(|e| e.into_inner());
         tracing::info!(
-            "metal rt: positions' pool: {} copies of {} triangles in {:.1} MiB of {} (the most {:.1}); {} copies refused for room",
-            s.copies, s.triangles, s.used as f64 / f64::from(1u32 << 20), p.size >> 20, s.most as f64 / f64::from(1u32 << 20), s.refused
+            "metal rt: positions' pool: {} copies of {} triangles in {:.1} MiB of {} (the most {:.1}); {} copies refused for room; {} pieces with {} MiB resident, made resident {} times, given back {}",
+            s.copies, s.triangles, s.used as f64 / f64::from(1u32 << 20), p.size >> 20, s.most as f64 / f64::from(1u32 << 20), s.refused,
+            s.pieces.resident().0, s.pieces.resident().1 >> 20, s.pieces.made, s.pieces.gone
         );
         let w: [u64; 6] = std::array::from_fn(|i| WITHOUT[i].load(Ordering::Relaxed));
         tracing::info!(
@@ -2273,6 +2344,7 @@ pub(crate) fn tick() {
         let [refitted, anew] = [0, 1].map(|k: usize| PLACED_TOPS[k].swap(0, Ordering::Relaxed));
         tracing::info!("metal rt: top levels with places: {refitted} refitted, {anew} built anew (SILICA_METAL_RT_TOP_PLACES)");
     }
+    kept_indices::tell();
 }
 
 /// Bytes of the Metal structures alive, how many there are, and the bytes of their buffers.

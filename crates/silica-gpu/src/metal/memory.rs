@@ -77,7 +77,7 @@ impl Wrap {
 }
 
 /// mac: `SILICA_METAL_LAZY_RESIDENCY=1` (off unless set): a commit of the
-/// title's of [`LAZY_MIN`] bytes or more is wrapped as steps of [`LAZY_STEP`]
+/// title's of [`LAZY_MIN`] bytes or more is wrapped as steps of [`lazy_step`]
 /// bytes, each a buffer of its own that is not resident until something
 /// hands it to GPU work: a lookup here ([`Wrap::used`]) or a page of it
 /// named in the page tables (`super::pages`), the only ways a shader
@@ -99,6 +99,22 @@ static LAZY_SECTIONS: RwLock<BTreeMap<Handle, (usize, bool)>> = RwLock::new(BTre
 /// residency: a view of it is wrapped as not resident ([`wrap_slice`]).
 pub(crate) fn section_lazy(handle: Handle, len: usize) {
     LAZY_SECTIONS.write().unwrap_or_else(|e| e.into_inner()).insert(handle, (len, false));
+}
+
+/// The title's allocations made as many such sections: each one's bytes and its sections' buffers, for the log.
+static LAZY_GROUPS: Mutex<Vec<(usize, Vec<Handle>)>> = Mutex::new(Vec::new());
+
+/// The title asked for `len` bytes at once and got these sections.
+pub(crate) fn lazy_group(len: usize, sections: Vec<Handle>) {
+    LAZY_GROUPS.lock().unwrap_or_else(|e| e.into_inner()).push((len, sections));
+}
+
+/// For the alias pool's line: `<MiB>: <sections in use> of <sections>` for each such allocation.
+pub(crate) fn lazy_groups() -> String {
+    let groups = LAZY_GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+    let sections = LAZY_SECTIONS.read().unwrap_or_else(|e| e.into_inner());
+    let used = |handles: &[Handle]| handles.iter().filter(|h| sections.get(h).is_some_and(|s| s.1)).count();
+    groups.iter().map(|(len, handles)| format!("{} MiB: {} of {}", len >> 20, used(handles), handles.len())).collect::<Vec<_>>().join("; ")
 }
 
 /// The section whose buffer is `handle` is gone.
@@ -212,8 +228,37 @@ pub(crate) fn lazy_sections() -> [u64; 4] {
     n
 }
 
-const LAZY_STEP: usize = 32 << 20;
 const LAZY_MIN: usize = 64 << 20;
+
+/// The bytes of such a step (`SILICA_METAL_LAZY_STEP_MB`: a power of two from 1 to 32, 32 unless set). A step is wired
+/// whole from its first use on, with the pages of it the title never wrote: driving, 44 steps of 32 MiB (1.4 GiB) stood
+/// wired, most of them of the write-combined heap, of which the title writes a quarter.
+fn lazy_step() -> usize {
+    static STEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *STEP.get_or_init(|| {
+        let step = lazy_step_asked(std::env::var("SILICA_METAL_LAZY_STEP_MB").ok().as_deref());
+        if step != 32 << 20 {
+            tracing::info!("SILICA_METAL_LAZY_STEP_MB={}: large commits of the title's are wrapped in steps of that size", step >> 20);
+        }
+        step
+    })
+}
+
+fn lazy_step_asked(value: Option<&str>) -> usize {
+    match value.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(mb) if mb.is_power_of_two() && mb <= 32 => mb << 20,
+        _ => 32 << 20,
+    }
+}
+
+/// `[at, at + len)` cut where an address is a multiple of `step`: `(start, bytes)`.
+fn steps_of(at: usize, len: usize, step: usize) -> impl Iterator<Item = (usize, usize)> {
+    let end = at + len;
+    std::iter::successors(Some(at), move |from| Some((from / step + 1) * step))
+        .take_while(move |&from| from < end)
+        .map(move |from| (from, ((from / step + 1) * step).min(end) - from))
+}
+
 /// Steps wrapped without residency (count), those made resident since
 /// (count, bytes), and the bytes of all steps.
 static LAZY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -728,6 +773,19 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
             return None;
         }
         let end_need = va.checked_add(len.max(1))?;
+        // `active`: the caller holds `BUILDING` for reading.
+        if let Some(h) = super::places::held(va, end_need) {
+            let d = va - h.start;
+            return Some(Place {
+                handle: h.handle,
+                offset: h.base_offset + d,
+                wrap_offset: d,
+                gpu: h.base_gpu + d,
+                left: (h.end - va) as usize,
+                id: h.id,
+                wrap_id: h.wrap_id,
+            });
+        }
         for e in &c.entries {
             if e.end != 0 && va >= e.start && end_need <= e.end {
                 let d = va - e.start;
@@ -777,6 +835,8 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
                 if c.active > 0 {
                     let start = va - p.wrap_offset;
                     let end = va.saturating_add(p.left as u64);
+                    let (base_offset, base_gpu) = (p.offset - p.wrap_offset, p.gpu - p.wrap_offset);
+                    super::places::keep_held(va, &super::places::Held { start, end, base_offset, base_gpu, handle: p.handle, id: p.id, wrap_id: p.wrap_id });
                     let idx = c.next;
                     c.entries[idx] = CachedWrap {
                         start,
@@ -1056,13 +1116,18 @@ pub(crate) fn wrap(at: usize, len: usize) {
     // mac: a large commit of the title's as steps that are resident once
     // used (`lazy_residency`).
     if who == 0 && len >= LAZY_MIN && lazy_residency() {
-        SPLIT.lock().unwrap_or_else(|e| e.into_inner()).insert(at, len);
-        for from in (at..at + len).step_by(LAZY_STEP) {
-            wrap_range(m, from, (at + len - from).min(LAZY_STEP), who, true);
-        }
+        wrap_in_steps(m, at, len, who, lazy_step());
         return;
     }
     wrap_range(m, at, len, who, false);
+}
+
+/// A large commit, `len` bytes at `at`, as buffers of their own of `step` bytes that wait for their first use.
+fn wrap_in_steps(m: &super::Metal, at: usize, len: usize, who: usize, step: usize) {
+    SPLIT.lock().unwrap_or_else(|e| e.into_inner()).insert(at, len);
+    for (from, bytes) in steps_of(at, len, step) {
+        wrap_range(m, from, bytes, who, true);
+    }
 }
 
 /// mac (`SILICA_PAGER_ARENA`, `crate::pager`): a step of the pager's arena,
@@ -1918,6 +1983,67 @@ pub(crate) fn zero_scan(frame: u64) {
     });
 }
 
+/// `SILICA_METAL_LARGE_MB=<n>` (diagnostics): from how many bytes on a section of the title's physical memory is named.
+pub(crate) fn large_from() -> Option<usize> {
+    static FROM: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *FROM.get_or_init(|| std::env::var("SILICA_METAL_LARGE_MB").ok()?.trim().parse::<usize>().ok().filter(|&mb| mb > 0).map(|mb| mb << 20))
+}
+
+/// `SILICA_METAL_LARGE_MB`: twice in a run, a minute or so apart, what each large section holds: how much of it is
+/// mapped, how much of that a lookup has handed to GPU work, how much was ever written (16 KiB pages that are not all
+/// zero, by 16 MiB), and at the second look how much has changed since the first.
+pub(crate) fn large_scan(frame: u64) {
+    static LOOKS: AtomicU64 = AtomicU64::new(0);
+    static SUMS: Mutex<BTreeMap<usize, Vec<u64>>> = Mutex::new(BTreeMap::new());
+    const AT: [u64; 2] = [2800, 4300];
+    const HOST_PAGE: usize = 16 << 10;
+    if large_from().is_none() {
+        return;
+    }
+    let look = LOOKS.load(Ordering::Relaxed);
+    if AT.get(look as usize).is_none_or(|&at| frame < at) {
+        return;
+    }
+    LOOKS.store(look + 1, Ordering::Relaxed);
+    let _ = std::thread::Builder::new().name("silica large scan".into()).spawn(move || {
+        for (handle, at, len) in crate::alias::metal_physical_large() {
+            let (mut mapped, mut touched) = (0usize, 0usize);
+            for w in WRAPS.read().unwrap_or_else(|e| e.into_inner()).values().filter(|w| !w.owned && w.handle == handle) {
+                mapped += w.len;
+                touched += if w.touched.load(Ordering::Relaxed) { w.len } else { 0 };
+            }
+            let mut page = vec![0u8; HOST_PAGE];
+            let sums: Vec<u64> = (0..len)
+                .step_by(HOST_PAGE)
+                .map(|offset| if crate::host::read_into((at + offset) as *const u8, &mut page) { page_sum(&page) } else { 0 })
+                .collect();
+            let mib = |pages: usize| pages * HOST_PAGE >> 20;
+            let written: Vec<String> = sums.chunks((16 << 20) / HOST_PAGE).map(|c| mib(c.iter().filter(|&&s| s != 0).count()).to_string()).collect();
+            let mut before = SUMS.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = before.get(&at).map(|b| mib(b.iter().zip(&sums).filter(|(a, b)| a != b).count()));
+            tracing::info!(
+                frame,
+                at = format_args!("{at:#x}"),
+                mib = len >> 20,
+                mapped_mib = mapped >> 20,
+                handed_to_gpu_mib = touched >> 20,
+                written_mib = mib(sums.iter().filter(|&&s| s != 0).count()),
+                changed_mib = ?changed,
+                written_by_16_mib = written.join(" "),
+                "metal large section"
+            );
+            before.insert(at, sums);
+        }
+    });
+}
+
+/// 0 for a page that is all zero, else a sum of its words that is not 0 and tells most changes.
+fn page_sum(page: &[u8]) -> u64 {
+    let words = page.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap_or_default()));
+    let (any, sum) = words.fold((0, 0u64), |(any, sum), w| (any | w, (sum.rotate_left(5) ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+    if any == 0 { 0 } else { sum.max(1) }
+}
+
 pub(crate) fn counts() -> (u64, usize, u64, u64, u64) {
     let wraps = WRAPS.read().unwrap_or_else(|e| e.into_inner()).len();
     (
@@ -1932,6 +2058,29 @@ pub(crate) fn counts() -> (u64, usize, u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_allocation_counts_its_sections_in_use() {
+        let handles: Vec<Handle> = (0..4).map(|k| 0xFFFF_0000_0000 + k).collect();
+        for &h in &handles[..3] {
+            section_lazy(h, 1 << 20);
+        }
+        LAZY_SECTIONS.write().unwrap().get_mut(&handles[1]).unwrap().1 = true;
+        lazy_group(777 << 20, handles.clone());
+        assert!(lazy_groups().contains("777 MiB: 1 of 4"));
+        handles.iter().for_each(|&h| section_gone(h));
+        assert!(lazy_groups().contains("777 MiB: 0 of 4"));
+    }
+
+    #[test]
+    fn a_page_sum_is_zero_only_for_zeros_and_tells_a_change() {
+        let mut page = vec![0u8; 16 << 10];
+        assert_eq!(page_sum(&page), 0);
+        page[9000] = 1;
+        let one = page_sum(&page);
+        page[9000] = 2;
+        assert!(one != 0 && page_sum(&page) != 0 && page_sum(&page) != one);
+    }
 
     fn map(wraps: &[(usize, usize, u64)]) -> BTreeMap<usize, Wrap> {
         wraps
@@ -1956,6 +2105,75 @@ mod tests {
     }
 
     /// The views of one unmap are joined into runs.
+    #[test]
+    fn a_large_commit_is_cut_at_multiples_of_the_step() {
+        const M: usize = 1 << 20;
+        let cut = |at, len, step| steps_of(at, len, step).collect::<Vec<_>>();
+        assert_eq!(cut(8 * M, 8 * M, 4 * M), [(8 * M, 4 * M), (12 * M, 4 * M)]);
+        // One that begins and ends inside a step.
+        assert_eq!(cut(6 * M, 7 * M, 4 * M), [(6 * M, 2 * M), (8 * M, 4 * M), (12 * M, M)]);
+        assert_eq!(cut(5 * M, M, 4 * M), [(5 * M, M)]);
+        assert_eq!(cut(5 * M, 0, 4 * M), []);
+        for (value, mb) in [(None, 32), (Some("4"), 4), (Some(" 1 "), 1), (Some("32"), 32), (Some("0"), 32), (Some("3"), 32), (Some("64"), 32), (Some("x"), 32)] {
+            assert_eq!(lazy_step_asked(value), mb * M, "{value:?}");
+        }
+    }
+
+    /// The GPU reads a range over the edges of small steps whole, by a length and as a root view that has none, only the
+    /// steps it was handed leave their wait, and a release that names the start alone takes all of them.
+    #[test]
+    fn the_gpu_reads_over_the_edges_of_small_steps() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const M: usize = 1 << 20;
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED the_gpu_reads_over_the_edges_of_small_steps: no Metal bridge");
+            return;
+        };
+        // SAFETY: fresh memory of the test's own, released at its end.
+        let fresh = |len| unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        let (all, out) = (fresh(136 * M), fresh(16 * M));
+        assert!(all != 0 && out != 0);
+        // From the middle of a step.
+        let at = all.next_multiple_of(32 * M) + 2 * M;
+        let words = |at: usize, len: usize| unsafe { std::slice::from_raw_parts_mut(at as *mut u32, len / 4) };
+        let value = |i: usize| (i as u32).wrapping_mul(0x9e37_79b9) ^ 0x51;
+        words(at, 96 * M).iter_mut().enumerate().for_each(|(i, w)| *w = value(i));
+        wrap(out, 16 * M);
+        wrap_in_steps(m, at, 96 * M, 0, 4 * M);
+        let starts: Vec<usize> = steps_of(at, 96 * M, 4 * M).map(|(from, _)| from).collect();
+        let used = || starts.iter().filter(|&&s| !step_waits(s)).map(|s| (s - at) / M).collect::<Vec<_>>();
+        assert_eq!((starts.len(), used()), (25, vec![]));
+        let copied = |from: Place, skip: usize, len: usize| {
+            let to = translate(out as u64, len as u64).expect("wrapped");
+            words(out, len).fill(0);
+            let mut s = crate::metal::Stream::default();
+            s.copy((from.handle, from.offset), (to.handle, to.offset), len as u64);
+            let serial = m.submit(&mut s).expect("submitted");
+            assert!(m.wait(serial, std::time::Duration::from_secs(10)) >= serial);
+            words(out, len).iter().enumerate().all(|(i, &w)| w == value(i + skip / 4))
+        };
+        // A small one inside a step: that step alone.
+        let place = translate((at + 41 * M) as u64, 64).expect("wrapped");
+        assert!(copied(place, 41 * M, 64));
+        assert_eq!(used(), [38]);
+        // 9 MiB from 1 MiB before an edge: three steps.
+        let place = translate((at + 9 * M) as u64, 9 * M as u64).expect("wrapped");
+        assert!(place.left >= 9 * M && copied(place, 9 * M, 9 * M));
+        assert_eq!(used(), [6, 10, 14, 38]);
+        // A view with no length from just before an edge reads on.
+        let place = translate_root_view((at + 66 * M - 4096) as u64).expect("wrapped");
+        assert!(place.left >= 8 * M && copied(place, 66 * M - 4096, 8 * M));
+        assert_eq!(m.errors(), 0);
+        unwrap(at, 0);
+        assert!(starts.iter().all(|&s| translate(s as u64, 1).is_none()), "all of them went");
+        unwrap(out, 0);
+        // SAFETY: the test's own, no longer used.
+        unsafe {
+            VirtualFree(all as *mut _, 0, MEM_RELEASE);
+            VirtualFree(out as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
     #[test]
     fn ranges_that_touch_or_overlap_are_joined() {
         let out = coalesce_ranges(&[

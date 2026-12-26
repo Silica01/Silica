@@ -122,7 +122,7 @@ typedef uint64_t u64;
 static void mtl4_slow_note(const char *where, u64 commit_ns, double ks, double ke, double gs, double ge);
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 35
+#define ABI 36
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -424,7 +424,7 @@ static void save_archive_now(void)
     u64 dirty = atomic_exchange(&archive_dirty_count, 0);
     if (!dirty) return;
     if (archive_split_on()) {
-        char said[1024]; int n = 0; said[0] = 0;
+        char said[4096]; int n = 0; said[0] = 0;
         int all_ok = 1;
         for (int k = 0; k < 4; k++) {
             if (!kind_archives[k] || !kind_paths[k]) continue;
@@ -1034,6 +1034,7 @@ static void make_resident(id<MTLAllocation> allocation)
     res_kick();
 }
 
+#include "large-blocks.h"
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion`, `errors` and `gpu_ns` come back: the addresses of
 // the words this library writes (its status page).
@@ -1060,6 +1061,7 @@ static NTSTATUS init(void *p)
         }
         if (!device) {
             device = MTLCreateSystemDefaultDevice();
+            large_blocks_begin(device);
             // Metal's compiler service runs only a few compilations at once
             // unless asked (from the mtl4 fork / larp-macos).
             // SILICA_METAL_COMPILE_FEW=1 leaves it.
@@ -3145,8 +3147,11 @@ static int mtl4_cmd_active(void);
 static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb);
 static void mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
 
+#include "hitch-memory.h"
+#include "frame-times.h"
 static NTSTATUS present(void *p)
 {
+    hitch_memory_present();
     if (tl_on()) { os_unfair_lock_lock(&tl_lock); double nowt = tl_now();
         if (tl_phead && nowt - tl_pres[(tl_phead - 1) % 32] > 0.045 && nowt - tl_slow_at > 6.0 && nowt - tl_last_dump > 2.0) { tl_slow = 1; tl_slow_at = nowt; }
         tl_pres[tl_phead++ % 32] = nowt; os_unfair_lock_unlock(&tl_lock); }
@@ -3167,6 +3172,7 @@ static NTSTATUS present(void *p)
         id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
+        ft_span("drawable", asked, asked + a->waited_ns);
         if (!drawable) {
             drawable_interp = nil;
             a->cpu_ns = now_ns() - start;
@@ -6089,7 +6095,18 @@ static NSString *mfx_key_path(void)
 static void premake_temporal_scaler(void)
 {
     const char *e = getenv("SILICA_METALFX_PREMAKE");
+#ifdef SILICA_HAVE_FSR4
+    // SILICA_FSR4_PREPARE (on unless 0): the same for FSR 4, from the frame the last run left in fsr4-frame.key.
+    // Its first frame compiled kernels from source inside the world's first submission (about 95 and 175 ms sampled, 24 Dec).
+    if (fsr4_requested() && archive_path) {
+        NSString *kind = [[archive_path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"fsr4-frame.key"];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ silica_fsr4_prepare(device, kind); });
+    }
+#endif
     if (e && strcmp(e, "0") == 0) return;
+    // The Metal 4 command path makes a scaler of its own kind ahead (mtl4_premake_temporal), or upscales by FSR 4.
+    const char *m4 = getenv("SILICA_METAL4_CMD"), *fx4 = getenv("SILICA_MTL4_FX");
+    if (m4 && strcmp(m4, "1") == 0 && !(fx4 && strcmp(fx4, "0") == 0)) return;
     NSString *path = mfx_key_path();
     NSData *d = path ? [NSData dataWithContentsOfFile:path] : nil;
     if (d.length != sizeof mfx_pre_k) return;
@@ -7251,7 +7268,9 @@ struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz; u64 pipe; ui
                 // What was encoded untimed since the encoder ahead: buffer copies, fills, texture copies (uploads, downloads), and the buffers' bytes.
                 uint32_t pre_copies, pre_fills, pre_tex; u64 pre_bytes;
                 // A render pass's first eight render pipelines, in the order bound (`nrp` counts every bind of another).
-                u64 rp[8]; uint32_t nrp; };
+                u64 rp[8]; uint32_t nrp;
+                // pieces.h: `how` it was timed (1 an encoder, 2 between barriers, 3 a program), and whether an encoder starts here.
+                uint8_t how, head; };
 static int gt_enabled(void)
 {
     static int on = -1;
@@ -10778,6 +10797,36 @@ static NTSTATUS vm_detach(void *p)
     return 0;
 }
 
+// 29: the memory of a buffer wrapped by call 4 while nothing uses it; the buffer and its GPU address stay. `what` 0: it
+// leaves the residency set. 1: its pages go back to macOS, which takes them when it needs some, without compressing
+// them; sent some seconds after 0, as pages still wired are passed over. madvise also passes over a page only the GPU
+// has touched, which this process's page table does not know: each page in memory is read once first. 2: the pages are
+// taken again, before call 17 makes the buffer resident.
+struct rest_args { u64 handle, at, len, what, ok; };
+static NTSTATUS rest(void *p)
+{
+    struct rest_args *a = p;
+    @autoreleasepool {
+        char *at = (char *)(uintptr_t)a->at;
+        if (a->what == 0) {
+            unresident((id<MTLAllocation>)OBJ(a->handle));
+            res_kick();
+            a->ok = 1;
+        } else if (a->what == 1) {
+            size_t page = (size_t)getpagesize(), pages = (size_t)a->len / page;
+            char *in = malloc(pages);
+            if (in && mincore(at, (size_t)a->len, in) == 0)
+                for (size_t k = 0; k < pages; k++)
+                    if (in[k] & MINCORE_INCORE) (void)*(volatile char *)(at + k * page);
+            free(in);
+            a->ok = madvise(at, (size_t)a->len, MADV_FREE_REUSABLE) == 0;
+        } else {
+            a->ok = madvise(at, (size_t)a->len, MADV_FREE_REUSE) == 0;
+        }
+    }
+    return 0;
+}
+
 // 28: whether `[at, at + len)` can be written, as the kernel has it, asked without Wine's process-wide memory lock
 // (VirtualQuery holds it while it walks to the end of the region). `answer` 1: every page is mapped and writable;
 // 0: some page is not; 2: mapped by something else than Wine (`tag`, a VM_MEMORY_* of a framework or malloc), so
@@ -10841,7 +10890,7 @@ static NTSTATUS host_memory(void *p)
 
 // The native host's side of the entries (SILICA_METAL_HOST=1): each entry's
 // argument struct, copied to the host's call page and back.
-#define ENTRIES 29
+#define ENTRIES 30
 static const u64 entry_arg_bytes[ENTRIES] = {
     sizeof(struct init_args), 0, sizeof(struct layer_args), sizeof(struct present_args), sizeof(struct wrap_args),
     sizeof(struct release_args), sizeof(struct pipeline_args), sizeof(struct submit_args), sizeof(struct wait_args),
@@ -10851,7 +10900,7 @@ static const u64 entry_arg_bytes[ENTRIES] = {
     sizeof(struct panel_args), sizeof(struct thread_qos_args), sizeof(struct memory_args), sizeof(struct placed_args),
     sizeof(struct structure_args), sizeof(struct poll_mouse_args), sizeof(struct vm_remap_args),
     sizeof(struct vm_detach_args), sizeof(struct host_memory_args), sizeof(struct wm_dualsense),
-    sizeof(struct memory_writable_args)};
+    sizeof(struct memory_writable_args), sizeof(struct rest_args)};
 
 // Runs `entry` in the host on a copy of its arguments and copies them back.
 // `in` (moved) is a memory entry the host maps for the call, `in_size` bytes,
@@ -11388,6 +11437,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     wm_dualsense_call,
 #endif
     memory_writable,
+    rest,
 };
 _Static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ENTRIES, "one name per entry");
 

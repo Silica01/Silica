@@ -48,6 +48,51 @@ static int mtl4_fx_enabled(void)
     return on && mtl4_fx_is_ready;
 }
 
+// SILICA_METALFX_PREMAKE on the Metal 4 path: the last run's temporal scaler made again at the start, on a thread of
+// its own, from the same metalfx-temporal.key. Not while FSR 4 upscales: it takes no scaler here.
+static __strong id mfx4_pre;
+static struct mfx_temporal_key mfx4_pre_k;
+static _Atomic int mfx4_pre_state; // 0 none, 1 being made, 2 made (or failed: mfx4_pre nil)
+
+static void mtl4_premake_temporal(void) API_AVAILABLE(macos(26.0))
+{
+    const char *e = getenv("SILICA_METALFX_PREMAKE");
+    if (e && !strcmp(e, "0")) return;
+#ifdef SILICA_HAVE_FSR4
+    if (fsr4_requested()) return;
+#endif
+    if (![MTLFXTemporalScalerDescriptor supportsMetal4FX:device]) return;
+    NSString *path = mfx_key_path();
+    NSData *d = path ? [NSData dataWithContentsOfFile:path] : nil;
+    if (d.length != sizeof mfx4_pre_k) return;
+    memcpy(&mfx4_pre_k, d.bytes, sizeof mfx4_pre_k);
+    atomic_store(&mfx4_pre_state, 1);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        u64 t = now_ns();
+        @autoreleasepool {
+            mfx4_pre = [temporal_descriptor(&mfx4_pre_k) newTemporalScalerWithDevice:device
+                                                                            compiler:(id<MTL4Compiler>)mtl4_fx_compiler];
+        }
+        int made = mfx4_pre != nil;
+        atomic_store(&mfx4_pre_state, 2);
+        fprintf(stderr, "silica_metal: MetalFX 4 temporal scaler made ahead %lux%lu -> %lux%lu in %.0f ms (SILICA_METALFX_PREMAKE)%s\n",
+                (unsigned long)mfx4_pre_k.in_w, (unsigned long)mfx4_pre_k.in_h,
+                (unsigned long)mfx4_pre_k.out_w, (unsigned long)mfx4_pre_k.out_h, (now_ns() - t) / 1e6, made ? "" : ": failed");
+    });
+}
+
+// The scaler made ahead if it is for `want` (waited for, at most 3 s, while still being made), else nil.
+static id mtl4_take_premade(const struct mfx_temporal_key *want)
+{
+    if (!atomic_load(&mfx4_pre_state) || memcmp(&mfx4_pre_k, want, sizeof *want) != 0) return nil;
+    for (int i = 0; i < 3000 && atomic_load(&mfx4_pre_state) == 1; i++) usleep(1000);
+    if (atomic_load(&mfx4_pre_state) != 2) return nil;
+    id got = mfx4_pre;
+    mfx4_pre = nil;
+    atomic_store(&mfx4_pre_state, 0);
+    return got;
+}
+
 static void mtl4_fx_init(void)
 {
     if (!device) return;
@@ -64,6 +109,7 @@ static void mtl4_fx_init(void)
         }
         mtl4_fx_compiler = comp;
         mtl4_fx_is_ready = 1;
+        mtl4_premake_temporal();
     }
 }
 
@@ -81,8 +127,15 @@ static id mtl4_get_temporal_scaler(
         [*cb_retain addObject:mfx4_temporal];
         mfx4_temporal = nil;
     }
-    MTLFXTemporalScalerDescriptor *md = temporal_descriptor(&want);
-    id<MTL4FXTemporalScaler> s4 = [md newTemporalScalerWithDevice:device compiler:(id<MTL4Compiler>)mtl4_fx_compiler];
+    id<MTL4FXTemporalScaler> s4 = (id<MTL4FXTemporalScaler>)mtl4_take_premade(&want);
+    if (s4) {
+        fprintf(stderr, "silica_metal: MetalFX 4 temporal scaler taken from the one made ahead\n");
+    } else {
+        s4 = [temporal_descriptor(&want) newTemporalScalerWithDevice:device compiler:(id<MTL4Compiler>)mtl4_fx_compiler];
+        // Kept for the next start, as take_temporal_scaler does.
+        NSString *path = mfx_key_path();
+        if (s4 && path) [[NSData dataWithBytes:&want length:sizeof want] writeToFile:path atomically:YES];
+    }
     if (s4) {
         mfx4_temporal = s4;
         mfx4_temporal_k = want;

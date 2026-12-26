@@ -73,8 +73,10 @@ static inline void commit_timed(id<MTLCommandBuffer> cb) { [cb commit]; }
 
 // --- GPU timestamps on the Metal 4 queue (SILICA_METAL_GPU_TIMES=1..4, as on Metal 3) ---
 
+#include "pieces.h"
 static inline int gt_env_level(void)
 {
+    if (pc_on()) return pc_how() ? 1 : 0;
     static int level = -1;
     if (level < 0) {
         const char *e = getenv("SILICA_METAL_GPU_TIMES");
@@ -89,6 +91,7 @@ static inline int gt_env_level(void)
 // the 5 s summary.
 static inline void gt_account_timestamps(const uint64_t *t, const struct gt_rec *rec, int n, int raw_ticks)
 {
+    if (pc_on()) { pc_write(t, rec, n); return; }
     static double tick_ns = -1;
     if (tick_ns < 0) {
         uint64_t hz = 0;

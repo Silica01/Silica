@@ -829,6 +829,23 @@ static METAL_PHYSICAL_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// their untouched pages (`SILICA_METAL_ZERO_SCAN`).
 static METAL_PHYSICAL_RANGES: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
 
+/// The title asked for `len` bytes at once and got sections with these buffers (`SILICA_METAL_ALIAS_LAZY`).
+pub fn metal_lazy_group(len: usize, buffers: Vec<u64>) {
+    crate::metal::memory::lazy_group(len, buffers);
+}
+
+/// From how many bytes on `SILICA_METAL_LARGE_MB` names what the title asks for.
+pub fn metal_large_from() -> Option<usize> {
+    crate::metal::memory::large_from()
+}
+
+/// The large sections alive now, (buffer, address, bytes), for `SILICA_METAL_LARGE_MB`.
+static METAL_PHYSICAL_LARGE: std::sync::Mutex<Vec<(crate::metal::Handle, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn metal_physical_large() -> Vec<(crate::metal::Handle, usize, usize)> {
+    METAL_PHYSICAL_LARGE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub(crate) fn metal_physical_ranges() -> Vec<(usize, usize)> {
     METAL_PHYSICAL_RANGES.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
@@ -846,6 +863,9 @@ impl MetalPhysicalHeap {
             return None;
         }
         let buf = crate::metal::metal()?.new_buffer(len)?;
+        if crate::metal::memory::large_from().is_some_and(|from| len >= from) {
+            METAL_PHYSICAL_LARGE.lock().unwrap_or_else(|e| e.into_inner()).push((buf.handle, buf.cpu, len));
+        }
         METAL_PHYSICAL_LIVE[0].fetch_add(1, Ordering::Relaxed);
         METAL_PHYSICAL_LIVE[1].fetch_add(len as u64, Ordering::Relaxed);
         METAL_PHYSICAL_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((buf.cpu, len));
@@ -946,6 +966,9 @@ impl Drop for MetalPhysicalHeap {
         METAL_PHYSICAL_LIVE[0].fetch_sub(1, Ordering::Relaxed);
         METAL_PHYSICAL_LIVE[1].fetch_sub(self.len as u64, Ordering::Relaxed);
         METAL_PHYSICAL_RANGES.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(at, _)| at != self.address);
+        if crate::metal::memory::large_from().is_some() {
+            METAL_PHYSICAL_LARGE.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(handle, _, _)| handle != self.handle);
+        }
         crate::metal::memory::section_gone(self.handle);
         crate::metal::memory::bury(self.handle);
     }
