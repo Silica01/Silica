@@ -129,7 +129,18 @@ export SILICA_SHADOW_26=${SILICA_SHADOW_26:-1}
 # 34.6 ms): no gain yet, on by the user's choice. SILICA_METAL4_CMD=0 goes back to Metal 3.
 # 24 Dec: off by default. A tester's M5 with 32 GB (macOS 27.0.1) loaded a save into a black picture with it, and into the
 # game without it; the ~4 s stalls came with it only.
-export SILICA_METAL4_CMD=${SILICA_METAL4_CMD:-0}
+# 27 Dec: on again on an M5 with macOS 27, where it has been played: 76 runs, 424 minutes in the world, no GPU error. What
+# caused the stalls is gone (MTL4_PRESENT_QUEUE below), and that tester's next black picture came with Metal 3. With Metal 3
+# a player's M5 hung within three minutes in the world (26 Dec) and stayed without a picture: macOS ignores a queue after
+# its second hang, and only the Metal 4 path makes a new one. Other Macs stay on Metal 3: GPU hangs with a Metal 4 path
+# have been reported from M3 and M4. The launcher decides the same way (metal4Default).
+if [ -z "${SILICA_METAL4_CMD:-}" ]; then
+    case "$(sysctl -n machdep.cpu.brand_string):$(sw_vers -productVersion)" in
+        "Apple M5"*:<27->*) SILICA_METAL4_CMD=1 ;;
+        *) SILICA_METAL4_CMD=0 ;;
+    esac
+fi
+export SILICA_METAL4_CMD
 export SILICA_MTL4_BLIT_COALESCE=${SILICA_MTL4_BLIT_COALESCE:-2}
 export SILICA_METAL_SCOPED_BARRIERS=${SILICA_METAL_SCOPED_BARRIERS:-1}
 # 25 Dec: a pass's geometry starts while earlier passes still run, unless the title's barrier is about something its
