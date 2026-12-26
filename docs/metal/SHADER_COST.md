@@ -353,6 +353,15 @@ the user); set as defaults on the user's word.
 on 49.8 / 49.8 ms GPU (0033, 0043), off 51.4 / 47.5 ms (0038, 0050); night off run 0022 47.0 ms not counted.
 No gain beyond noise, no GPU errors. Left off.
 
+**The clean-up's pass over unseen old values** (`UNDER`, `bitcode/opt/under.rs`, 25 Dec; part of
+`SILICA_SHADER_CLEAN=1`, left out again with `SILICA_SHADER_CLEAN_PASSES=31`): a register write kept the old value
+for lanes that do not run, also where only running lanes read it. Over the 19,087 programs of the cache that
+translate: 2.1 % fewer instructions (compute 3.0 %, pixel 2.1 %, mesh 0.6 %). 33 costly compute programs as Metal's
+compiler builds them: 4.6 % smaller, a53a7977 13.9 %, be6ce5d8 7.0 %, 922e1d0e 5.8 %, most others 0-3 %. Same
+effects on made-up inputs in every program. A translation takes about a quarter longer. GPU time in the game not
+measured yet. Test: `under_scan`. A pass for group barriers with no memory access between them found 30 in 2,388
+programs and was dropped.
+
 **SILICA_BACKGROUND_ECORES=1** (new, after vodka 0.6.0): DirectStorage workers and non-urgent pipeline workers
 call the bridge's `set_thread_qos` with QOS_CLASS_UTILITY. Spawn A/B (one each, 12 Dec): on 48.8 ms GPU / 19.1
 fps, off 49.4 / 18.8; noise. Launcher default on the user's word. `SILICA_METAL_BLIT_MERGE=1` (blit encoders

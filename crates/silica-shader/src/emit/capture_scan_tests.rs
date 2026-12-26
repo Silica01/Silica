@@ -1022,3 +1022,98 @@ fn walk_sites() {
         println!("{n:5} {what}");
     }
 }
+
+/// What the clean-up's `UNDER` finds in the console shaders under `CAPTURE_SCAN_DIR` (a folder tree, such
+/// as the cache's `shader-containers`), over the passes a run has: instructions left, and whether a program
+/// still does what it did on made-up inputs. `CAPTURE_SCAN_EVERY=n` takes every n-th file; one line per
+/// program goes to `CAPTURE_SCAN_OUT`.
+#[test]
+#[ignore = "requires CAPTURE_SCAN_DIR with console shader containers"]
+fn under_scan() {
+    use super::bitcode::opt::{self, check};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() { walk(&p, out) } else { out.push(p) }
+        }
+    }
+    let Ok(dir) = std::env::var("CAPTURE_SCAN_DIR") else { return };
+    let number = |name: &str, or: usize| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+    let (every, threads) = (number("CAPTURE_SCAN_EVERY", 1), number("CAPTURE_SCAN_THREADS", 6));
+    let mut files = Vec::new();
+    walk(std::path::Path::new(&dir), &mut files);
+    files.sort();
+    let files: Vec<_> = files.into_iter().step_by(every).collect();
+    let (next, lines) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+    let spent = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            let work = || {
+                while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let hash = path.file_stem().unwrap().to_string_lossy()[..16].to_string();
+                    let bytes = std::fs::read(path).unwrap();
+                    let with = |passes: u32| {
+                        let start = std::time::Instant::now();
+                        let found = catch_unwind(AssertUnwindSafe(|| {
+                            check::arm(std::env::var_os("CAPTURE_SCAN_TIME").is_none());
+                            let options = crate::emit::Options {
+                                shader_clean: passes,
+                                view_marks: false,
+                                atomic_locks_rest: true,
+                                instance_places: true,
+                                ray_queries: true,
+                                halves_group_skip: true,
+                                halves_fast_first: true,
+                                halves_exec_ballot: true,
+                                fast_math: true,
+                                fast_flush: true,
+                                fast_minmax: true,
+                                fast_legacy_mul: true,
+                                dxil_fast_math: true,
+                                native_f16: true,
+                                ..run_options(&hash)
+                            };
+                            let t = crate::emit::translate_with(&bytes, options);
+                            let found = t.ok().and_then(|s| {
+                                if let Ok(out) = std::env::var("CAPTURE_SCAN_DXIL") {
+                                    std::fs::write(format!("{out}/{hash}-{passes}.dxil"), &s.dxil).unwrap();
+                                }
+                                Some((s.stage, check::take(&s.dxil)?))
+                            });
+                            check::arm(false);
+                            found
+                        }))
+                        .ok()
+                        .flatten();
+                        let spent = &spent[usize::from(passes & opt::UNDER != 0)];
+                        spent.fetch_add(start.elapsed().as_micros() as usize, Ordering::Relaxed);
+                        found
+                    };
+                    let line = match (with(opt::ALL & !opt::UNDER), with(opt::ALL)) {
+                        (Some((stage, a)), Some((_, b))) => format!(
+                            "{hash} {stage:?} {} {} 0 {} {}",
+                            a.after.1,
+                            b.after.1,
+                            if b.ssa_after.is_some() && b.ssa_before.is_none() { "SSA" } else { "-" },
+                            // The run with the old passes alone may differ too (float shortcuts).
+                            match (&a.differs, &b.differs) {
+                                (None, Some(d)) => format!("DIFFERS {d}"),
+                                _ => "-".into(),
+                            }
+                        ),
+                        (a, b) => format!("{hash} none {} {}", a.is_some(), b.is_some()),
+                    };
+                    lines.lock().unwrap().push(line);
+                }
+            };
+            std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(sc, work).unwrap();
+        }
+    });
+    let mut lines = lines.into_inner().unwrap();
+    lines.sort();
+    std::fs::write(std::env::var("CAPTURE_SCAN_OUT").unwrap(), lines.join("\n")).unwrap();
+    // Without the checks (`CAPTURE_SCAN_TIME=1`): what the pass costs a translation.
+    println!("milliseconds without and with: {:?}", spent.map(|s| s.into_inner() / 1000));
+}

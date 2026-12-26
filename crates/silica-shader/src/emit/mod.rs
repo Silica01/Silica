@@ -1127,6 +1127,8 @@ pub mod clean {
     /// Within a block, a read of a place read before gives that read's
     /// value while nothing is stored between.
     pub const LOADS: u32 = super::bitcode::opt::LOADS;
+    /// A guarded write is the new value where nothing sees the old one.
+    pub const UNDER: u32 = super::bitcode::opt::UNDER;
     /// Every pass.
     pub const ALL: u32 = super::bitcode::opt::ALL;
 }

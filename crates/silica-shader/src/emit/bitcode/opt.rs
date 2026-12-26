@@ -26,6 +26,8 @@
 //!   with an effect stands between them (another thread's unsynchronised
 //!   store may fall between any two reads or before both: the title's code
 //!   cannot tell which).
+//! - [`UNDER`]: a guarded write is the new value where everything that
+//!   reads it only counts while the guard holds (`opt/under.rs`).
 //!
 //! Which passes run is `emit::Options::shader_clean`
 //! (`SILICA_SHADER_CLEAN=1`, `SILICA_SHADER_CLEAN_PASSES`), part of the
@@ -43,6 +45,7 @@ use std::collections::HashMap;
 
 #[cfg(test)]
 pub(crate) mod check;
+mod under;
 
 use super::{
     Attr, Bin, Cast, Const, Func, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -62,8 +65,10 @@ pub const LOADS: u32 = 16;
 /// One read for one place of the host's own tables (`Module::host_tables`) wherever an earlier one reaches,
 /// not only within a block: nothing a shader runs stores there. Works through [`REUSE`].
 pub const TABLES: u32 = 32;
+/// A guarded write whose old value nothing sees is the new value (`opt/under.rs`).
+pub const UNDER: u32 = 64;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES | UNDER;
 /// The passes a program gets when none are named: every pass but [`TABLES`], which measured no gain (Apple
 /// family 10, one pair) and so stays one to ask for (`SILICA_SHADER_CLEAN_PASSES=63`).
 pub const ALL: u32 = MODULE & !TABLES;
@@ -214,6 +219,9 @@ impl Module {
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
                 let mut changed = self.merge(passes);
+                if passes & UNDER != 0 {
+                    changed |= self.drop_unseen();
+                }
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
@@ -224,6 +232,13 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+            // What only dead code read is seen less now.
+            if passes & UNDER != 0 && self.drop_unseen() {
+                self.merge(passes);
+                self.drop_dead();
+            }
+        } else if passes & UNDER != 0 {
+            self.drop_unseen();
         }
     }
 
@@ -2090,7 +2105,8 @@ mod tests {
     #[test]
     fn every_pass_leaves_what_random_programs_store() {
         let mut removed = 0;
-        for seed in 1..=400u64 {
+        let seeds = std::env::var("SILICA_OPT_SEEDS").ok().and_then(|n| n.parse().ok()).unwrap_or(400u64);
+        for seed in 1..=seeds {
             let plain = random_program(seed);
             let inputs: Vec<Vec<u32>> = (0..6u32)
                 .map(|n| {
@@ -2121,6 +2137,9 @@ mod tests {
                 REUSE,
                 FACTS,
                 LOADS,
+                UNDER,
+                UNDER | FOLD | DEAD,
+                ALL & !UNDER,
                 FOLD | FACTS,
                 FOLD | REUSE | DEAD,
                 ALL,
