@@ -12,8 +12,10 @@
 // own (`p4_own`). The GPU has three places for a queue's compute encoders and fills them in turn, so on one queue every
 // third encoder of the next frame stood behind the interpolator, and by the fences all after that one with it. In
 // place of `p4_fence` two events order the queues: `p4_copied` (the copies are done) and `p4_shown` (what read them
-// is). A signal can get lost, and a queue then stands for four seconds: the processor gives it as well, once it has
-// heard that the work ahead of it is done.
+// is). Only the processor waits for them, never a queue: `p4_own` used to wait on the GPU for the copies, and on 26 Dec
+// that wait held up the title's work ahead of them, so both stood until macOS gave the wait up after four seconds. A
+// thread now sends the rest to `p4_own` once it has heard of the copies, 0.1 ms after them. A signal can get lost: the
+// processor gives it as well, when Metal reports the work ahead of it done.
 //
 // Included after mtl4-fx.h; `present` calls `mtl4_present` under submit_lock.
 
@@ -63,6 +65,58 @@ static void p4_give(id<MTLSharedEvent> ev, u64 value)
 {
     if (ev && ev.signaledValue < value) ev.signaledValue = value;
 }
+// 0: the signal did not come within SILICA_MTL4_WAIT_SECS, the GPU was given up, or the title's queue is no longer the
+// one of `gen`: work left on that may never end, and the drawables held for it are the ones the next present asks for.
+static int p4_wait(id<MTLSharedEvent> ev, u64 value, uint32_t gen)
+{
+    for (int ms = 0; ms < mtl4_wait_secs() * 1000; ms += 100) {
+        if ([ev waitUntilSignaledValue:value timeoutMS:100]) return 1;
+        if (atomic_load(&mtl4_gpu_halted) || atomic_load(&mtl4_queue_gen) != gen) return 0;
+    }
+    return 0;
+}
+
+// The thread that sends `p4_own` its work: one block a present, in their order. It ranks with the submit thread, above
+// the title's own: with the processor busy, a feedback handler or an event listener heard of the copies up to 18 ms late,
+// this thread after 0.1 ms.
+static dispatch_semaphore_t p4_rest_left;
+static os_unfair_lock p4_rest_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray<dispatch_block_t> *p4_rest;
+static void *p4_rest_worker(void *unused)
+{
+    (void)unused;
+    pthread_setname_np("silica-present");
+    thread_precedence_policy_data_t rank = { 31 };
+    thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_PRECEDENCE_POLICY, (thread_policy_t)&rank, THREAD_PRECEDENCE_POLICY_COUNT);
+    for (;;) @autoreleasepool {
+        dispatch_semaphore_wait(p4_rest_left, DISPATCH_TIME_FOREVER);
+        os_unfair_lock_lock(&p4_rest_lock);
+        dispatch_block_t send = p4_rest.firstObject;
+        if (send) [p4_rest removeObjectAtIndex:0];
+        os_unfair_lock_unlock(&p4_rest_lock);
+        if (send) send();
+    }
+    return NULL;
+}
+static int p4_rest_ready(void)
+{
+    static int made; // 1 the thread runs, -1 failed
+    if (!made) {
+        p4_rest_left = dispatch_semaphore_create(0);
+        p4_rest = [NSMutableArray new];
+        pthread_t th;
+        made = p4_rest_left && !pthread_create(&th, NULL, p4_rest_worker, NULL) ? 1 : -1;
+        if (made > 0) pthread_detach(th);
+    }
+    return made > 0;
+}
+static void p4_send_later(dispatch_block_t send)
+{
+    os_unfair_lock_lock(&p4_rest_lock);
+    [p4_rest addObject:send];
+    os_unfair_lock_unlock(&p4_rest_lock);
+    dispatch_semaphore_signal(p4_rest_left);
+}
 
 API_AVAILABLE(macos(26.0))
 static int p4_ready(id<MTL4CommandQueue> q4)
@@ -92,7 +146,7 @@ static int p4_ready(id<MTL4CommandQueue> q4)
         // The first present, or a queue made anew after a fault: nothing on it has updated the fence.
         id<MTLFence> f = [device newFence];
         if (!f) return 0;
-        id<MTL4CommandQueue> own = p4_apart() ? [device newMTL4CommandQueue] : nil;
+        id<MTL4CommandQueue> own = p4_apart() && p4_rest_ready() ? [device newMTL4CommandQueue] : nil;
         if (own && !p4_copied) {
             p4_copied = [device newSharedEvent];
             p4_shown = [device newSharedEvent];
@@ -109,7 +163,8 @@ static int p4_ready(id<MTL4CommandQueue> q4)
         p4_own = own;
         if (p4_apart())
             fprintf(stderr, "silica_metal: SILICA_MTL4_PRESENT_QUEUE=1: the frame between and the pictures shown %s\n",
-                    own ? "have a Metal 4 queue of their own" : "stay on the title's queue, no second one could be made");
+                    own ? "have a Metal 4 queue of their own, sent by the processor once the copies are done"
+                        : "stay on the title's queue, no second one could be made");
         [q4 addResidencySet:layer.residencySet];
         p4_fence = f;
         p4_fence_armed = 0;
@@ -298,6 +353,9 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
     }
     if (!picture) picture = pd_copy_tex(src, &pd_plane);
     if (!picture) return 0;
+    // The copies write what the last pictures were made from. This present has its drawables, so those are as good as done.
+    uint32_t gen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
+    if (p4_own && p4_turn && !p4_wait(p4_shown, p4_turn, gen)) return 0;
     int slot = (int)(p4_next % P4_RING);
     if (!mtl4_wait_sem(p4_sem[slot], "present")) return 0;
     p4_next++;
@@ -307,8 +365,6 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
     for (int k = 0; k < 3; k++) [(id<MTL4CommandAllocator>)p4_alloc[slot][k] reset];
     id<MTL4CommandQueue> own = (id<MTL4CommandQueue>)p4_own, on = own ?: q4;
     id<MTL4CommandBuffer> first = own ? (id<MTL4CommandBuffer>)p4_cb[slot][2] : one;
-    // The copies write what the last pictures were made from. This present has its drawables, so those are as good as done.
-    if (own && p4_turn && ![p4_shown waitUntilSignaledValue:p4_turn timeoutMS:500]) [q4 waitForEvent:p4_shown value:p4_turn];
 
     // First what the next frame waits for: the title's output and its overlay, taken over.
     [first beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)p4_alloc[slot][own ? 2 : 0]];
@@ -455,7 +511,6 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
     }
     NSMutableArray<id<MTLAllocation>> *gone = defer_unresident_take();
     dispatch_semaphore_t sem = p4_sem[slot];
-    uint32_t gen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
     u64 serial = last_serial, commit_ns = now_ns();
     int counted = made != nil;
     u64 turn = own ? ++p4_turn : 0;
@@ -471,47 +526,53 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
         }];
         [q4 commit:&first count:1 options:opts];
         [q4 signalEvent:p4_copied value:turn];
-        [own waitForEvent:p4_copied value:turn];
     }
-    for (int k = 0; k < 2; k++) {
-        MTL4CommitOptions *opts = [MTL4CommitOptions new];
-        [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
-            mtl4_slow_note(k ? "pictures on the Metal 4 queue" : "frame between on the Metal 4 queue", commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
-            if (fb.error) {
-                if (error_word) atomic_fetch_add(error_word, 1);
-                mtl4_note_fault_gen("present", serial, gen, fb.error);
-            } else if (fb.GPUEndTime > fb.GPUStartTime && fb.GPUEndTime - fb.GPUStartTime < 60.0) {
-                if (qt_on()) qt_note(k ? 10 : 9, fb.GPUStartTime, fb.GPUEndTime);
-                if (!k && counted && gpu_word) atomic_fetch_add(gpu_word, (u64)((fb.GPUEndTime - fb.GPUStartTime) * 1e9));
-            }
+    dispatch_block_t send = ^{
+        if (turn) p4_wait(p4_copied, turn, gen);
+        u64 sent_ns = now_ns();
+        for (int k = 0; k < 2; k++) {
+            MTL4CommitOptions *opts = [MTL4CommitOptions new];
+            [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+                mtl4_slow_note(k ? "pictures on the Metal 4 queue" : "frame between on the Metal 4 queue", sent_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
+                if (fb.error) {
+                    if (error_word) atomic_fetch_add(error_word, 1);
+                    mtl4_note_fault_gen("present", serial, gen, fb.error);
+                } else if (fb.GPUEndTime > fb.GPUStartTime && fb.GPUEndTime - fb.GPUStartTime < 60.0) {
+                    if (qt_on()) qt_note(k ? 10 : 9, fb.GPUStartTime, fb.GPUEndTime);
+                    if (!k && counted && gpu_word) atomic_fetch_add(gpu_word, (u64)((fb.GPUEndTime - fb.GPUStartTime) * 1e9));
+                }
+                if (k) {
+                    if (turn) p4_give(p4_shown, turn);
+                    defer_unresident_drain(gone);
+                    (void)held;
+                    dispatch_semaphore_signal(sem);
+                }
+            }];
+            // The wait for the display's own reads stands after the frame between, so it costs only what is left of it.
             if (k) {
-                if (turn) p4_give(p4_shown, turn);
-                defer_unresident_drain(gone);
-                (void)held;
-                dispatch_semaphore_signal(sem);
+                if (counted) [on waitForDrawable:between];
+                [on waitForDrawable:real];
             }
-        }];
-        // The wait for the display's own reads stands after the frame between, so it costs only what is left of it.
-        if (k) {
-            if (counted) [on waitForDrawable:between];
-            [on waitForDrawable:real];
+            id<MTL4CommandBuffer> cb = k ? two : one;
+            [on commit:&cb count:1 options:opts];
         }
-        id<MTL4CommandBuffer> cb = k ? two : one;
-        [on commit:&cb count:1 options:opts];
-    }
-    if (own) [own signalEvent:p4_shown value:turn];
+        if (turn) [on signalEvent:p4_shown value:turn];
+        if (counted) {
+            [on signalDrawable:between];
+            [between present];
+        }
+        [on signalDrawable:real];
+        // With a frame made in between, the real one follows it by half a frame's time.
+        if (counted) [real presentAfterMinimumDuration:half_dt];
+        else [real present];
+        if (turn) ft_span("rest", sent_ns, now_ns());
+    };
+    if (own) p4_send_later(send);
+    else send();
     mtl4_last_on_m3 = 0;
-    if (counted) {
-        [on signalDrawable:between];
-        [between present];
-        fg_note_shown();
-    }
-    [on signalDrawable:real];
-    // With a frame made in between, the real one follows it by half a frame's time.
-    if (counted) [real presentAfterMinimumDuration:half_dt];
-    else [real present];
 
     if (counted) {
+        fg_note_shown();
         id<MTLTexture> t = fg_prev_color; fg_prev_color = fg_curr_color; fg_curr_color = t;
 #define P4_SWAP(x, y) do { u64 _t = x; x = y; y = _t; } while (0)
         P4_SWAP(fg_prev_w, fg_curr_w); P4_SWAP(fg_prev_h, fg_curr_h);

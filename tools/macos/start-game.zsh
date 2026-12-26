@@ -161,6 +161,8 @@ export SILICA_METAL_PRESENT_QUEUE=${SILICA_METAL_PRESENT_QUEUE:-1}
 export SILICA_MTL4_PRESENT=${SILICA_MTL4_PRESENT:-1}
 # And they get a Metal 4 queue of their own, so the next frame's ray tracing work does not stand behind them: the gap at a
 # frame's end 5.4 -> 2.3 ms, the frame about 0.5 ms shorter, within the scatter of the drives (26 Dec). 0 = one queue.
+# 27 Dec: the processor sends them there once the title's picture is copied; the queue used to wait for the copy on the
+# GPU, which held up the title's own work for 4 s in a drive on 26 Dec.
 export SILICA_MTL4_PRESENT_QUEUE=${SILICA_MTL4_PRESENT_QUEUE:-1}
 # 20 Dec: the rest of the original project's 7973888 default set (its m4max-seriesx switches, 34.4 -> 38.5 fps upstream on a
 # 24 GB M5 Pro without frame generation). Its shader translation switches come from play-main-mac.sh already. Not
