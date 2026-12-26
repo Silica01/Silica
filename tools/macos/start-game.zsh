@@ -215,6 +215,10 @@ export SILICA_HALVES_LOCAL_FOR=${SILICA_HALVES_LOCAL_FOR-0a5d4f9047b3dce4,0c0284
 # The wind's pressure smoothed 4 times a frame in place of 10 (an even number): 25 Dec, standing: 1.2 -> 0.4 ms a frame.
 # The wind is a little less exact. 0 turns it off.
 export SILICA_WIND_STEPS=${SILICA_WIND_STEPS-4}
+# Four wave64 programs that share group memory get the waits a console wave does not need: the brightness grid (fd465200)
+# and three that find a tile's smallest and largest value. Without them a 32-lane half read what the other had not yet
+# written: 1 to 2 % of the grid's values were wrong, at random (26 Dec, test program). No GPU time. Empty turns it off.
+export SILICA_HALVES_LDS_ORDER=${SILICA_HALVES_LDS_ORDER-9809b8d965b04935,a2f1004f8d6d7aad,bdf438d5731d36cc,fd46520032208bed}
 # Heap slots the title changed are made ahead on a thread of ours, not all at
 # once before each submit: ~4.8 ms a frame less, +1 fps (A/B, 2026-12-10;
 # Silica d85467c, on by default there too). 0 turns it off.
