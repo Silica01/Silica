@@ -13,8 +13,8 @@ if [ "${SILICA_WINE_ARM64:-0}" = 1 ]; then
 elif [ -n "${WINE:-}" ] && file -bL "$WINE" 2>/dev/null | head -n 1 | grep -q 'arm64'; then
     WINE_IS_ARM64=1
 fi
-# FSR 4 (the original project, tools/macos/fsr4): the bridge install.sh builds, older than its sources means stale.
-fsr_stale() {
+# A bridge older than its sources means stale: the plain one, and FSR 4's (the original project, tools/macos/fsr4).
+bridge_stale() {
     local input
     for input in "$REPO/tools/macos/metal-bridge.sh" "$REPO/tools/macos/fsr4/build.sh" \
                  "$REPO/tools/metal/bridge"/dualsense*.m "$REPO/tools/metal/bridge"/*.h \
@@ -50,12 +50,12 @@ case "${SILICA_FSR4:-0}" in
             # After an update of Silica the native ARM64 one is built again here, as the plain bridge is below.
             fsr_cc="${SILICA_METAL_CC:-${SILICA_LLVM_MINGW:-$REPO/target/llvm-mingw}/bin/arm64ec-w64-mingw32-clang}"
             fsr_noted=$(cat "$REPO/target/$fsr_dir/fsr4-root" 2>/dev/null || true)
-            if [ "$WINE_IS_ARM64" = 1 ] && [ -s "$fsr_dll" ] && [ -d "$fsr_noted/src" ] && [ -x "$fsr_cc" ] && fsr_stale "$fsr_dll" "$fsr_so"; then
+            if [ "$WINE_IS_ARM64" = 1 ] && [ -s "$fsr_dll" ] && [ -d "$fsr_noted/src" ] && [ -x "$fsr_cc" ] && bridge_stale "$fsr_dll" "$fsr_so"; then
                 echo "repro-native: building the FSR 4 bridge again" >&2
                 SILICA_BRIDGE_ARCH=arm64 SILICA_FSR4_ROOT="$fsr_noted" SILICA_BUILD_FSR4=1 \
                     sh "$REPO/tools/macos/metal-bridge.sh" "$REPO/target/$fsr_dir" "$fsr_cc" >&2 || true
             fi
-            if [ -s "$fsr_dll" ] && fsr_stale "$fsr_dll" "$fsr_so"; then
+            if [ -s "$fsr_dll" ] && bridge_stale "$fsr_dll" "$fsr_so"; then
                 # A bridge older than the program reads the wrong fields (docs/tuning.md, "When something is wrong").
                 echo "repro-native: the FSR 4 bridge is older than its source (sh tools/macos/fsr4/install.sh builds it again); MetalFX temporal upscales" >&2
             elif [ -s "$fsr_so" ] && [ -s "$fsr_dll" ]; then
@@ -82,9 +82,7 @@ if [ "$WINE_IS_ARM64" = 1 ]; then
     bridge_root="$REPO/target/$BRIDGE_DIR"
     if [ "$BRIDGE_DIR" = metal-arm64 ] && { [ ! -f "$bridge_root/$WIN_SUB/silica_metal.dll" ] ||
        [ ! -f "$bridge_root/$UNIX_SUB/silica_metal.so" ] ||
-       [ "$REPO/tools/macos/metal-bridge.sh" -nt "$bridge_root/$UNIX_SUB/silica_metal.so" ] ||
-       [ "$REPO/tools/metal/bridge/arm64-wine.h" -nt "$bridge_root/$UNIX_SUB/silica_metal.so" ] ||
-       [ -n "$(find "$REPO/tools/metal/bridge" -name 'dualsense*' -newer "$bridge_root/$UNIX_SUB/silica_metal.so" 2>/dev/null)" ]; }; then
+       bridge_stale "$bridge_root/$WIN_SUB/silica_metal.dll" "$bridge_root/$UNIX_SUB/silica_metal.so"; }; then
         if [ -n "${SILICA_METAL_CC:-}" ]; then
             CC_WIN="$SILICA_METAL_CC"
         elif [ -n "${SILICA_LLVM_MINGW:-}" ] && [ -x "$SILICA_LLVM_MINGW/bin/arm64ec-w64-mingw32-clang" ]; then
