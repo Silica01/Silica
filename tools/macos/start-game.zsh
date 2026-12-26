@@ -141,12 +141,13 @@ export SILICA_MTL4_EARLY_GEO=${SILICA_MTL4_EARLY_GEO:-0}
 # (PRESENT_QUEUE), so the next frame no longer waits for the display to give a drawable back. Runs 1648 / 1702
 # (1440p render, frame generation on by settings.ini at the time, Metal 3, RT on, same drive): 15.0 -> 17.2 fps, GPU idle 19.1 -> 9.3 ms a frame, the gap after the
 # present 7.4 -> 1.0 ms, GPU work unchanged (60.6 ms). Run 1807 (Metal 4, FG, MetalFX scaling): stable.
-# SILICA_METAL_PRESENT_DETACH=0 goes back.
 # 21 Dec: off again. On Metal 4 every ~4 s stall while driving (9 of 9 on 20 Dec, 22:41-23:46) came with the kernel's
 # "AGX: Channel error 2", the GPU idle meanwhile (trace bench-logs/stall-trace/stall-2345); Metal 3 had none.
 # Run 2359 (Metal 4, FSR 4, FG off, DETACH=0, 1.8 min): 0 stalls, 0 channel errors, 23.6 fps, GPU 40.3 ms.
-# Short run, not proven yet. SILICA_METAL_PRESENT_DETACH=1 puts it back.
-export SILICA_METAL_PRESENT_DETACH=${SILICA_METAL_PRESENT_DETACH:-0}
+# 26 Dec: on again. The same 3.5 min drive (M5, Metal 4, FSR 4, frame generation): 42.6 ms a frame where four drives
+# without it took 44.4 to 45.6, about 1 fps more, no stall and no channel error. Too short to rule the stalls out: if
+# the picture stands still for about 4 s now and then, SILICA_METAL_PRESENT_DETACH=0 goes back.
+export SILICA_METAL_PRESENT_DETACH=${SILICA_METAL_PRESENT_DETACH:-1}
 export SILICA_METAL_PRESENT_QUEUE=${SILICA_METAL_PRESENT_QUEUE:-1}
 # 20 Dec: the rest of the original project's 7973888 default set (its m4max-seriesx switches, 34.4 -> 38.5 fps upstream on a
 # 24 GB M5 Pro without frame generation). Its shader translation switches come from play-main-mac.sh already. Not
