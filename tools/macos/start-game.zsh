@@ -218,14 +218,16 @@ export SILICA_TITLE_FIXES=${SILICA_TITLE_FIXES:-1}
 # Converter without bounds checks (FAST_IR=1 had them off already); 1 puts them back.
 export SILICA_METAL_BOUNDS=${SILICA_METAL_BOUNDS:-0}
 export SILICA_METAL_BARRIER_AFTER_PIPES=${SILICA_METAL_BARRIER_AFTER_PIPES-d511f57ab09c0a90}
-# CPU, bridge and streaming: texture heap hints, packet reuse, descriptor syncs on the heap workers, a 512 MiB
-# DirectStorage decode cache (16 GB Mac), batched DirectStorage, the title's handle-table freeze guard, XInput polled
+# CPU, bridge and streaming: texture heap hints, packet reuse, descriptor syncs on the heap workers,
+# batched DirectStorage, the title's handle-table freeze guard, XInput polled
 # off the title's thread.
 export SILICA_METAL_TEX_HEAP_CACHE=${SILICA_METAL_TEX_HEAP_CACHE:-1}
 export SILICA_PACKET_REUSE=${SILICA_PACKET_REUSE:-1}
 export SILICA_METAL_HEAP_ASSIST=${SILICA_METAL_HEAP_ASSIST:-1}
-export SILICA_DSTORAGE_MEMCACHE=${SILICA_DSTORAGE_MEMCACHE:-1}
-[ "$SILICA_SET" = 32gb ] || export SILICA_DSTORAGE_MEMCACHE_MB=${SILICA_DSTORAGE_MEMCACHE_MB:-256}   # the 32gb set has its own
+# The cache of decoded textures is off on a Mac of 16 GB since 27 Dec: it held 250 MB all the time and saved some 2 MB of
+# decoding a second. The 32gb set keeps it, with a size of its own; 1 turns it on (SILICA_DSTORAGE_MEMCACHE_MB, 256).
+[ "$SILICA_SET" = 32gb ] && export SILICA_DSTORAGE_MEMCACHE=${SILICA_DSTORAGE_MEMCACHE:-1}
+export SILICA_DSTORAGE_MEMCACHE=${SILICA_DSTORAGE_MEMCACHE:-0}
 export SILICA_DSTORAGE_BATCH=${SILICA_DSTORAGE_BATCH:-1}
 export SILICA_HANDLE_FIX=${SILICA_HANDLE_FIX:-1}
 export SILICA_XINPUT_ASYNC=${SILICA_XINPUT_ASYNC:-1}
@@ -360,6 +362,10 @@ export SILICA_GUARD_HOLDS=${SILICA_GUARD_HOLDS:-1}
 # The price: more steps come and go. If driving stutters more than before, SILICA_ARENA_STEP_MB=32 SILICA_ARENA_LAZY=0.
 export SILICA_ARENA_STEP_MB=${SILICA_ARENA_STEP_MB:-2}
 export SILICA_ARENA_LAZY=${SILICA_ARENA_LAZY:-1}
+# A third of the streaming memory in use by the GPU lies in memory and is handed out to nobody. 1: blocks of up to 2 MB are
+# placed page by page, in the fullest step they fit in, so that emptier steps go back to macOS (27 Dec, one drive each:
+# about 400 MB of holes in place of 490; no faster by it). 0: as before.
+export SILICA_ARENA_TAILS=${SILICA_ARENA_TAILS:-1}
 # Empty steps kept: 128 MB of them, not 256 (the 32gb set keeps 256). Sections of over 16 MB are Metal buffers of their
 # own, the heaps for smaller ones have 64 MB; SILICA_METAL_BUF_HEAP_MB=256 is as it was.
 [ "$SILICA_SET" = 32gb ] || export SILICA_ARENA_KEEP=${SILICA_ARENA_KEEP:-128}

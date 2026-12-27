@@ -12,6 +12,8 @@ const COPIED: u8 = 2;
 const WAITING: u8 = 4;
 /// Committed: there is memory for it.
 const COMMITTED: u8 = 8;
+/// Past the chunk of a block, in the pages its power of two takes.
+const TAIL: u8 = 16;
 
 /// Pages of the parts whose giving back is counted: 1 to 32 MiB.
 const PARTS: [usize; 6] = [16, 32, 64, 128, 256, 512];
@@ -25,6 +27,9 @@ pub(super) struct Half {
     copied: usize,
     mixed: usize,
     waiting: usize,
+    /// Committed, handed out to nobody, and kept from others by a block's power of two (with `SILICA_ARENA_TAILS=1`
+    /// only by blocks larger than 2 MiB).
+    tails: usize,
     /// By part size: pages in parts with nothing handed out.
     empty: [usize; PARTS.len()],
     /// By part size: pages in parts with something handed out, and nothing but copied levels.
@@ -47,6 +52,11 @@ pub(super) fn take(s: &State) -> Taken {
         let from = page as usize;
         let to = (from + n as usize).min(pages.len());
         pages[from.min(to)..to].fill(LIVE);
+    }
+    for (&page, b) in &s.blocks {
+        let (from, to) = ((page + b.committed) as usize, (page + s.held(b.order as usize, b.committed)) as usize);
+        let to = to.min(pages.len());
+        pages[from.min(to)..to].iter_mut().for_each(|p| *p |= TAIL);
     }
     for (&first, p) in &s.pieces {
         let (at, len) = s.piece_range(first, p.steps);
@@ -77,6 +87,7 @@ impl Taken {
             for &p in blocks().flatten().filter(|&&p| p & COMMITTED != 0) {
                 h.committed += 1;
                 h.live += usize::from(p & LIVE != 0);
+                h.tails += usize::from(p & (LIVE | TAIL) == TAIL);
                 match (p & LIVE != 0, p & COPIED != 0, p & WAITING != 0) {
                     (true, true, false) => h.copied += 1,
                     (true, true, true) => h.mixed += 1,
@@ -112,6 +123,7 @@ pub(super) fn say(t: &Taken) {
             half = name,
             committed_mib = mb(h.committed),
             handed_out_mib = mb(h.live),
+            tails_mib = mb(h.tails),
             copied_mib = mb(h.copied),
             copied_and_waiting_mib = mb(h.mixed),
             waiting_mib = mb(h.waiting),
@@ -136,6 +148,7 @@ mod tests {
         t.pages[3 * step..].fill(0);
         t.pages[..10].fill(LIVE | COMMITTED);
         t.pages[2 * step..2 * step + 40].fill(LIVE | COMMITTED);
+        t.pages[2 * step + 40..2 * step + 44].fill(TAIL | COMMITTED);
         t.pages[3 * step..3 * step + 5].fill(LIVE);
         let gpu = base + 2 * step * PAGE;
         // A level over 20 pages (its last page in part), one not copied over two, one outside the arena.
@@ -147,6 +160,7 @@ mod tests {
         assert_eq!((cpu.committed, cpu.live, cpu.copied), (2 * step, 10, 0));
         assert_eq!(cpu.empty, [2 * step - 16, 2 * step - 32, 2 * step - 64, 2 * step - 128, 2 * step - 256, step]);
         assert_eq!((gpu.committed, gpu.live, gpu.copied, gpu.mixed, gpu.waiting), (step, 40, 18, 2, 0));
+        assert_eq!((cpu.tails, gpu.tails), (0, 4));
         assert_eq!(gpu.empty, [step - 48, step - 64, step - 64, step - 128, step - 256, 0]);
         assert_eq!(gpu.only_copied, [16, 0, 0, 0, 0, 0]);
     }

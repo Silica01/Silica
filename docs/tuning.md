@@ -171,6 +171,8 @@ If memory is tight or textures turn to coloured noise:
 | `SILICA_METAL_BUDGET_GB=<n>` | Above this the device gives empty heaps back at once |
 | `SILICA_ARENA_STEP_MB=<1..32>` | The streaming memory is committed in steps of this size, a power of two, 2 unless set. That held about 0.44 GB less than 32 while driving. More steps come and go, so if driving stutters more than before, try 32 with `SILICA_ARENA_LAZY=0` |
 | `SILICA_ARENA_LAZY=1` | A piece of the streaming memory is in the GPU's memory only once the GPU is handed it (on unless `0`) |
+| `SILICA_ARENA_TAILS=1` | Start script: on. Blocks of the streaming memory of up to 2 MiB are placed page by page, in the fullest step they fit in, and the emptier steps go back to macOS: about 400 MiB in memory and handed out to nobody in place of 490 (one drive each, 27 Dec) |
+| `SILICA_DSTORAGE_MEMCACHE=1` | A cache of decoded textures (`SILICA_DSTORAGE_MEMCACHE_MB`, 256 unless set). Start script: off but with the `32gb` set; on a 16 GB Mac it held 250 MiB and saved some 2 MiB of decoding a second |
 | `SILICA_ARENA_KEEP=<MB>` | Empty steps of the streaming memory kept for the next use. The launcher sets 128, but 256 with the `32gb` set |
 | `SILICA_METAL_BUF_HEAP_MB=<MB>` | The size of the heaps small pieces of the title's physical memory share, 16 to 1024. Default 64 (256 until 0.1.2) |
 | `SILICA_METAL_TEX_HEAP_MB=<MB>` | The size of the heaps streamed textures lie in, 4 to 64. The launcher sets 8; 16 unless set |

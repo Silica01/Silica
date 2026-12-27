@@ -646,6 +646,53 @@ fn keep_steps() -> usize {
     })
 }
 
+/// mac: `SILICA_ARENA_TAILS=1` (off unless set): blocks of up to 2 MiB and small pages share pieces of 2 MiB page by page
+/// ([`Shared`]). In the buddy allocator a block is a power of two of pages, so a chunk of 1.1 MiB keeps 0.9 MiB from
+/// everyone, and in the GPU's half those stay in memory with their step.
+fn tails_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// mac: the 2 MiB pieces (a step's, if that is smaller) blocks share, by their first page, with the pages handed out in
+/// each. A block still starts at a multiple of its power of two, and takes its chunk's pages only. The fullest piece it
+/// fits in is taken, so that the emptier ones run empty and go back, and a new one of the buddy allocator's only if none
+/// has room. In a simulation with sizes like the game's textures the holes went from 240-374 to 169-260 MiB by that; with
+/// the lowest piece in its place by 11 to 14 MiB only. In a drive: about 490 to 400.
+#[derive(Default)]
+struct Shared {
+    used: BTreeMap<u32, u32>,
+}
+
+impl Shared {
+    fn bits(pages: u32) -> u32 {
+        u32::MAX >> (32 - pages)
+    }
+
+    /// Where `pages` pages (1 to 32) at a multiple of 2^`order` fit in a piece of `size` pages.
+    fn fit(used: u32, size: u32, order: usize, pages: u32) -> Option<u32> {
+        (0..size).step_by(1 << order).find(|&at| used & Self::bits(pages) << at == 0)
+    }
+
+    fn take(&mut self, size: u32, order: usize, pages: u32) -> Option<u32> {
+        let room = |(&first, &used): (&u32, &u32)| Some((first, used.count_ones(), Self::fit(used, size, order, pages)?));
+        // Of equally full ones the lowest.
+        let (first, _, at) = self.used.iter().filter_map(room).max_by_key(|&(first, full, _)| (full, std::cmp::Reverse(first)))?;
+        self.used.entry(first).and_modify(|used| *used |= Self::bits(pages) << at);
+        Some(first + at)
+    }
+
+    /// The pages go back; true if the piece from `first` is empty by that, and gone from here.
+    fn give(&mut self, first: u32, page: u32, pages: u32) -> bool {
+        let Some(used) = self.used.get_mut(&first) else { return false };
+        *used &= !(Self::bits(pages) << (page - first));
+        let empty = *used == 0;
+        if empty {
+            self.used.remove(&first);
+        }
+        empty
+    }
+}
+
 /// mac: a run of steps committed at once, which has one buffer. A block of more than a step has a piece of its own of
 /// just the steps its committed pages lie in, so that nothing handed out lies across two buffers; smaller ones share
 /// pieces of one step.
@@ -668,6 +715,9 @@ struct State {
     buddy: [Buddy; 2],
     /// mac: the pages of a step ([`step_pages`] when the arena was opened).
     grain: u32,
+    /// mac: whether blocks share pieces page by page ([`tails_asked`]), and the shared ones of the halves (CPU, GPU).
+    tails: bool,
+    shared: [Shared; 2],
     /// mac: what is committed, by its first step.
     pieces: BTreeMap<u32, Piece>,
     /// mac: how a step is committed and wrapped, and unwrapped and
@@ -694,13 +744,13 @@ struct State {
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
 fn settle_resting(
     resting: &mut Vec<(u32, usize, u32)>,
-    mut written: impl FnMut(u32, usize) -> bool,
+    mut written: impl FnMut(u32, usize, u32) -> bool,
     mut release: impl FnMut(u32, usize, u32),
 ) {
     let mut i = 0;
     while i < resting.len() {
         let (page, order, committed) = resting[i];
-        if written(page, order) {
+        if written(page, order, committed) {
             i += 1;
         } else {
             // Resting ranges are independent; their order does not affect release.
@@ -727,6 +777,8 @@ impl State {
             half,
             buddy: [Buddy::new(half), Buddy::new(pages - half)],
             grain,
+            tails: tails_asked(std::env::var("SILICA_ARENA_TAILS").ok().as_deref()),
+            shared: Default::default(),
             pieces: BTreeMap::new(),
             committer: commit_step,
             decommitter: decommit_step,
@@ -755,6 +807,46 @@ impl State {
         }
     }
 
+    /// The pages of a shared piece, which lies in one step.
+    fn shared_pages(&self) -> u32 {
+        self.grain.min(32)
+    }
+
+    fn shares(&self, order: usize) -> bool {
+        self.tails && 1u32 << order <= self.shared_pages()
+    }
+
+    /// The pages a block of 2^`order` pages keeps from others: its chunk's `committed` ones in a shared piece, else all.
+    fn held(&self, order: usize, committed: u32) -> u32 {
+        if self.shares(order) { committed } else { 1 << order }
+    }
+
+    /// Room for a block of 2^`order` pages with a chunk of `committed`: in a shared piece, or one of its own.
+    fn take_room(&mut self, order: usize, committed: u32, gpu: bool) -> Option<u32> {
+        if !self.shares(order) {
+            return self.take(order, gpu);
+        }
+        let size = self.shared_pages();
+        if let Some(page) = self.shared[usize::from(gpu)].take(size, order, committed) {
+            return Some(page);
+        }
+        let first = self.take(size.trailing_zeros() as usize, gpu)?;
+        self.shared[usize::from(gpu)].used.insert(first, Shared::bits(committed));
+        Some(first)
+    }
+
+    /// The room of such a block goes back.
+    fn free_room(&mut self, page: u32, order: usize, committed: u32) {
+        if !self.shares(order) {
+            return self.free(page, order);
+        }
+        // The halves meet on a step's edge, so a piece starts at a multiple of its pages in both.
+        let first = page / self.shared_pages() * self.shared_pages();
+        if self.shared[usize::from(page >= self.half)].give(first, page, committed) {
+            self.free(first, self.shared_pages().trailing_zeros() as usize);
+        }
+    }
+
     fn address(&self, page: u32) -> usize {
         self.base + page as usize * PAGE
     }
@@ -766,28 +858,25 @@ impl State {
         (page < self.pages).then_some(page)
     }
 
-    /// Whether a storage read still writes the block of 2^`order` pages at
+    /// Whether a storage read still writes one of the `pages` pages from
     /// `page`. Asks the scheduler's destination index with the allocator's
     /// lock held: counted, with its time.
-    fn written(&self, page: u32, order: usize) -> bool {
-        Self::written_at(self.base, page, order)
-    }
-
-    fn written_at(base: usize, page: u32, order: usize) -> bool {
+    fn written_at(base: usize, page: u32, pages: u32) -> bool {
         add(IN_FLIGHT_ASKS, 1);
-        in_flight(base + page as usize * PAGE, PAGE << order)
+        in_flight(base + page as usize * PAGE, pages as usize * PAGE)
     }
 
     /// A block nothing holds any more, its first `committed` pages
     /// committed, goes back to the free ones and its pages to the system,
     /// unless a storage read still writes it: then it rests as it is.
     fn give(&mut self, page: u32, order: usize, committed: u32) {
-        if self.written(page, order) {
+        let held = self.held(order, committed);
+        if Self::written_at(self.base, page, held) {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
             self.decommit(page, committed);
-            self.free(page, order);
+            self.free_room(page, order, committed);
         }
     }
 
@@ -799,13 +888,12 @@ impl State {
         let base = self.base;
         let mut resting = std::mem::take(&mut self.resting);
         let mut done = Vec::new();
-        settle_resting(&mut resting, |page, order| Self::written_at(base, page, order), |page, order, committed| {
-            done.push((page, order, committed));
-        });
+        let written = |page, order, committed| Self::written_at(base, page, self.held(order, committed));
+        settle_resting(&mut resting, written, |page, order, committed| done.push((page, order, committed)));
         self.resting = resting;
         for (page, order, committed) in done {
             self.decommit(page, committed);
-            self.free(page, order);
+            self.free_room(page, order, committed);
         }
     }
 
@@ -978,13 +1066,13 @@ impl State {
     fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
         let order = order_for(bytes);
         self.settle();
-        let Some(page) = self.take(order, kind == Kind::Gpu) else {
+        let committed = (round64k(bytes) / PAGE as u64) as u32;
+        let Some(page) = self.take_room(order, committed, kind == Kind::Gpu) else {
             refuse(REFUSED_ROOM, round64k(bytes));
             return None;
         };
-        let committed = (round64k(bytes) / PAGE as u64) as u32;
         if !self.commit(page, committed) {
-            self.free(page, order);
+            self.free_room(page, order, committed);
             refuse(REFUSED_ROOM, round64k(bytes));
             return None;
         }
@@ -1014,7 +1102,7 @@ impl State {
         self.give(page, b.order as usize, b.committed);
         self.counted = self.counted.saturating_sub(round64k(bytes));
         // The Metal ray-tracing structures named in the block end (`SILICA_METAL_RT_FREE`).
-        crate::metal::rt::released(address, PAGE << b.order);
+        crate::metal::rt::released(address, self.held(b.order as usize, b.committed) as usize * PAGE);
         Some(b)
     }
 
@@ -1060,12 +1148,12 @@ impl State {
             return None;
         }
         self.settle();
-        let Some(page) = self.take(0, gpu) else {
+        let Some(page) = self.take_room(0, 1, gpu) else {
             refuse(REFUSED_ROOM, asked);
             return None;
         };
         if !self.commit(page, 1) {
-            self.free(page, 0);
+            self.free_room(page, 0, 1);
             refuse(REFUSED_ROOM, asked);
             return None;
         }
@@ -2355,8 +2443,19 @@ mod tests {
     /// around it holds it whole, and what is empty goes back to the last step.
     #[test]
     fn every_hand_out_lies_in_one_piece() {
+        hand_outs_at_random(false);
+    }
+
+    /// The same with the blocks' tails handed out.
+    #[test]
+    fn every_hand_out_lies_in_one_piece_with_tails() {
+        hand_outs_at_random(true);
+    }
+
+    fn hand_outs_at_random(tails: bool) {
         let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
         let (title, base) = arena(400 << 20);
+        state().as_mut().unwrap().tails = tails;
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut random = move |n: u64| {
             seed ^= seed << 13;
@@ -2388,6 +2487,10 @@ mod tests {
             }
             if turn % 50 == 0 {
                 let there = THERE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut all: Vec<(usize, usize)> =
+                    held.iter().flat_map(|(m, sizes)| [(destination(m, 0), sizes[0]), (destination(m, 1), sizes[1])]).collect();
+                all.sort_unstable();
+                assert!(all.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "no two hand-outs overlap");
                 for (m, sizes) in &held {
                     for (i, &len) in sizes.iter().enumerate() {
                         let at = destination(m, i);
@@ -2410,10 +2513,58 @@ mod tests {
         }
         state().as_mut().unwrap().reap(Instant::now() + Duration::from_secs(1));
         assert_eq!((there(base), used(title), IDLE_PIECES.load(Relaxed)), (vec![], 0, 0));
+        let whole = |pages| Buddy::new(pages).free;
+        assert!(state().as_ref().unwrap().buddy.iter().all(|b| b.free == whole(8192)), "all of it is free in the largest blocks");
+        assert!(state().as_ref().unwrap().shared.iter().all(|s| s.used.is_empty()));
         assert!(PIECE_AT.iter().all(|p| p.load(Relaxed) == 0));
         assert_eq!(BREACHES.load(Relaxed), 0);
         *state() = None;
         ARENA[1].store(0, Relaxed);
+    }
+
+    /// With tails a chunk of 1.1 MiB leaves the rest of its 2 MiB to others; without them the next one takes a new step.
+    /// A block over a step keeps its tail. What was handed out in a tail stays when the block goes.
+    #[test]
+    fn the_tail_of_a_block_is_handed_out() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        for tails in [false, true] {
+            let (title, base) = arena(64 << 20);
+            state().as_mut().unwrap().tails = tails;
+            let half = base + (512 << 20);
+            // SAFETY: maps of the title's shape, ours.
+            let take = |bytes: usize| {
+                let mut m = map(&[], &[bytes as u64]);
+                assert!(unsafe { alloc_map_locked(m.as_mut_ptr(), Locked::of(title)) }.is_ok());
+                let at = (destination(&m, 0) - half) / 1024;
+                (m, at)
+            };
+            let give = |(mut m, _): (Vec<u8>, usize)| unsafe { free_map_locked(m.as_mut_ptr(), Locked::of(title)) };
+            let first = take(1100 << 10);
+            let second = take(512 << 10);
+            let small = take(5000);
+            assert_eq!((first.1, second.1, small.1), if tails { (0, 1536, 1152) } else { (0, 2048, 2560) });
+            assert_eq!(there(half), if tails { vec![(0, 2)] } else { vec![(0, 2), (2, 2)] });
+            // 5 MiB in 6: the rest of the third step stays the block's.
+            let large = take(5 << 20);
+            assert_eq!(large.1, 8 << 10);
+            let after = take(1 << 20);
+            assert!(after.1 < 8 << 10, "not in the large block's last step: {}", after.1);
+            give(first);
+            give(large);
+            assert_eq!(used(title), (512 << 10) + (64 << 10) + (1 << 20));
+            // The first one's place is free again and takes one of its size, though others lie in the rest of it.
+            let again = take(1100 << 10);
+            assert_eq!(again.1, 0);
+            // The first step holds 27 pages now, the one after it 16: what fits in both goes to the fuller one.
+            let last = take(200 << 10);
+            assert_eq!(last.1, if tails { 1280 } else { 2816 });
+            for m in [second, small, after, again, last] {
+                give(m);
+            }
+            assert_eq!((used(title), BREACHES.load(Relaxed)), (0, 0));
+            *state() = None;
+            ARENA[1].store(0, Relaxed);
+        }
     }
 
     /// With Metal's own buffers in a real reservation: a piece is out of the GPU's memory until a lookup hands it to GPU
@@ -2576,7 +2727,7 @@ mod tests {
 
         settle_resting(
             &mut resting,
-            |page, _| page % 2 == 0,
+            |page, _, _| page % 2 == 0,
             |page, _, _| {
                 released[released_count] = page;
                 released_count += 1;
@@ -2592,7 +2743,7 @@ mod tests {
         for _ in 0..32 {
             settle_resting(
                 &mut resting,
-                |_, _| true,
+                |_, _, _| true,
                 |_, _, _| panic!("in-flight entries must remain"),
             );
             assert_eq!(resting.capacity(), capacity);
