@@ -12,6 +12,7 @@ pub(crate) mod format;
 pub(crate) mod governor;
 pub(crate) mod memory;
 pub(crate) mod mipcard;
+pub(crate) mod one_address;
 pub(crate) mod pages;
 pub(crate) mod places;
 pub(crate) mod poolheap;
@@ -1072,6 +1073,9 @@ impl Metal {
                     resident_mib = used_bytes >> 20,
                     "metal lazy residency (SILICA_METAL_LAZY_RESIDENCY): steps of large title commits, and those made resident because something used them"
                 );
+            }
+            if let Some([buffers, bytes, left, read_only, ns]) = one_address::changed() {
+                tracing::info!(frame, buffers, mib = bytes >> 20, left, read_only, ms = ns / 1_000_000, "metal one address (SILICA_METAL_ONE_ADDRESS): the title's buffers given one of their own, their size, those left over several wraps, those the GPU does not write left so, and the time it took in all");
             }
             if hitch_ms() != 0 {
                 // Each wrap that is a buffer of its own is an allocation the

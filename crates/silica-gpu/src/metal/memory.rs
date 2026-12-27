@@ -43,6 +43,47 @@ pub(crate) struct Wrap {
     /// mac (`SILICA_METAL_LAZY_RESIDENCY`): true while this wrap's buffer
     /// is not resident: a step of a large commit that nothing has used yet.
     pub(crate) lazy: AtomicBool,
+    /// mac (`SILICA_METAL_ONE_ADDRESS`, [`one_wrap`]): set in a wrap made in the place of several, and in what is left of
+    /// those: what was there before, for when a part of it is released.
+    pub(crate) cut: Option<Cut>,
+}
+
+/// What [`one_wrap`] found where a wrap lies now.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Cut {
+    /// The slices of physical sections its buffer lies over.
+    under: Vec<Under>,
+    /// Where the wraps of the title's own memory began that begin in it, and their bytes: a commit is released by its start.
+    began: Vec<(usize, usize)>,
+}
+
+impl Cut {
+    /// What of it lies in `[from, to)`.
+    fn part(&self, from: usize, to: usize) -> Cut {
+        Cut {
+            under: self.under.iter().filter_map(|s| s.part(from, to)).collect(),
+            began: self.began.iter().copied().filter(|b| (from..to).contains(&b.0)).collect(),
+        }
+    }
+}
+
+/// A slice of a physical section under a wrap that is a buffer of its own ([`one_wrap`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Under {
+    at: usize,
+    len: usize,
+    handle: Handle,
+    base_offset: usize,
+    gpu: u64,
+}
+
+impl Under {
+    /// The part of it in `[from, to)`.
+    fn part(&self, from: usize, to: usize) -> Option<Under> {
+        let (at, end) = (self.at.max(from), (self.at + self.len).min(to));
+        let off = at.wrapping_sub(self.at);
+        (at < end).then(|| Under { at, len: end - at, handle: self.handle, base_offset: self.base_offset + off, gpu: self.gpu + off as u64 })
+    }
 }
 
 impl Wrap {
@@ -535,6 +576,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
                 owned: false,
                 touched: AtomicBool::new(true),
                 lazy: AtomicBool::new(false),
+                cut: None,
             },
             None,
         )
@@ -555,6 +597,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
                 owned: true,
                 touched: AtomicBool::new(true),
                 lazy: AtomicBool::new(false),
+                cut: None,
             },
             Some((m, made.handle)),
         )
@@ -923,6 +966,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
                 owned: false,
                 touched: AtomicBool::new(true),
                 lazy: AtomicBool::new(false),
+                cut: None,
             },
             None,
         )
@@ -943,6 +987,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
                 owned: true,
                 touched: AtomicBool::new(true),
                 lazy: AtomicBool::new(false),
+                cut: None,
             },
             Some((m, made.handle)),
         )
@@ -1032,6 +1077,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
         if map
             .get(&at)
             .is_some_and(|w| w.len == len && w.handle == handle && w.base_offset == base_offset && w.gpu == gpu)
+            || under_one(&map, Under { at, len, handle, base_offset, gpu })
         {
             return;
         }
@@ -1064,6 +1110,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                 owned: false,
                 touched: AtomicBool::new(false),
                 lazy: AtomicBool::new(lazy),
+                cut: None,
             },
         );
         WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
@@ -1151,7 +1198,7 @@ fn wrap_range(m: &super::Metal, at: usize, len: usize, who: usize, lazy: bool) {
         // mac: without the slot builders' lock while the range overlaps no wrap ([`wrap_fast`]).
         let _building = (!fast).then(|| BUILDING.write().unwrap_or_else(|e| e.into_inner()));
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        if map.get(&at).is_some_and(|w| w.len == len) {
+        if map.get(&at).is_some_and(|w| w.len == len) || cut_up(&map, at, len) {
             return;
         }
         if fast && has_overlap(&map, at, len) {
@@ -1189,6 +1236,7 @@ fn wrap_range(m: &super::Metal, at: usize, len: usize, who: usize, lazy: bool) {
                         owned: true,
                         touched: AtomicBool::new(false),
                         lazy: AtomicBool::new(lazy),
+                        cut: None,
                     },
                 );
                 WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
@@ -1268,6 +1316,248 @@ fn with_others_writable<T>(at: usize, len: usize, make: impl FnOnce() -> T) -> T
         // did not fault into `watch`; mark trackers over the range dirty.
         crate::watch::notify_written(from, bytes);
     }
+    made
+}
+
+fn slice_wrap(s: &Under, id: Option<u32>, lazy: bool) -> Wrap {
+    Wrap {
+        len: s.len,
+        handle: s.handle,
+        base_offset: s.base_offset,
+        gpu: s.gpu,
+        id,
+        wrap_id: next_wrap_id(),
+        owned: false,
+        touched: AtomicBool::new(false),
+        lazy: AtomicBool::new(lazy),
+        cut: None,
+    }
+}
+
+/// A buffer of its own over the title's `[from, end)`, as a wrap that holds `[from, to)`: `end` is where the last page does.
+fn own_wrap(m: &super::Metal, from: usize, to: usize, end: usize, touched: bool, cut: Cut) -> Option<Wrap> {
+    let lazy = lazy_residency();
+    let w = wrap_writable(m, from, end - from, lazy)?;
+    if lazy {
+        LAZY[0].fetch_add(1, Ordering::Relaxed);
+        LAZY[3].fetch_add((end - from) as u64, Ordering::Relaxed);
+    }
+    Some(Wrap {
+        len: to - from,
+        handle: w.handle,
+        base_offset: 0,
+        gpu: w.gpu,
+        id: super::pages::added(from as u64, (end - from) as u64, w.gpu, lazy.then_some(w.handle)),
+        wrap_id: next_wrap_id(),
+        owned: true,
+        touched: AtomicBool::new(touched),
+        lazy: AtomicBool::new(lazy),
+        cut: Some(cut),
+    })
+}
+
+/// `[from, to)` stays when the rest of the wrap over it that [`one_wrap`] made is released: the slices under it are wrapped
+/// as such again, and the title's own memory between them as a buffer of its own.
+fn wrap_again(map: &mut BTreeMap<usize, Wrap>, from: usize, to: usize, cut: &Cut, touched: bool) {
+    let mut own = Vec::new();
+    let mut here = from;
+    for s in &cut.under {
+        own.push((here, s.at));
+        here = s.at + s.len;
+        let lazy = section_waits(s.handle);
+        let id = super::pages::added(s.at as u64, s.len as u64, s.gpu, lazy.then_some(s.handle));
+        map.insert(s.at, Wrap { touched: AtomicBool::new(touched), ..slice_wrap(s, id, lazy) });
+        WRAPPED.fetch_add(s.len as u64, Ordering::Relaxed);
+    }
+    own.push((here, to));
+    for (from, to) in own.into_iter().filter(|(from, to)| from < to) {
+        // To the end of its last page, as far as there is memory: the next wrap begins where this one ends.
+        let end = to.next_multiple_of(64 << 10).min(map.get(&to).map_or(to, |next| to + next.len));
+        let Some(w) = super::metal().and_then(|m| own_wrap(m, from, to, end, touched, cut.part(from, to))) else {
+            tracing::warn!("metal one address: {from:#x}+{:#x} could not be wrapped again", to - from);
+            continue;
+        };
+        map.insert(from, w);
+        WRAPPED.fetch_add((to - from) as u64, Ordering::Relaxed);
+    }
+    WRAP_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+/// Whether slice `s` lies under a wrap made in the place of several ([`one_wrap`]), as it is.
+fn under_one(map: &BTreeMap<usize, Wrap>, s: Under) -> bool {
+    let holder = map.range(..=s.at).next_back().filter(|(start, w)| **start + w.len > s.at);
+    holder.and_then(|(_, w)| w.cut.as_ref()).is_some_and(|c| c.under.iter().any(|u| u.part(s.at, s.at + s.len) == Some(s)))
+}
+
+/// Whether `[at, at + len)` was wrapped and [`one_wrap`] has made room in it since: wraps hold all of it.
+fn cut_up(map: &BTreeMap<usize, Wrap>, at: usize, len: usize) -> bool {
+    let first = map.range(..=at).next_back().filter(|(start, w)| **start + w.len > at);
+    let Some((mut here, mut cut)) = first.map(|(start, _)| (*start, false)) else { return false };
+    while here < at + len {
+        let Some(w) = map.get(&here) else { return false };
+        cut |= w.cut.is_some();
+        here += w.len;
+    }
+    cut
+}
+
+/// How [`one_wrap`] found a range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum One {
+    /// One wrap holds it, or slices of a section that follow each other: it has one address.
+    Already,
+    /// Not all of it is wrapped.
+    NotAll,
+    /// It has a wrap of its own now: from, bytes, how many wraps held it before, and whether they were slices of sections.
+    Made(usize, usize, usize, bool),
+    /// It is left as it was: too long, or Metal refused the buffer.
+    Left,
+}
+
+/// The wraps that hold `[lo, hi)` as (start, end), or how else it is held.
+fn holders(map: &BTreeMap<usize, Wrap>, lo: usize, hi: usize) -> Result<Vec<(usize, usize)>, One> {
+    let Some((&first, w)) = map.range(..=lo).next_back().filter(|(start, w)| **start + w.len > lo) else {
+        return Err(One::NotAll);
+    };
+    let (mut run, mut end, mut follow, mut next) = (vec![(first, first + w.len)], first + w.len, !w.owned, w.base_offset + w.len);
+    while end < hi {
+        let Some(n) = map.get(&end) else { return Err(One::NotAll) };
+        follow &= !n.owned && n.handle == w.handle && n.base_offset == next;
+        next = n.base_offset + n.len;
+        run.push((end, end + n.len));
+        end += n.len;
+    }
+    if run.len() == 1 || follow { Err(One::Already) } else { Ok(run) }
+}
+
+/// mac (`SILICA_METAL_ONE_ADDRESS`, [`super::one_address`]): a title buffer `[from, to)` is held by one wrap when this
+/// returns, so the GPU reaches it under one address. Where several held it they make room for one of its own: those inside it
+/// go, the first ends where it begins, the last begins where it ends, and both stay parts of the buffers they were. What was
+/// made from them (heap slots, typed views, page table entries) is made again from the wraps there are now; work in flight
+/// keeps the old ones until it is done.
+///
+/// `slices_only`: buffers of their own are left as they are.
+pub(crate) fn one_wrap(from: usize, to: usize, slices_only: bool) -> One {
+    const PAGE: usize = 64 << 10;
+    /// A buffer longer than the first does not move the edges, and nothing longer than the second is made.
+    const MOST: [usize; 2] = [64 << 20, super::one_address::MOST as usize];
+    let Some(m) = super::metal() else { return One::Left };
+    if from < PAGE || to <= from {
+        return One::Already;
+    }
+    let look = holders(&WRAPS.read().unwrap_or_else(|e| e.into_inner()), from, to);
+    if let Err(how) = look {
+        return how;
+    }
+    // The page tables go by 64 KiB pages, so it begins with one. No other buffer of the title's is cut by the new edges: the
+    // range grows until none lies over one.
+    let (mut lo, mut hi) = (from & !(PAGE - 1), to.next_multiple_of(256));
+    for _ in 0..16 {
+        let was = (lo, hi);
+        for edge in [lo, hi] {
+            if let Some((start, len)) = crate::shadow::buffer_holding(edge as u64 - 1, 2).filter(|b| b.1 as usize <= MOST[0]) {
+                lo = lo.min(start as usize & !(PAGE - 1));
+                hi = hi.max(((start + len) as usize).next_multiple_of(256));
+            }
+        }
+        if (lo, hi) == was {
+            break;
+        }
+    }
+    let mut removed = Removed::default();
+    let made = {
+        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let run = match holders(&map, lo, hi) {
+            Ok(run) => run,
+            // The range that grew may reach memory that is not there: the buffer itself is, then.
+            Err(One::NotAll) => {
+                (lo, hi) = (from & !(PAGE - 1), to.next_multiple_of(256));
+                match holders(&map, lo, hi) {
+                    Ok(run) => run,
+                    Err(how) => return how,
+                }
+            }
+            Err(how) => return how,
+        };
+        let (first, last) = (run[0], run[run.len() - 1]);
+        let (mut was, mut touched) = (Cut::default(), false);
+        for (start, _) in &run {
+            let w = &map[start];
+            touched |= w.touched.load(Ordering::Acquire);
+            match &w.cut {
+                Some(c) => {
+                    was.under.extend(&c.under);
+                    was.began.extend(&c.began);
+                }
+                None if w.owned => was.began.push((*start, w.len)),
+                None => was.under.push(Under { at: *start, len: w.len, handle: w.handle, base_offset: w.base_offset, gpu: w.gpu }),
+            }
+        }
+        let slices = was.under.iter().map(|s| s.len).sum::<usize>() == last.1 - first.0;
+        if slices {
+            // Physical pages are mapped whole.
+            hi = hi.next_multiple_of(PAGE).min(last.1);
+        } else if slices_only {
+            return One::Left;
+        }
+        let end = hi.next_multiple_of(PAGE).min(last.1);
+        if end - lo > MOST[1] {
+            return One::Left;
+        }
+        let Some(one) = own_wrap(m, lo, hi, end, touched, was.part(lo, hi)) else { return One::Left };
+        let id = one.id;
+        remove_spans_in(&[(lo, hi - lo)], &mut removed, true);
+        let old: Vec<(usize, Wrap)> = run.iter().filter_map(|&(start, _)| Some((start, map.remove(&start)?))).collect();
+        map.insert(lo, one);
+        // What is left of the first and the last.
+        let mut kept = Vec::new();
+        for (start, from, to) in [(first.0, first.0, lo), (last.0, hi, last.1)] {
+            let Some((_, w)) = old.iter().find(|(at, _)| *at == start).filter(|_| from < to) else { continue };
+            let (off, lazy) = (from - start, w.lazy.load(Ordering::Acquire));
+            let gpu = w.gpu + off as u64;
+            let id = super::pages::added(from as u64, (to - from) as u64, gpu, lazy.then_some(w.handle));
+            kept.push(w.handle);
+            map.insert(
+                from,
+                Wrap {
+                    len: to - from,
+                    handle: w.handle,
+                    base_offset: w.base_offset + off,
+                    gpu,
+                    id,
+                    wrap_id: next_wrap_id(),
+                    owned: w.owned,
+                    touched: AtomicBool::new(w.touched.load(Ordering::Acquire)),
+                    lazy: AtomicBool::new(lazy),
+                    cut: w.owned.then(|| was.part(from, to)),
+                },
+            );
+        }
+        // The old wraps' pages go straight to the ones that hold them now: no shader finds one without.
+        for (start, w) in old {
+            if let Some(old_id) = w.id {
+                let new = |from: u64, to: u64| {
+                    let inside = (from as usize) < end && (to as usize) > lo;
+                    if inside { id.map(|id| (id, PAGE as u32)) } else { most_of(&map, from as usize, to as usize) }
+                };
+                super::pages::moved(old_id, start as u64, w.len as u64, new);
+                removed.moved.push(old_id);
+            }
+            removed.views.extend(crate::descriptor::metal::wrap_moved(w.wrap_id));
+            if w.owned && !kept.contains(&w.handle) {
+                removed.wraps.push(w);
+            }
+        }
+        removed.any_unmapped = true;
+        removed.needs_wait = true;
+        WRAP_EPOCH.fetch_add(1, Ordering::Release);
+        MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+        One::Made(lo, hi - lo, run.len(), slices)
+    };
+    // The ids go once the GPU is through with what may name them, the objects some frames on.
+    let _ = finish_deferred(removed);
+    crate::descriptor::metal::wraps_arrived(lo as u64, (hi - lo) as u64);
     made
 }
 
@@ -1468,6 +1758,9 @@ static PRESENTS: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
 /// completed: freed once their submission token has finished on the GPU so no
 /// in-flight shader can read a reused pair slot.
 static DEFERRED_IDS: Mutex<VecDeque<(u64, Vec<u32>)>> = Mutex::new(VecDeque::new());
+/// mac: ids whose pairs still say where the memory is, as only another wrap holds it now ([`one_wrap`]): cleared and freed
+/// likewise.
+static MOVED_IDS: Mutex<VecDeque<(u64, Vec<u32>)>> = Mutex::new(VecDeque::new());
 
 fn drain_deferred_ids() {
     super::queue::advance_finished_tokens();
@@ -1477,6 +1770,14 @@ fn drain_deferred_ids() {
         while q.front().is_some_and(|(token, _)| super::queue::token_finished(*token)) {
             if let Some((_, ids)) = q.pop_front() {
                 ready.extend(ids);
+            }
+        }
+    }
+    {
+        let mut q = MOVED_IDS.lock().unwrap_or_else(|e| e.into_inner());
+        while q.front().is_some_and(|(token, _)| super::queue::token_finished(*token)) {
+            if let Some((_, ids)) = q.pop_front() {
+                ready.extend(ids.into_iter().filter(|&id| super::pages::unmap_pair(id)));
             }
         }
     }
@@ -1630,6 +1931,10 @@ struct Removed {
     wraps: Vec<Wrap>,
     ids: Vec<u32>,
     views: Vec<Handle>,
+    /// mac: ranges wrapped again, as the wrap over them went for a part of it ([`wrap_again`]).
+    back: Vec<(usize, usize)>,
+    /// mac: ids of wraps whose memory other wraps hold now ([`MOVED_IDS`]).
+    moved: Vec<u32>,
 }
 
 impl Removed {
@@ -1648,6 +1953,9 @@ pub(crate) fn take_unmap_waits() -> (u64, f64) {
 }
 
 fn finish_removed(removed: Removed) {
+    for &(at, len) in &removed.back {
+        crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
+    }
     // Wait for every command buffer submitted before removal only when a
     // removed wrap/span was ever exposed to GPU work (`translate` or page table).
     // Wraps that were never referenced by the GPU (e.g. CPU-detiled textures
@@ -1766,6 +2074,12 @@ fn finish_deferred(removed: Removed) -> Option<u64> {
     if removed.is_empty() {
         return None;
     }
+    for &(at, len) in &removed.back {
+        crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
+    }
+    if !removed.moved.is_empty() {
+        MOVED_IDS.lock().unwrap_or_else(|e| e.into_inner()).push_back((super::queue::pending_token(), removed.moved));
+    }
     let wait_token = if removed.needs_wait {
         // Lock-free FIFO token: never stalls the streaming thread on `flush_submits()`.
         let token = super::queue::pending_token();
@@ -1795,11 +2109,46 @@ fn finish_deferred(removed: Removed) -> Option<u64> {
 /// wrapped as steps that began there (which is forgotten), else the wrap
 /// starting there.
 fn whole(map: &BTreeMap<usize, Wrap>, at: usize) -> usize {
-    SPLIT.lock().unwrap_or_else(|e| e.into_inner()).remove(&at).unwrap_or_else(|| map.get(&at).map_or(1, |w| w.len))
+    if let Some(len) = SPLIT.lock().unwrap_or_else(|e| e.into_inner()).remove(&at) {
+        return len;
+    }
+    // mac ([`one_wrap`]): the wrap that began there may be one with others now, or shorter.
+    let holder = map.range(..=at).next_back().filter(|(start, w)| **start + w.len > at);
+    let began = holder.and_then(|(_, w)| w.cut.as_ref()?.began.iter().find(|b| b.0 == at));
+    began.map(|b| b.1).or_else(|| map.get(&at).map(|w| w.len)).unwrap_or(1)
 }
 
 fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed {
     remove_ranges_in(map, &[(at, len)])
+}
+
+/// The spans over any of `ranges` go; `moved`: the memory under them stays, and work in flight may still go by them.
+fn remove_spans_in(ranges: &[(usize, usize)], removed: &mut Removed, moved: bool) {
+    let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+    for &(at, len) in ranges {
+        let end = at.saturating_add(len.max(1));
+        let over: Vec<(usize, usize)> = spans.range(..(end, 0)).filter(|&(&(s, l), _)| s + l > at).map(|(&k, _)| k).collect();
+        for key in over {
+            if let Some(w) = spans.remove(&key) {
+                removed.any_unmapped = true;
+                removed.needs_wait = true;
+                if moved {
+                    removed.moved.extend(w.id);
+                    removed.views.extend(crate::descriptor::metal::wrap_moved(w.wrap_id));
+                } else {
+                    if let Some(id) = w.id
+                        && super::pages::unmap_pair(id)
+                    {
+                        removed.ids.push(id);
+                    }
+                    removed.views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
+                }
+                if w.owned {
+                    removed.wraps.push(w);
+                }
+            }
+        }
+    }
 }
 
 /// [`remove_in`] of every range `(start, length)` of `ranges`, in their
@@ -1807,28 +2156,7 @@ fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed 
 fn remove_ranges_in(map: &mut BTreeMap<usize, Wrap>, ranges: &[(usize, usize)]) -> Removed {
     let mut removed = Removed::default();
     // Spans over any of it go first (with their typed views).
-    {
-        let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
-        for &(at, len) in ranges {
-            let end = at.saturating_add(len.max(1));
-            let gone: Vec<(usize, usize)> = spans.range(..(end, 0)).filter(|&(&(s, l), _)| s + l > at).map(|(&k, _)| k).collect();
-            for key in gone {
-                if let Some(w) = spans.remove(&key) {
-                    removed.any_unmapped = true;
-                    removed.needs_wait = true;
-                    if let Some(id) = w.id
-                        && super::pages::unmap_pair(id)
-                    {
-                        removed.ids.push(id);
-                    }
-                    removed.views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
-                    if w.owned {
-                        removed.wraps.push(w);
-                    }
-                }
-            }
-        }
-    }
+    remove_spans_in(ranges, &mut removed, false);
     for &(at, len) in ranges {
         // Wraps never overlap: walking back from the end, the ones that reach
         // past `at` come first, and the first that ends before it ends the run.
@@ -1855,6 +2183,15 @@ fn remove_ranges_in(map: &mut BTreeMap<usize, Wrap>, ranges: &[(usize, usize)]) 
                 }
                 removed.views.extend(views);
                 let w_len = w.len;
+                // mac ([`one_wrap`]): what of it stays is wrapped again.
+                if let Some(cut) = &w.cut {
+                    for (from, to) in [(start, at), (end, start + w.len)] {
+                        if from < to {
+                            wrap_again(map, from, to, &cut.part(from, to), touched);
+                            removed.back.push((from, to - from));
+                        }
+                    }
+                }
                 if w.owned {
                     removed.wraps.push(w);
                 }
@@ -2107,6 +2444,7 @@ mod tests {
                         owned: true,
                         touched: AtomicBool::new(false),
                         lazy: AtomicBool::new(false),
+                        cut: None,
                     },
                 )
             })
@@ -2316,6 +2654,148 @@ mod tests {
         });
         assert!(writes.load(Ordering::Relaxed) > 2000);
         drop(t);
+    }
+
+    /// Copies `len` bytes of title memory at `va` by the GPU, through what `translate` gives, and returns them.
+    fn gpu_reads(va: usize, len: usize) -> Vec<u8> {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let m = super::super::metal().expect("Metal");
+        let size = len.next_multiple_of(64 << 10);
+        // SAFETY: a fresh allocation of ours.
+        let to = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        wrap(to, size);
+        let (from, into) = (translate(va as u64, len as u64).expect("wrapped"), translate(to as u64, len as u64).expect("wrapped"));
+        assert!(from.left >= len, "{:#x} left of {len:#x}", from.left);
+        let mut s = super::super::Stream::default();
+        s.copy((from.handle, from.offset), (into.handle, into.offset), len as u64);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        // SAFETY: ours; the GPU is through.
+        let out = unsafe { std::slice::from_raw_parts(to as *const u8, len) }.to_vec();
+        unwrap(to, size);
+        // SAFETY: as above.
+        unsafe { VirtualFree(to as *mut _, 0, MEM_RELEASE) };
+        out
+    }
+
+    #[test]
+    fn a_buffer_over_the_edge_of_two_wraps_gets_one_of_its_own() {
+        let name = "a_buffer_over_the_edge_of_two_wraps_gets_one_of_its_own";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const P: usize = 64 << 10;
+        // SAFETY: eight pages of ours, each 256 bytes told apart, and one that is never wrapped: behind the eight could lie
+        // another test's memory.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 9 * P, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        for at in (0..8 * P).step_by(4) {
+            // SAFETY: inside them.
+            unsafe { ((base + at) as *mut u32).write_volatile(at as u32 >> 8) };
+        }
+        let there = |at: usize, len: usize| -> Vec<u8> { (at..at + len).step_by(4).flat_map(|b| (b as u32 >> 8).to_le_bytes()).collect() };
+        wrap(base, 4 * P);
+        wrap(base + 4 * P, 4 * P);
+        let place = |at: usize, len: usize| translate((base + at) as u64, len as u64).expect("wrapped");
+        let (first, last) = (place(0, P), place(4 * P, P));
+        // From the third page into the sixth, whose rest is another's.
+        let (from, to) = (3 * P, 5 * P + 0x3500);
+        assert_eq!(one_wrap(base + from, base + to, true), One::Left, "buffers of their own are left when asked to");
+        assert_eq!(one_wrap(base + P, base + 2 * P, false), One::Already);
+        assert_eq!(one_wrap(base + from, base + 9 * P, false), One::NotAll);
+        assert_eq!(one_wrap(base + from, base + to, false), One::Made(base + from, to - from, 2, false));
+        let whole = place(from, to - from);
+        assert!(whole.handle != first.handle && whole.handle != last.handle);
+        for at in [from, 4 * P - 0x100, 4 * P, 5 * P, to - 0x100] {
+            let part = place(at, 0x100);
+            assert_eq!((part.handle, part.gpu), (whole.handle, whole.gpu + (at - from) as u64), "one address for {at:#x}");
+            assert_eq!(part.wrap_offset, (at - from) as u64);
+        }
+        // Those around it keep their buffers and addresses.
+        let (before, after) = (place(3 * P - 0x100, 0x100), place(to, 0x100));
+        assert_eq!((before.handle, before.gpu), (first.handle, first.gpu + (3 * P - 0x100) as u64));
+        assert_eq!((after.handle, after.gpu, after.wrap_offset), (last.handle, last.gpu + (to - 4 * P) as u64, 0));
+        assert_eq!(gpu_reads(base + from, to - from), there(from, to - from));
+        assert_eq!(gpu_reads(base, 3 * P), there(0, 3 * P));
+        assert_eq!(gpu_reads(base + to, 8 * P - to), there(to, 8 * P - to));
+        assert_eq!(one_wrap(base + from, base + to, false), One::Already, "once is enough");
+        // The same commits again change nothing.
+        wrap(base, 4 * P);
+        assert_eq!(place(from, to - from).wrap_id, whole.wrap_id, "a commit wrapped before is left with the room made in it");
+        // A later buffer over one of its edges gets its own in turn.
+        assert_eq!(one_wrap(base + 5 * P, base + 6 * P, false), One::Made(base + 5 * P, P, 2, false));
+        assert_eq!(place(from, 2 * P).handle, whole.handle, "what is left of the first stays where it was");
+        assert_eq!(gpu_reads(base + 5 * P, P), there(5 * P, P));
+        let gone = |from: usize, to: usize| (from..to).step_by(P / 2).all(|at| translate((base + at) as u64, 4).is_none());
+        unwrap(base, 8 * P);
+        assert!(gone(0, 8 * P));
+        // One of the two commits is released by its start: all of it goes, and nothing of the other.
+        for second in [false, true] {
+            wrap(base, 4 * P);
+            wrap(base + 4 * P, 4 * P);
+            assert_eq!(one_wrap(base + from, base + to, false), One::Made(base + from, to - from, 2, false));
+            let (freed, left) = if second { ((4 * P, 8 * P), (0, 4 * P)) } else { ((0, 4 * P), (4 * P, 8 * P)) };
+            unwrap(base + freed.0, 0);
+            assert!(gone(freed.0, freed.1), "all of the commit released, second: {second}");
+            assert!((left.0..left.1).step_by(0x100).all(|at| translate((base + at) as u64, 0x100).is_some()), "second: {second}");
+            assert_eq!(gpu_reads(base + left.0, left.1 - left.0), there(left.0, left.1 - left.0), "second: {second}");
+            unwrap(base + left.0, 0);
+            assert!(gone(0, 8 * P), "the other one too, second: {second}");
+        }
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn a_buffer_over_scattered_pages_gets_one_of_its_own_until_one_goes() {
+        let name = "a_buffer_over_scattered_pages_gets_one_of_its_own_until_one_goes";
+        if super::super::metal().is_none() || !crate::watch::wine_darwin() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const P: usize = 64 << 10;
+        let heap = crate::alias::MetalPhysicalHeap::new(6 * P).expect("MetalPhysicalHeap");
+        // SAFETY: fresh pages to show `heap`'s at.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * P, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let shows = [4usize, 5, 0, 1];
+        let slice = |k: usize| {
+            let (handle, offset, gpu) = heap.slice(shows[k] * P);
+            wrap_slice(base + k * P, P, handle, offset, gpu);
+        };
+        for (k, page) in shows.iter().enumerate() {
+            // SAFETY: our view, and `heap` outlives it.
+            assert!(unsafe { heap.alias_view(base + k * P, page * P, P) });
+            slice(k);
+            // SAFETY: inside it.
+            unsafe { std::slice::from_raw_parts_mut((base + k * P) as *mut u8, P) }.fill(0x10 + k as u8);
+        }
+        let section = |k: usize| heap.slice(shows[k] * P).2;
+        let place = |k: usize, n: usize| translate((base + k * P) as u64, (n * P) as u64).expect("wrapped");
+        assert_eq!(one_wrap(base, base + 2 * P, true), One::Already, "pages that follow each other");
+        assert_eq!(one_wrap(base, base + 4 * P, true), One::Made(base, 4 * P, 4, true));
+        let whole = place(0, 4);
+        assert!((0..4).all(|k| place(k, 1).gpu == whole.gpu + (k * P) as u64 && place(k, 1).gpu != section(k)));
+        let bytes: Vec<u8> = (0..4).flat_map(|k| vec![0x10 + k; P]).collect();
+        assert_eq!(gpu_reads(base, 4 * P), bytes);
+        slice(1);
+        assert_eq!(place(0, 4).wrap_id, whole.wrap_id, "the same page mapped there again changes nothing");
+        // The second page goes: the others are views of their section again.
+        unwrap(base + P, P);
+        assert!(translate((base + P) as u64, 4).is_none());
+        assert!([0usize, 2, 3].iter().all(|&k| place(k, 1).gpu == section(k)));
+        assert_eq!(one_wrap(base, base + 4 * P, true), One::NotAll);
+        slice(1);
+        assert!(matches!(one_wrap(base, base + 4 * P, true), One::Made(..)), "and all of them one again with it");
+        assert_eq!(gpu_reads(base, 4 * P), bytes);
+        unwrap(base, 4 * P);
+        assert!((0..4).all(|k| translate((base + k * P) as u64, 4).is_none()));
+        drop(heap);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

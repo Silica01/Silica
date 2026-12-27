@@ -379,6 +379,15 @@ pub use physical_runs::{
 pub fn title_memory_committed(at: usize, len: usize) {
     if metal::on() && at != 0 {
         metal::memory::wrap(at, len);
+        metal::one_address::mapped(at, len);
+    }
+}
+
+/// mac (`SILICA_METAL_ONE_ADDRESS`): the title mapped physical pages at `[at, at + len)`, all of them now.
+#[cfg(windows)]
+pub fn title_pages_mapped(at: usize, len: usize) {
+    if at != 0 {
+        metal::one_address::mapped(at, len);
     }
 }
 

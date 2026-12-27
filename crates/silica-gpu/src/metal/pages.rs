@@ -469,6 +469,21 @@ pub(crate) fn unmap(id: u32, va: u64, len: u64, best: impl Fn(u64, u64) -> Optio
     (true, was.exposed)
 }
 
+/// The pages wrap `id` (`len` bytes at `va`) holds go to the wraps `to` names (page start and end; the id and the bytes of the
+/// page it holds), each in one step, and its pair stays as it is: work in flight may have read it. The caller has it cleared
+/// ([`unmap_pair`]) once that is done.
+pub(crate) fn moved(id: u32, va: u64, len: u64, to: impl Fn(u64, u64) -> Option<(u32, u32)>) {
+    let mut o = owners();
+    for (page, _) in pages(va, len) {
+        let Some(entry) = o.entry(page, false) else { continue };
+        if o.owner(entry) & 0xffff_ffff == u64::from(id + 1) {
+            let start = page << PAGE_SHIFT;
+            let next = to(start, start + (1 << PAGE_SHIFT)).filter(|(other, _)| o.ids.get(*other as usize).is_some_and(Option::is_some));
+            o.own(entry, next);
+        }
+    }
+}
+
 /// Allocates a descriptor-heap pair slot (`len` bytes at GPU address `gpu`)
 /// for a multi-wrap span backing a root SRV/UAV, without altering page-table
 /// ownership of the constituent 64 KiB pages.

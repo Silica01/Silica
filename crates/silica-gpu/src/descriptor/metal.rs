@@ -3631,6 +3631,40 @@ fn typed_view(
 pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
     note_gone(wrap_id);
     forget_uses(wrap_id);
+    typed_gone(wrap_id)
+}
+
+/// mac (`crate::metal::memory::one_wrap`): what wrap `wrap_id` held is still there and other wraps hold it from now on. The
+/// slots made from it are made again before the next work that uses their heap, and stay as they are until then: work in
+/// flight reads them. Its typed views are returned to be buried.
+pub(crate) fn wrap_moved(wrap_id: u64) -> Vec<Handle> {
+    note_gone(wrap_id);
+    let list = use_shard(wrap_id).lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|u| u.remove(&wrap_id));
+    if let Some(list) = list {
+        let heaps: HashMap<usize, Arc<MetalHeap>> = {
+            let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+            live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
+        };
+        for (heap, chunk) in list {
+            let Some(h) = heaps.get(&heap) else { continue };
+            let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
+            let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(h.count as usize);
+            let again: Vec<u32> =
+                (first..last).filter(|&slot| h.slot_wraps[slot].load(Ordering::Relaxed) == wrap_id).map(|slot| slot as u32).collect();
+            for &slot in &again {
+                h.keys[slot as usize].store(FORGOTTEN_KEY, Ordering::Release);
+            }
+            if !again.is_empty() {
+                h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&again);
+                h.forgotten_epoch.store(u64::MAX, Ordering::Release);
+            }
+        }
+    }
+    typed_gone(wrap_id)
+}
+
+/// The typed views of wrap `wrap_id`, no longer kept.
+fn typed_gone(wrap_id: u64) -> Vec<Handle> {
     let mut views = Vec::new();
     if let Some(removed) = typed_shard(wrap_id)
         .write()

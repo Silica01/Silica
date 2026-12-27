@@ -1303,6 +1303,14 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    let mapped = map_pages(address, n, pages);
+    if !mapped.is_null() && !pages.is_null() {
+        silica_gpu::title_pages_mapped(address as usize, n * PAGE);
+    }
+    mapped
+}
+
+fn map_pages(address: *mut c_void, n: usize, pages: *const usize) -> *mut c_void {
     let base = address as usize;
     // mac: stage 2's counts (`SILICA_ALIAS_PHYSICAL` set), else nothing.
     let counting = silica_gpu::physical_counts();
@@ -1412,6 +1420,8 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    // mac: the ranges mapped, joined where they follow each other.
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
     for i in 0..n {
         // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
         let (address, page) = unsafe {
@@ -1424,9 +1434,18 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
                 },
             )
         };
-        if XMemMapPhysicalPages(address, 1, page).is_null() {
+        if map_pages(address, 1, page).is_null() {
             return 0;
         }
+        if !page.is_null() {
+            match ranges.last_mut() {
+                Some((at, len)) if *at + *len == address as usize => *len += PAGE,
+                _ => ranges.push((address as usize, PAGE)),
+            }
+        }
+    }
+    for (at, len) in ranges {
+        silica_gpu::title_pages_mapped(at, len);
     }
     1
 }
@@ -1524,6 +1543,8 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         if off < len {
             return false;
         }
+        drop(physical);
+        silica_gpu::title_pages_mapped(to, len);
     }
     if let Some(tally) = tally {
         silica_gpu::physical_pages_changed(tally);

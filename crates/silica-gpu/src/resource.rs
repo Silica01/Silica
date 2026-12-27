@@ -2558,6 +2558,8 @@ fn hand_out_resource(
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
+        // mac (`SILICA_METAL_ONE_ADDRESS`): the flag of a resource unordered access views may be made of.
+        crate::metal::one_address::made(at, resource.data() as u64, desc.width, desc.flags & UNORDERED != 0);
     } else if host_desc(&desc).is_some() {
         // Another texture's copy-back pending there no longer lands.
         crate::texback::replaced(resource.data() as usize);
@@ -2767,6 +2769,7 @@ impl Drop for Resource {
                 std::ptr::from_ref::<Resource>(self) as usize,
                 self.data() as u64,
             );
+            crate::metal::one_address::gone(std::ptr::from_ref::<Resource>(self) as usize, self.data() as u64);
         }
     }
 }
