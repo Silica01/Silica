@@ -64,8 +64,12 @@ export SILICA_UPSCALER_MODE=${SILICA_UPSCALER_MODE:-quality}
 # 21 Dec: frame generation off. With it, present() waits 25-31 ms a frame for its two drawables on the submit
 # thread, the title starts its next frame late and the GPU idles 7.7 ms a frame (trace 0014); off: 0.6 ms
 # (trace 0028), 22.9 -> 26.3 fps, GPU 41.5 -> 36.4 ms. PRESENT_DEPTH=2 did not help (0034: 22.3 fps).
-# bench-logs/idle-trace-2026-12-21-0014/summary.md. SILICA_METALFX_FG=1 puts it back.
-export SILICA_METALFX_FG=${SILICA_METALFX_FG:-0}
+# bench-logs/idle-trace-2026-12-21-0014/summary.md.
+# Since 0.2.0 on: the generated frame is made and shown beside the next one by now (MTL4_PRESENT below), and by programs of
+# our own (METALFX_FG_OWN). SILICA_METALFX_FG=0 turns it off.
+export SILICA_METALFX_FG=${SILICA_METALFX_FG:-1}
+# The pipelines are built before the game starts: some minutes the first time, later only missing ones. 0 turns it off.
+export SILICA_PREWARM=${SILICA_PREWARM:-full}
 # Float fix-ups the translation can prove unnecessary left out: bit for bit the
 # same picture, ~1.5-2 ms GPU a frame less (balcony A/B, 2026-12-10).
 export SILICA_FAST_MATH=${SILICA_FAST_MATH:-1}
@@ -132,11 +136,12 @@ export SILICA_SHADOW_26=${SILICA_SHADOW_26:-1}
 # 27 Dec: on again on an M5 with macOS 27, where it has been played: 76 runs, 424 minutes in the world, no GPU error. What
 # caused the stalls is gone (MTL4_PRESENT_QUEUE below), and that tester's next black picture came with Metal 3. With Metal 3
 # a player's M5 hung within three minutes in the world (26 Dec) and stayed without a picture: macOS ignores a queue after
-# its second hang, and only the Metal 4 path makes a new one. Other Macs stay on Metal 3: GPU hangs with a Metal 4 path
-# have been reported from M3 and M4. The launcher decides the same way (metal4Default).
+# its second hang, and only the Metal 4 path makes a new one. Since 0.2.0 on every Mac with macOS 27: it has been played on
+# an M5 only, and GPU hangs with other Metal 4 paths have been reported from M3 and M4; SILICA_METAL4_CMD=0 or the
+# launcher's switch goes back to Metal 3. The launcher decides the same way (metal4Default).
 if [ -z "${SILICA_METAL4_CMD:-}" ]; then
-    case "$(sysctl -n machdep.cpu.brand_string):$(sw_vers -productVersion)" in
-        "Apple M5"*:<27->*) SILICA_METAL4_CMD=1 ;;
+    case "$(sw_vers -productVersion)" in
+        <27->*) SILICA_METAL4_CMD=1 ;;
         *) SILICA_METAL4_CMD=0 ;;
     esac
 fi

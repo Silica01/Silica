@@ -160,13 +160,8 @@ let outputs = [
     Choice(label: "1440p", value: "2560x1440"),
 ]
 
-/// Metal 4 where it has been played: on an M5 with macOS 27 (start-game.zsh decides the same way).
-let metal4Default: Bool = {
-    var name = [CChar](repeating: 0, count: 64), size = 64
-    guard sysctlbyname("machdep.cpu.brand_string", &name, &size, nil, 0) == 0 else { return false }
-    let chip = name.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
-    return chip.hasPrefix("Apple M5") && ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
-}()
+/// Metal 4 on every Mac with macOS 27 (start-game.zsh decides the same way).
+let metal4Default = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
 
 /// The launcher's choices, kept between runs.
 @MainActor
@@ -174,11 +169,11 @@ final class LauncherSettings: ObservableObject {
     @AppStorage("fsr4") var fsr4 = "1"
     @AppStorage("upscalerMode") var mode = "quality"
     @AppStorage("output") var output = "1920x1080"
-    @AppStorage("frameGen") var frameGen = false
+    @AppStorage("frameGen") var frameGen = true
     @AppStorage("metal4") var metal4 = metal4Default
     @AppStorage("gpuTimes") var gpuTimes = false
     @AppStorage("texCompress") var texCompress = false
-    @AppStorage("prebuild") var prebuild = false
+    @AppStorage("prebuild") var prebuild = true
     /// The memory profile: a set's name (tools/macos/sets), or empty for the start script's own.
     @AppStorage("memory") var memory = ""
     @AppStorage(Language.key) private var chosenLanguage = ""
@@ -735,7 +730,7 @@ struct Workshop: View {
             VStack(alignment: .leading, spacing: 24) {
                 Text(tr("Technik", "Advanced", "Avancé")).font(Theme.poster(40)).foregroundStyle(Theme.paper)
                 Group {
-                    SwitchRow(title: "Metal 4", detail: tr("Neuer Befehlsweg zur GPU, auf dem M5 Standard. Bei schwarzem Bild oder Standbildern ausschalten.", "New command path to the GPU, the default on an M5. Turn it off if the picture is black or freezes.", "Nouvelle voie de commande vers le GPU, par défaut sur un M5. À désactiver si l’image est noire ou se fige."), on: $settings.metal4)
+                    SwitchRow(title: "Metal 4", detail: tr("Neuer Befehlsweg zur GPU, ab macOS 27 Standard. Bei schwarzem Bild oder Standbildern ausschalten.", "New command path to the GPU, the default from macOS 27 on. Turn it off if the picture is black or freezes.", "Nouvelle voie de commande vers le GPU, par défaut à partir de macOS 27. À désactiver si l’image est noire ou se fige."), on: $settings.metal4)
                     MemoryRow(memory: $settings.memory)
                     SwitchRow(title: tr("Pipelines vor dem Start bauen", "Build pipelines before the start", "Construire les pipelines avant le démarrage"),
                               detail: tr("Beim ersten Mal rund 6 Minuten, danach nur fehlende. Weniger Hänger im Spiel.", "About 6 minutes the first time, later only missing ones. Fewer hitches in the game.", "Environ 6 minutes la première fois, ensuite seulement ceux qui manquent. Moins de saccades en jeu."), on: $settings.prebuild)
