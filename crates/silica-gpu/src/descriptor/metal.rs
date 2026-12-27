@@ -2499,12 +2499,20 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
         Some(d) if !unordered && d[1] == 4 => d[4],
         _ => 0,
     };
-    let t = match desc.map(|d| d[0]) {
-        Some(dxgi) if dxgi != 0 => crate::metal::texture::texture_as_viewed(resource, dxgi, Some(first))?,
-        _ => crate::metal::texture::texture_viewed(resource, first)?,
+    let find = || match desc.map(|d| d[0]) {
+        Some(dxgi) if dxgi != 0 => crate::metal::texture::texture_as_viewed(resource, dxgi, Some(first)),
+        _ => crate::metal::texture::texture_viewed(resource, first),
     };
+    let t = find()?;
     meta.revisit = crate::metal::texture::take_deferred();
-    texture_entry_of(t, resource, desc, unordered, meta)
+    let entry = texture_entry_of(t.clone(), resource, desc, unordered, meta);
+    if entry.is_none() && t.wants_views() {
+        // mac (`SILICA_METAL_TEX_COMPRESS`): refused for want of pixel-format views; found again, it is made with them.
+        let t = find()?;
+        meta.revisit = crate::metal::texture::take_deferred();
+        return texture_entry_of(t, resource, desc, unordered, meta);
+    }
+    entry
 }
 
 /// [`texture_entry`] of the texture `t` found for `resource` (null: a mip
