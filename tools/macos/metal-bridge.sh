@@ -2746,10 +2746,12 @@ static NTSTATUS panel(void *p)
     return 0;
 }
 
+#include "gpu-brake.h"
 // The panels shown, over the picture in `target`: each in its place.
 static void draw_panels(id<MTLRenderCommandEncoder> encoder, id<MTLTexture> target)
 {
     if (!panel_pipeline || !panel_opaque_pipeline) return;
+    gb_draw(encoder, target);
     id<MTLTexture> snap[PANELS];
     u64 pplace[PANELS], pinset[PANELS];
     int shown = 0;
