@@ -101,7 +101,7 @@ To quit: the game's own menu, or close the window. If it hangs:
 | Render size | The game's own (quality, 0.667 of the output a side), scaled up by MetalFX temporal |
 | Frame generation | On (macOS 26 or newer): MetalFX makes a frame between every two, with motion clean-up |
 | Frame-rate cap | The game's own (30) |
-| Lighting | Ray-traced lighting off (it needs replacement shaders, which Silica does not ship): the game's translated shaders with the stand-in lighting |
+| Lighting | Ray-traced lighting off (it needs tracing replacement shaders, which Silica does not ship): the game's translated shaders with the stand-in lighting |
 | Quality levels | The game's own for every setting |
 | Frame-rate counter | On |
 | Controls | PC keyboard and mouse; click the window to capture the mouse, F8 or Option+Esc releases it; Force Touch trackpad pressure is throttle and brake while driving; game pads work; a DualSense paired over Bluetooth is read natively (`SILICA_DUALSENSE=1`: PlayStation symbols, adaptive triggers, light bar, touchpad on the map, F10 → DualSense) |

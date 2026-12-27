@@ -95,7 +95,7 @@ Everything below has a working default; change it only if your Mac or your taste
 | What | How | Default |
 |---|---|---|
 | **Settings menu over the game** | **F10** (fn+F10 on a Mac keyboard), or a pad's **View + Menu** together | on (`SILICA_SETTINGS_MENU=0` turns it off) |
-| **Ray-traced lighting** | Needs tracing replacement shaders, which Silica does not ship (see [shaders/replace](shaders/replace/README.md)). Without them the launcher runs `RAYS=0`: the translated shaders with the stand-in lighting. With replacements in place rays come on by default and `RAYS=0` turns them off | off (no replacements shipped) |
+| **Ray-traced lighting** | Needs tracing replacement shaders, which Silica does not ship (see [shaders/replace](shaders/replace/README.md)). Without them the launcher runs `RAYS=0`: the translated shaders with the stand-in lighting. With replacements in place rays come on by default and `RAYS=0` turns them off | off (no tracing replacements shipped) |
 | **Global illumination** | `SILICA_GI_QUALITY=low\|medium\|high\|ultra` (wins over the menu). With rays on, **low makes shadow edges flicker**: keep medium or higher | `settings.ini` (medium with rays) |
 | **Render size** | `SILICA_UPSCALER_MODE=quality\|balanced\|performance\|ultra performance`, or F10 > Upscaler mode | `settings.ini` (balanced with rays) |
 | **Output resolution** | F10 > Resolution (takes effect at the next start), or `SILICA_RESOLUTION=1920x1080` | 1280x720 (`repro-native.sh`), 1920x1080 (`play-logged.sh`) |
@@ -152,7 +152,7 @@ A `SILICA_*` variable you set before a launcher wins over the launcher's default
 | `crates/silica-formats` | Texture layouts and codecs |
 | `crates/silica-game` | What is specific to the supported title build: hooks and settings fields |
 | `crates/silica-metal-host`, `crates/silica-metal-proto` | The macOS side of the Metal bridge and its protocol |
-| `shaders/replace` | The replacement-shader format and heap include (no replacements are shipped) |
+| `shaders/replace` | The replacement-shader format and heap include (five compute replacements of our own are shipped, none for ray tracing) |
 | `tools/macos` | Setup, the Wine build and its patches, launchers, `metal-bridge.sh`, the test runner |
 
 ## Development

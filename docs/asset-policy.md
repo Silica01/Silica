@@ -24,11 +24,12 @@ The repository ships one data file and no shaders made from a title's programs.
 * `crates/silica-formats/src/bcpack-tables.bin`: the BCPack texture format's
   constant tables. Nothing decodes without them and they cannot be derived.
   `SILICA_BCPACK_TABLES=<file>` reads another copy instead.
-* `shaders/replace/` holds only the replacement-shader format
-  (`shaders/replace/README.md`) and a heap layout include. The folder is exempt
+* `shaders/replace/` holds the replacement-shader format
+  (`shaders/replace/README.md`), a heap layout include and five compute
+  shaders written for Silica (GPL-3.0-or-later). The folder is exempt
   from the static checks so that replacement HLSL a user writes for their own
   use can be built from it (`<hash>.<stage>.hlsl`, with optional `.interface`
-  and `.views` files); Silica ships none.
+  and `.views` files). Nothing taken from the title goes in it.
 
 ## Enforcement
 

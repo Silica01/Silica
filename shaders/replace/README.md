@@ -1,6 +1,31 @@
 # Replacement shaders
 
-Silica ships no replacement shaders. This folder holds the format description below and
+## Our own compute shaders
+
+Five `.compute.hlsl` files here were written for Silica from what each program does. They were compared with the translation value by value, on
+made-up inputs of the game's sizes and formats (M5, 2026-12-26): the same results but for rounding, and for the two
+faults of the translation below. Times are of one dispatch there. In the game, driving, the five take 0.87 ms
+of a frame in place of 1.63 ms; the frame as a whole is no shorter by more than the runs scatter.
+
+| Program | Work | Time |
+|---|---|---|
+| `488b12f581b37bfc` | Which pixels were hidden a frame ago | -37 % |
+| `fd46520032208bed` | How bright the picture is, by place | -44 % |
+| `117143a278e9a631` | How much of the sky a pixel sees | -31 % |
+| `8cb27ccf2d50c606` | The probes' light over time and neighbours | -57 % |
+| `577248728544d74b` | Half-size light and haze over the picture | -56 % |
+
+- `fd46520032208bed`: the translation adds up what 64 threads counted without waiting for the other half of them, so
+  one or two in a hundred of its values come out wrong, at random. The replacement waits.
+- `8cb27ccf2d50c606`: the console multiplies by infinity to get a hard limit; Metal's fast math drops that, so in the
+  translation old light is never held back. The replacement compares.
+
+They are built with the DXC that comes with the FSR 4 extra (or one `SILICA_HELPER_DXC` names) when Silica itself is
+built. Without one the translations run. The start script names all five; `SILICA_SHADER_REPLACE=` (empty) leaves them out.
+
+## Other replacements
+
+Beyond these five, Silica ships no replacement shaders. This folder otherwise holds the format description below and
 `view_heap_layout.hlsli`, the heap layout include a replacement uses. Without replacements every program runs as
 translated, and the ray-traced lighting (`tools/macos/rays.sh`) stays off: it needs tracing replacements for the
 title's lighting programs. To use replacements of your own, put them here (or anywhere, with

@@ -43,7 +43,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[(
 /// Directories exempted from the static checks, with a reason.
 const EXEMPT_DIRS: &[(&str, &str)] = &[(
     "shaders/replace/",
-    "replacement shaders a user supplies (none are shipped): HLSL of their own, keyed by program hash",
+    "replacement shaders: five written for Silica, and HLSL a user supplies, keyed by program hash",
 )];
 
 /// Unchanged releases of other projects' C libraries. Their C sources, build lists and licence files pass, with the hex

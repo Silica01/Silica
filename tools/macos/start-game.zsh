@@ -297,8 +297,11 @@ export SILICA_AUDIO_PRIORITY=${SILICA_AUDIO_PRIORITY:-1}
 # (noise), minimum 18.9 -> 21.9 fps, hitches 9 -> 2, sound clear. Default in the code too. `all` also moves the
 # mixer (not measured); 0 turns it off.
 export SILICA_AUDIO_ECORES=${SILICA_AUDIO_ECORES:-1}
-# Replacement shaders of your own (shaders/replace/README.md): their hashes, separated by commas. None are shipped.
-export SILICA_SHADER_REPLACE=${SILICA_SHADER_REPLACE-}
+# Five compute programs of our own in place of their translations, 31 to 57 % faster each beside the translation with the
+# same inputs; two of them mend a fault of the translation (shaders/replace/README.md). They are built with the compiler
+# that comes with the FSR 4 extra; without it the translations run. Add hashes of your own with commas, or leave it
+# empty (SILICA_SHADER_REPLACE=) for none.
+export SILICA_SHADER_REPLACE=${SILICA_SHADER_REPLACE-117143a278e9a631,488b12f581b37bfc,577248728544d74b,8cb27ccf2d50c606,fd46520032208bed}
 # The console's 16-bit float math as native half operations where it rounds to nearest even (after VIctory Bogdy
 # PR #154). 12 Dec: GPU 47.6 -> 45.4 ms, 19.6 -> 21.5 fps in free play, picture checked by eye. 0 turns it off.
 export SILICA_NATIVE_F16=${SILICA_NATIVE_F16:-1}

@@ -85,7 +85,7 @@ About 80 of the title's quality levels and distances (lighting, shadows, reflect
 
 ## 3. Ray-traced lighting (`RAYS`)
 
-On the native Metal backend the title's own lighting can run on the Mac GPU's ray-tracing hardware: lamps light their own pools, shade is shade, and headlamps throw light where they point. It needs tracing **replacement shaders** for the title's lighting programs, and **Silica does not ship any** ([shaders/replace](../shaders/replace/README.md) describes the format). Without them the launcher runs as `RAYS=0`.
+On the native Metal backend the title's own lighting can run on the Mac GPU's ray-tracing hardware: lamps light their own pools, shade is shade, and headlamps throw light where they point. It needs tracing **replacement shaders** for the title's lighting programs, and **Silica does not ship any of those** ([shaders/replace](../shaders/replace/README.md) describes the format). Without them the launcher runs as `RAYS=0`.
 
 | Setting | Effect |
 |---|---|

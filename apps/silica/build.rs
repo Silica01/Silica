@@ -12,9 +12,10 @@
 //!
 //! Mac: the compiler is the helper DXC `SILICA_HELPER_DXC` names
 //! (`tools/macos/dxc-d3dmetal.sh`, over D3DMetal's `libdxcompiler`, which
-//! `DXC_LIB` names; `tools/macos/silica.sh` sets both). Without it nothing
-//! is compiled, as `crates/silica-gpu/build.rs` leaves its helper shaders
-//! out, and `SILICA_SHADER_REPLACE` then finds no folder. Flags: `-T
+//! `DXC_LIB` names; `tools/macos/silica.sh` sets both), else the DXC of the
+//! folder the FSR 4 bridge was built from. Without either nothing is
+//! compiled, and `SILICA_SHADER_REPLACE` then finds only what an earlier
+//! build made. Flags: `-T
 //! cs_6_6` (or `ps_6_6`, `vs_6_6`, `ms_6_6`), `-E main`, `-HV 2021`, `-O3`
 //! and `-DSILICA_VIEW_HEAP_SIZE=2097152u`: the Metal twin of the view heap
 //! holds 2^21 entries (`silica_shader::emit::HEAP_VIEWS`), so the one
@@ -114,6 +115,16 @@ fn parallel_jobs() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
 }
 
+/// The DXC in the folder the FSR 4 bridge was built from, which the bridge's
+/// build notes beside it.
+fn fsr4_dxc(repo: &Path) -> Option<PathBuf> {
+    let note = repo.join("target").join("metal-arm64-fsr4").join("fsr4-root");
+    println!("cargo:rerun-if-changed={}", note.display());
+    let root = std::fs::read_to_string(note).ok()?;
+    let dxc = Path::new(root.trim()).join("tools").join("bin").join("dxc");
+    dxc.is_file().then_some(dxc)
+}
+
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
@@ -124,8 +135,9 @@ fn replacements() {
     println!("cargo:rerun-if-env-changed=SILICA_HELPER_DXC");
     println!("cargo:rerun-if-env-changed=DXC_LIB");
     println!("cargo:rerun-if-env-changed=SILICA_DXC_JOBS");
-    // Mac: only a build with the helper DXC compiles them.
-    let Some(compiler) = std::env::var_os("SILICA_HELPER_DXC").filter(|d| !d.is_empty()).map(PathBuf::from) else {
+    // Mac: the helper DXC, or the one the FSR 4 bridge was built with; without either nothing is compiled.
+    let named = std::env::var_os("SILICA_HELPER_DXC").filter(|d| !d.is_empty()).map(PathBuf::from);
+    let Some(compiler) = named.or_else(|| fsr4_dxc(&repo)) else {
         return;
     };
     let Ok(entries) = std::fs::read_dir(&sources) else {
