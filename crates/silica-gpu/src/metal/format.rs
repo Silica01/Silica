@@ -229,6 +229,18 @@ pub(crate) fn view_class(f: u64) -> u64 {
     }
 }
 
+/// Whether formats `a` and `b` are the same but for sRGB: Metal makes a view
+/// of one in the other without `MTLTextureUsagePixelFormatView`.
+pub(crate) fn srgb_twins(a: u64, b: u64) -> bool {
+    use mtl::*;
+    let linear = |f: u64| match f {
+        RGBA8_UNORM_SRGB => RGBA8_UNORM,
+        BGRA8_UNORM_SRGB => BGRA8_UNORM,
+        f => view_class(f),
+    };
+    linear(a) == linear(b)
+}
+
 /// Whether Metal makes a view in format `view` of a texture in `of`:
 /// compressed formats only of their own class (the sRGB twin); Metal stops
 /// the process on any other (D3D12 takes block formats of one block size

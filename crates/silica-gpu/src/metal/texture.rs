@@ -95,6 +95,8 @@ pub(crate) struct MetalTexture {
     gpu_written: AtomicBool,
     /// Its `MTLTextureUsage`: render targets and shader writes need theirs.
     pub(crate) usage: u64,
+    /// A view it was refused for want of pixel-format views: made again with them when next looked up.
+    wants_views: AtomicBool,
     pub(crate) memory: usize,
     layout: Option<silica_formats::texture::Layout>,
     /// Per-subresource byte spans `(start, end)` in tiled memory (`slice * mips + mip`).
@@ -1781,13 +1783,15 @@ fn texture_of(memory: usize, desc: &ResourceDesc, want: Option<u32>) -> Option<A
         _ => 0,
     };
     let key = (crate::resource::memory_key(memory as u64, desc)?, class);
-    let needed = usage_for(desc);
+    // With `SILICA_METAL_TEX_COMPRESS` a texture found is not made again for want of pixel-format views (its
+    // contents would go): one a view did want them of says so itself ([`MetalTexture::lacks`]).
+    let needed = usage_for(desc) & if super::texcompress::on() { !0x10 } else { !0 };
     let table = shard(memory);
     // Read-only fast path: parallel heap-sync threads avoid serializing on TEXTURES.
     let (mut more, mut first, mut start_gen) = {
         let s = table.0.read().unwrap_or_else(|e| e.into_inner());
         let found = s.map.get(&key);
-        if let Some(t) = found.filter(|t| needed & !t.usage == 0 && !of_old_pool(t)) {
+        if let Some(t) = found.filter(|t| !t.lacks(needed) && !of_old_pool(t)) {
             let fit = refit(t, want);
             if let Fit::Remake(wanted) = fit {
                 let t = t.clone();
@@ -1810,7 +1814,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc, want: Option<u32>) -> Option<A
             return Some(t.clone());
         }
         match found.filter(|t| !of_old_pool(t)) {
-            Some(t) => (t.usage, false, s.forget_gen),
+            Some(t) => (t.wanted_usage(), false, s.forget_gen),
             None => (0, true, s.forget_gen),
         }
     };
@@ -1840,7 +1844,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc, want: Option<u32>) -> Option<A
                 stale_old = Some(old);
             }
             if let Some(t) = s.map.get(&key) {
-                if needed & !t.usage == 0 {
+                if !t.lacks(needed) {
                     // Another thread made it while we were building outside the lock.
                     if !matches!(refit(t, want), Fit::Keep) {
                         DEFERRED.with(|d| d.set(true));
@@ -1856,8 +1860,8 @@ fn texture_of(memory: usize, desc: &ResourceDesc, want: Option<u32>) -> Option<A
                         t.reset_orphan.store(false, Ordering::Relaxed);
                     }
                     existing_hit = Some(t.clone());
-                } else if t.usage != more && attempt + 1 < 4 {
-                    retry = Some((t.usage, false, s.forget_gen));
+                } else if t.wanted_usage() != more && attempt + 1 < 4 {
+                    retry = Some((t.wanted_usage(), false, s.forget_gen));
                 } else {
                     // mac: one made without shader write that now needs it
                     // (`SILICA_METAL_RT_COMPRESS`), counted and told at 1, 2, 4, ...
@@ -1964,7 +1968,7 @@ fn usage_for(desc: &ResourceDesc) -> u64 {
 /// Apple GPU's lossless compression of it on. Only single-sample, one-level, one-slice 2D targets that
 /// are not unordered access, not typeless or swizzled, without stencil, and not of a format that has an
 /// sRGB twin or is viewed through another (RGBA8/BGRA8, RGB9E5, ABGR4). A view of such a target in another
-/// format, type or swizzle is refused (`MetalTexture::view`, counted in [`NO_PFV_REFUSED`]).
+/// format but its sRGB twin is refused (`MetalTexture::view`, counted in [`NO_PFV_REFUSED`]).
 fn rt_no_pfv() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -2096,6 +2100,22 @@ pub(super) fn described(desc: &ResourceDesc, more: u64) -> Option<Described> {
         0
     };
     let mut usage = usage_for(desc) | more | upfront_write;
+    // mac (`SILICA_METAL_TEX_COMPRESS`): without pixel-format views where the title is known to make none.
+    if super::texcompress::on()
+        && desc.flags & (RENDER_TARGET | UNORDERED) != 0
+        && desc.flags & DEPTH_FLAG == 0
+        && more & 0x10 == 0
+        && super::texcompress::plain([
+            format,
+            desc.width,
+            u64::from(desc.height.max(1)),
+            u64::from(desc.depth_or_array_size.max(1)),
+            u64::from(crate::resource::mip_count(desc)),
+            u64::from(samples),
+        ])
+    {
+        usage &= !0x10;
+    }
     if !format::shader_writable(format) {
         usage &= !2;
     }
@@ -2183,6 +2203,9 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, want: Option<u32>, car
         Some((made, pool)) => (made, Some(pool)),
         None => (m.texture(args)?, None),
     };
+    if usage & 0x10 == 0 {
+        super::texcompress::note_made();
+    }
     Some(MetalTexture {
         handle: made.handle,
         resource_id: made.resource_id,
@@ -2198,6 +2221,7 @@ fn make_as(memory: usize, desc: &ResourceDesc, more: u64, want: Option<u32>, car
         card: card.is_some(),
         gpu_written: AtomicBool::new(target),
         usage,
+        wants_views: AtomicBool::new(false),
         memory,
         layout,
         spans,
@@ -2747,6 +2771,21 @@ impl MetalTexture {
         self.live_slots.load(Ordering::Relaxed)
     }
 
+    /// The usage it is to have: its own, and pixel-format views once one was refused.
+    fn wanted_usage(&self) -> u64 {
+        self.usage | if self.wants_views() { 0x10 } else { 0 }
+    }
+
+    /// Whether it lacks some of `needed` or of what its views want.
+    fn lacks(&self, needed: u64) -> bool {
+        (needed | self.wanted_usage()) & !self.usage != 0
+    }
+
+    /// Whether a view of it was refused for want of pixel-format views (`SILICA_METAL_TEX_COMPRESS`).
+    pub(crate) fn wants_views(&self) -> bool {
+        self.wants_views.load(Ordering::Relaxed)
+    }
+
     /// Out of `TEXTURES`: a kept entry of a view of it is not used again.
     pub(crate) fn is_evicted(&self) -> bool {
         self.evicted.load(Ordering::Acquire)
@@ -3259,6 +3298,11 @@ fn sampled_sum(at: usize, len: usize) -> u64 {
 }
 
 impl MetalTexture {
+    /// What `super::texcompress` knows it by.
+    fn shape(&self) -> super::texcompress::Shape {
+        [self.format, self.width.into(), self.height.into(), self.depth_or_layers.into(), self.mips.into(), self.samples.into()]
+    }
+
     /// A view of it in `format` (a Metal pixel format) as `kind`, over
     /// levels `[level, level + levels)` and slices `[slice, slice + slices)`,
     /// with optional channel `swizzle` (0: identity); the texture itself when
@@ -3288,9 +3332,14 @@ impl MetalTexture {
         {
             return Some(Object { handle: self.handle, resource_id: self.resource_id });
         }
-        // Metal stops the process on a view of another format, type or swizzle of a texture made without
-        // pixel-format views (`SILICA_METAL_RT_NO_PFV`).
-        if self.usage & 0x10 == 0 && (format != self.format || kind != self.kind || swizzle != 0) {
+        // Metal stops the process on a view in another format, but for the sRGB twin, of a texture made without
+        // pixel-format views (`SILICA_METAL_RT_NO_PFV`, `SILICA_METAL_TEX_COMPRESS`).
+        let cast = !format::srgb_twins(format, self.format);
+        if cast && self.usage & 0x10 == 0 {
+            if super::texcompress::on() {
+                self.wants_views.store(true, Ordering::Relaxed);
+                super::texcompress::note_cast(self.shape(), format, true);
+            }
             if NO_PFV_REFUSED.fetch_add(1, Ordering::Relaxed) < 8 {
                 tracing::warn!(
                     self_format = self.format,
@@ -3298,13 +3347,16 @@ impl MetalTexture {
                     self_kind = self.kind,
                     view_kind = kind,
                     swizzle,
-                    "metal: a view refused on a target made without pixel-format views (SILICA_METAL_RT_NO_PFV)"
+                    "metal: a view refused on a target made without pixel-format views"
                 );
             }
             return None;
         }
         if let Some(v) = self.views.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Some(*v);
+        }
+        if cast && self.target && super::texcompress::on() {
+            super::texcompress::note_cast(self.shape(), format, false);
         }
         if format == mtl::RG32_UINT
             && self.usage & (2 | SHADER_ATOMIC) == 2
@@ -3388,6 +3440,7 @@ impl MetalTexture {
                         card: false,
                         gpu_written: AtomicBool::new(true),
                         usage: 1 | 2 | 0x10,
+                        wants_views: AtomicBool::new(false),
                         memory: 0,
                         layout: None,
                         spans: Vec::new(),
@@ -4368,6 +4421,38 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, 0);
         assert_ne!(b, 0);
+    }
+
+    /// `SILICA_METAL_TEX_COMPRESS` (run with it set): a target of a plain
+    /// shape is made without pixel-format views and viewed by level, slice
+    /// type, swizzle and sRGB twin so; a view in another format is refused
+    /// once, after which the texture is found made with them.
+    #[test]
+    fn a_plain_target_viewed_in_another_format_is_made_again_with_views() {
+        let name = "a_plain_target_viewed_in_another_format_is_made_again_with_views";
+        if super::super::metal().is_none() || !super::super::texcompress::on() {
+            println!("SKIPPED {name}: no Metal bridge, or SILICA_METAL_TEX_COMPRESS is off");
+            return;
+        }
+        let res = crate::resource::test_texture(96, 64, 28, 1);
+        let (_, mut desc) = crate::resource::texture_memory(res).expect("test texture desc");
+        desc.flags |= RENDER_TARGET | UNORDERED;
+        let memory = 0x5_1000_0000usize;
+        super::super::texcompress::set_plain([mtl::RGBA8_UNORM, 96, 64, 1, 1, 1]);
+        let first = texture_of(memory, &desc, None).expect("Metal texture");
+        assert_eq!(first.usage, 1 | 2 | 4, "no pixel-format views");
+        assert!(first.view((mtl::RGBA8_UNORM_SRGB, kind::TWO, 0, 1, 0, 1, 0)).is_some());
+        assert!(first.view((mtl::RGBA8_UNORM, kind::TWO_ARRAY, 0, 1, 0, 1, 0)).is_some());
+        assert!(Arc::ptr_eq(&first, &texture_of(memory, &desc, None).unwrap()), "found again as it is");
+        let uint = (mtl::R32_UINT, kind::TWO, 0, 1, 0, 1, 0);
+        assert!(first.view(uint).is_none());
+        let second = texture_of(memory, &desc, None).expect("Metal texture");
+        assert!(second.usage & 0x10 != 0 && first.is_evicted());
+        assert!(second.view(uint).is_some());
+        assert!(Arc::ptr_eq(&second, &texture_of(memory, &desc, None).unwrap()));
+        // Another of the shape has them from the start.
+        let other = texture_of(memory + 0x10_0000, &desc, None).expect("Metal texture");
+        assert!(other.usage & 0x10 != 0);
     }
 
     /// `SILICA_WATCH_TAKE_MANY`: textures taken

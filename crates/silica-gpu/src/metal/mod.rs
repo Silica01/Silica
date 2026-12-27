@@ -21,6 +21,7 @@ pub(crate) mod queue;
 // `SILICA_METAL_RT`: Metal acceleration structures beside the console's.
 pub(crate) mod rt;
 pub(crate) mod stream;
+mod texcompress;
 pub(crate) mod texture;
 mod upload_pool;
 // `SILICA_WIRE_OVERLAY`: overhead wires drawn again at output resolution after the upscale.
@@ -1037,6 +1038,10 @@ impl Metal {
             crate::streamed::census_line(p.frames.max(1) as u64);
             crate::pager::line(frames);
             if let Some(line) = texture::finals_line(frames) {
+                tracing::info!("{line}");
+            }
+            // mac: targets without pixel-format views (`SILICA_METAL_TEX_COMPRESS`; nothing without it).
+            if let Some(line) = texcompress::line() {
                 tracing::info!("{line}");
             }
             // mac: 4 KiB pages opened beside trackers' bytes (`SILICA_WATCH_SUBPAGES`; nothing without it).

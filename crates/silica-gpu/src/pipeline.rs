@@ -1557,6 +1557,12 @@ pub(crate) mod layout;
 pub(crate) mod metal;
 #[cfg(windows)]
 mod library;
+
+/// The title's pipeline cache folder, and a file written there whole or not at all.
+pub(crate) use library::cache_dir;
+pub(crate) fn write_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    library::write_atomically(path, &[bytes])
+}
 #[cfg(windows)]
 mod make;
 

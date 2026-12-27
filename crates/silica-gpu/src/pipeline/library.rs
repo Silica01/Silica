@@ -56,6 +56,11 @@ pub fn use_pipeline_cache(dir: PathBuf) {
     let _ = DIR.set(dir);
 }
 
+/// The folder [`use_pipeline_cache`] was given.
+pub(crate) fn cache_dir() -> Option<&'static std::path::Path> {
+    DIR.get().map(PathBuf::as_path)
+}
+
 /// Host pipelines created, loaded from the library, and title pipelines
 /// started at creation, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
@@ -938,7 +943,7 @@ fn staging(path: &std::path::Path) -> std::path::PathBuf {
 /// concurrent worker and shutdown saves do not race on the same staging file
 /// or target rename. Parts, so that a file of a mark and a large blob is
 /// written without joining them in a buffer.
-fn write_atomically(path: &std::path::Path, parts: &[&[u8]]) -> std::io::Result<()> {
+pub(crate) fn write_atomically(path: &std::path::Path, parts: &[&[u8]]) -> std::io::Result<()> {
     use std::io::Write;
     let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = staging(path);
