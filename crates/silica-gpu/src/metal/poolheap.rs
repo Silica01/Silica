@@ -72,6 +72,14 @@
 //! `SILICA_METAL_LAZY_RESIDENCY` do. The pages under the pool's buffers are
 //! used so; the pages under its targets are not.
 //!
+//! Not for playing: a range over two sections is wrapped as a buffer of its
+//! own (`super::memory`, spans), a second GPU address of the same memory,
+//! and what the GPU writes under one address it does not see under the
+//! other, not even in a later command buffer, unless the barrier between
+//! names `MTL4VisibilityOptionResourceAlias` (measured on an M5). The
+//! title's index lists for its ray tracing came out wrong so, and the GPU
+//! hung.
+//!
 //! `SILICA_METAL_ALIAS_CENSUS=1` (diagnostics, off): [`frame`] logs, some
 //! seconds after each placement of the pool and once a minute after, what
 //! the pool holds and what the packing would come to.

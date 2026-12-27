@@ -358,9 +358,11 @@ export SILICA_ARENA_LAZY=${SILICA_ARENA_LAZY:-1}
 [ "$SILICA_SET" = 32gb ] || export SILICA_ARENA_KEEP=${SILICA_ARENA_KEEP:-128}
 # The blocks the streamed textures lie in: 8 MB in place of 16, as a block goes back only when its last texture is gone.
 export SILICA_METAL_TEX_HEAP_MB=${SILICA_METAL_TEX_HEAP_MB:-8}
-# The title's shared pool for passing images (297 MB) in pieces of 1 MB that get memory only when something uses them:
-# 93 MB of it are never used while driving. 0 is as it was.
-export SILICA_METAL_ALIAS_LAZY=${SILICA_METAL_ALIAS_LAZY:-1}
+# The title's shared pool for passing images (297 MB) in one block. In pieces of 1 MB that get memory only when something
+# uses them (1, the default from 0.1.3 to 0.1.6) it takes about 0.1 GB less, but a range over two pieces has a second
+# address on the GPU, and what the GPU writes under one address it does not see under the other: triangle lists of the ray
+# tracing came out wrong, and the GPU hung in the first scene of a new story.
+export SILICA_METAL_ALIAS_LAZY=${SILICA_METAL_ALIAS_LAZY:-0}
 # Kept buffer entries go with their own memory only, not with every move of any; and the write watches of textures no
 # longer shown are let go on a thread of their own. 0 turns each off.
 export SILICA_METAL_BUFFER_KEEP=${SILICA_METAL_BUFFER_KEEP:-1}
