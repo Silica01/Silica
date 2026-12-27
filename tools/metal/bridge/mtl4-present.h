@@ -383,7 +383,7 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
     [c copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(out_w, out_h, 1)
              toTexture:picture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
     if (over && !take) [c copyFromTexture:title_over toTexture:over];
-    [c updateFence:mtl4_fence afterEncoderStages:MTLStageBlit];
+    [c updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:MTLStageBlit];
     if (!own) [c updateFence:p4_fence afterEncoderStages:MTLStageBlit];
     [c endEncoding];
     p4_fence_armed = 1;
@@ -400,7 +400,7 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
         [(id<MTL4ArgumentTable>)p4_at_f setTexture:title_over.gpuResourceID atIndex:0];
         [r setRenderPipelineState:take];
         [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-        [r updateFence:mtl4_fence afterEncoderStages:MTLStageFragment];
+        [r updateFence:rl_next(&mtl4_fence, 0) afterEncoderStages:MTLStageFragment];
         if (!own) [r updateFence:p4_fence afterEncoderStages:MTLStageFragment];
         [r endEncoding];
     }
@@ -411,6 +411,7 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
     // The title's next encoder waits for `mtl4_fence` alone: the copies waited for both.
     mtl4_rfence_armed = 0;
     mtl4_last_was_render = 0;
+    rl_adjacent = 0; // rt-lane.h
 
     double half_dt = 0.0;
     int ours = 0;

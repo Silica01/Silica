@@ -87,6 +87,11 @@ pub(crate) enum Kind {
     Drain = 42,
     /// `SILICA_WIRE_OVERLAY`: darkens an upscaled output by a wire coverage target ([`Stream::wire_resolve`]).
     WireResolve = 45,
+    /// `SILICA_MTL4_RT_LANE`: that many words from here on may run beside what follows them ([`Stream::lane_open`]).
+    RtLane = 46,
+    /// `SILICA_MTL4_RT_LANE`: what follows waits for them ([`Stream::rt_join`]). A dispatch says so in its header
+    /// ([`Stream::next_traces`]).
+    RtJoin = 47,
 }
 
 /// The pass of [`Stream::rt_decode`].
@@ -274,6 +279,17 @@ pub(crate) struct Stream {
     /// joined at submission with no order between them), after any other command, after a dispatch whose reach
     /// is not known, with more ranges than are kept.
     run_known: bool,
+    /// The structure call being recorded may mark its builds ([`Stream::lane_open`]).
+    pub(crate) lanes: bool,
+    /// The operand of the open mark.
+    lane_at: Option<usize>,
+    /// The operand of the open wide mark ([`Stream::wide_open`]), and where the last one ended.
+    wide_at: Option<usize>,
+    wide_end: Option<(usize, usize)>,
+    /// The next dispatch is given a structure ([`Stream::next_traces`]).
+    traces: bool,
+    /// The next dispatch goes ahead of the marked commands that wait ([`Stream::next_ahead`]).
+    ahead: bool,
 }
 
 impl Stream {
@@ -313,7 +329,10 @@ impl Stream {
         }
         self.last_op = self.words.len() + 1;
         let len = operands.len() as u64 + 1;
-        self.words.push(kind as u64 | len << 16);
+        let traces = self.traces && (matches!(kind, Kind::Dispatch) || matches!(kind, Kind::Indirect) && operands[0] == 2);
+        self.traces &= !traces;
+        let ahead = matches!(kind, Kind::Dispatch) && std::mem::take(&mut self.ahead);
+        self.words.push(kind as u64 | len << 16 | if traces { Self::TRACES } else { 0 } | if ahead { Self::AHEAD } else { 0 });
         self.words.extend_from_slice(operands);
         self.commands += 1;
     }
@@ -402,6 +421,77 @@ impl Stream {
     /// (`to` of the compacted size [`Stream::rt_size`] gave, or more).
     pub(crate) fn rt_copy(&mut self, to: Handle, from: Handle, compact: bool) {
         self.push(Kind::RtCopy, &[to, from, u64::from(compact)]);
+    }
+
+    /// `SILICA_MTL4_RT_LANE`: the commands from here to [`Stream::lane_close`] read and write memory of the layer's
+    /// alone, structures and what goes with them, so they may run beside what the list holds after them. Whatever reads
+    /// what they write says so ([`Stream::next_traces`], [`Stream::rt_join`]). Nothing where the call is not to be marked
+    /// (`lanes`) or is already.
+    pub(crate) fn lane_open(&mut self) {
+        if self.lanes && self.lane_at.is_none() {
+            self.push(Kind::RtLane, &[0]);
+            self.lane_at = Some(self.last_op);
+        }
+    }
+
+    pub(crate) fn lane_close(&mut self) {
+        if let Some(at) = self.lane_at.take() {
+            self.words[at] = (self.words.len() - at - 1) as u64;
+        }
+        if let Some(at) = self.wide_at.take() {
+            self.words[at] = (self.words.len() - at - 1) as u64 | Self::WIDE;
+            self.wide_end = Some((at, self.words.len()));
+        }
+    }
+
+    /// `SILICA_MTL4_RT_LANE=2`: as [`Stream::lane_open`], for commands that read title memory as well, or write some that
+    /// only programs given a structure read. The mark goes around those of [`Stream::lane_open`], which stand where the
+    /// library takes the narrow way. One that begins where the last ended is one with it.
+    pub(crate) fn wide_open(&mut self) {
+        if self.wide_at.is_some() {
+            return;
+        }
+        if let Some((at, _)) = self.wide_end.filter(|&(_, end)| end == self.words.len()) {
+            self.wide_at = Some(at);
+            return;
+        }
+        self.push(Kind::RtLane, &[0]);
+        self.wide_at = Some(self.last_op);
+    }
+
+    /// Bit of a mark's operand ([`Stream::wide_open`]).
+    const WIDE: u64 = 1 << 32;
+
+    /// The rest of this structure call stays in the list's order, after what runs beside it.
+    pub(crate) fn lane_refuse(&mut self) {
+        if std::mem::take(&mut self.lanes) {
+            self.lane_close();
+            self.rt_join();
+        }
+    }
+
+    /// Header flag of a dispatch ([`Stream::next_traces`]).
+    const TRACES: u64 = 1 << 32;
+
+    /// The next dispatch is given a structure: it waits for the marked commands before it. A flag of its own and not a
+    /// command ahead of it: the library takes indirect dispatches that follow each other together, and a command between
+    /// them would give each an encoder of its own.
+    pub(crate) fn next_traces(&mut self) {
+        self.traces = true;
+    }
+
+    /// Header flag of a dispatch ([`Stream::next_ahead`]).
+    const AHEAD: u64 = 1 << 34;
+
+    /// The next dispatch touches nothing that marked commands before it write, nor writes what they read: it goes ahead of
+    /// those that still wait for the end of the marks, which so stay together.
+    pub(crate) fn next_ahead(&mut self) {
+        self.ahead = true;
+    }
+
+    /// What follows reads what is written beside a structure: it waits for the marked commands before it.
+    pub(crate) fn rt_join(&mut self) {
+        self.push(Kind::RtJoin, &[]);
     }
 
     /// Writes the compacted size of `structure`, built earlier on this list or before, as a dword
@@ -1356,6 +1446,77 @@ mod tests {
         // SAFETY: the sealed address points at the stream's own bytes.
         let copied = unsafe { std::slice::from_raw_parts(w[9] as *const u8, 20) };
         assert_eq!(copied, &[1u8; 20]);
+    }
+
+    #[test]
+    fn structure_work_beside_the_list_is_marked_by_its_length() {
+        let mut s = Stream::default();
+        // Not asked for: no mark.
+        s.lane_open();
+        s.lane_close();
+        assert!(s.is_empty());
+        s.lanes = true;
+        s.lane_open();
+        s.lane_open();
+        s.rt_copy(5, 4, false);
+        s.copy((7, 0), (8, 16), 4);
+        s.fix_place(2, 3, 0x5000, 4);
+        s.lane_close();
+        s.rt_join();
+        let w = s.words();
+        assert_eq!(&w[..2], &[46 | 2 << 16, 4 + 6], "one mark over both commands");
+        assert_eq!(&w[2..6], &[34 | 4 << 16, 5, 4, 0]);
+        assert_eq!(&w[12..], &[47 | 1 << 16]);
+        assert_eq!(s.fixups[0].fix, Fix::Place { handle: 9, offset: 10 }, "the copy's destination");
+        // A geometry read in title memory: the rest of the call stays in the list's order, after what runs beside it.
+        let mut s = Stream::default();
+        s.lanes = true;
+        s.lane_refuse();
+        s.lane_open();
+        s.lane_close();
+        assert_eq!(s.words(), &[47 | 1 << 16]);
+        // A dispatch that is given a structure says so itself: it, and not the next, nor a draw or a copy before it.
+        let mut s = Stream::default();
+        s.next_traces();
+        s.copy((7, 0), (8, 16), 4);
+        for _ in 0..2 {
+            let what = Indirect::Dispatch { pipeline: 9, threads: [8, 8, 1], heaps: (3, 4), arguments: &[0; 16] };
+            s.indirect(what, (7, 0), 12, 1, None, 1);
+        }
+        s.next_traces();
+        s.dispatch(9, [8, 8, 1], (3, 4), &[0; 16], [1, 1, 1]);
+        let heads: Vec<u64> = [0, 6, 23, 40].map(|at| s.words()[at]).to_vec();
+        assert_eq!(heads, [3 | 6 << 16, 21 | 17 << 16 | 1 << 32, 21 | 17 << 16, 1 | 12 << 16 | 1 << 32]);
+    }
+
+    #[test]
+    fn a_wide_mark_goes_around_the_builds_mark_and_takes_in_what_follows_it() {
+        let mut s = Stream::default();
+        s.lanes = true;
+        s.wide_open();
+        s.barrier();
+        s.lane_open();
+        s.rt_copy(5, 4, false);
+        s.lane_close();
+        // [mark, n] [barrier] [mark, n] [copy: 4 words]
+        assert_eq!(s.words()[..5], [46 | 2 << 16, 7 | 1 << 32, 2 | 1 << 16, 46 | 2 << 16, 4]);
+        // Dispatches right behind it are one with it; a barrier between parts them.
+        for k in 0..3 {
+            if k == 2 {
+                s.barrier();
+            }
+            s.wide_open();
+            s.dispatch(9, [8, 8, 1], (3, 4), &[0; 16], [1, 1, 1]);
+            s.lane_close();
+        }
+        assert_eq!(s.words()[1], (7 + 2 * 12) | 1 << 32);
+        assert_eq!(s.words()[33..36], [2 | 1 << 16, 46 | 2 << 16, 12 | 1 << 32]);
+        // The next dispatch goes ahead, and that one alone.
+        let mut s = Stream::default();
+        s.next_ahead();
+        s.dispatch(9, [8, 8, 1], (3, 4), &[0; 16], [1, 1, 1]);
+        s.dispatch(9, [8, 8, 1], (3, 4), &[0; 16], [1, 1, 1]);
+        assert_eq!([s.words()[0], s.words()[12]], [1 | 12 << 16 | 1 << 34, 1 | 12 << 16]);
     }
 
     #[test]

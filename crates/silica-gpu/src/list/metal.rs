@@ -1096,6 +1096,10 @@ impl Recording {
                     // And its positions' views (root UAVs u248 to u251: that top level's instance array; u254: the
                     // positions' pool; u252: the ray counters).
                     let positions = title_slot.filter(|_| matches!(param.kind, ParamKind::Uav)).and_then(|s| crate::shader_replace::positions_view(t, s));
+                    // The positions are written beside the list too.
+                    if compute && positions.is_some() && crate::metal::rt::wide() {
+                        self.current.stream.next_traces();
+                    }
                     let traced_view = match positions {
                         Some(crate::shader_replace::Positions::Instances(slot, dword)) => Some((slot, dword)),
                         Some(_) => None,
@@ -1112,6 +1116,15 @@ impl Recording {
                             };
                             let empty = positions.is_none() && crate::metal::rt::empty_program(&shader.hash);
                             let Some((header, array, kept)) = crate::metal::rt::traced(title, s_k, empty) else { return false };
+                            // The one place a program is given a built structure: its dispatch waits for the builds that
+                            // run beside the list (`SILICA_MTL4_RT_LANE`).
+                            if kept.is_some() && crate::mac_switches::metal_rt_lane() {
+                                if compute {
+                                    self.current.stream.next_traces();
+                                } else {
+                                    crate::metal::rt::draw_traces(&shader.hash);
+                                }
+                            }
                             // `SILICA_RAY_QUERIES=1`: said once a program, at its first dispatch that traces.
                             if positions.is_none() && crate::mac_switches::ray_queries() {
                                 crate::metal::rt::query_bound(&shader.hash, slot, dword, title.is_some());
@@ -2420,7 +2433,15 @@ pub(crate) fn structures(list: This, f: impl FnOnce(&mut Stream) -> Vec<crate::m
     with(list, |r| {
         r.end_pass();
         r.current.stream.barrier();
+        // The part of the call that may run beside what follows is marked by `f` and ends with the call.
+        r.current.stream.lanes = crate::metal::rt::lanes();
+        if crate::metal::rt::wide() {
+            // The passes ahead of the builds too, after what stands beside the list already.
+            r.current.stream.wide_open();
+            r.current.stream.barrier();
+        }
         let kept = f(&mut r.current.stream);
+        r.current.stream.lane_close();
         r.current.stream.barrier();
         r.current.structures.extend(kept);
     });
@@ -2658,8 +2679,17 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         let reach = barrier_reach();
         let known = reach && r.dispatch_reach(p);
         let held = if reach && r.current.stream.holds_barrier() { r.barrier_before_dispatch(known) } else { None };
+        let beside = if crate::metal::rt::wide() { p.stages.first().and_then(|s| crate::metal::rt::beside_program(&s.0.hash)) } else { None };
+        match beside {
+            Some(crate::metal::rt::Beside::With) => r.current.stream.wide_open(),
+            Some(crate::metal::rt::Beside::Ahead) => r.current.stream.next_ahead(),
+            None => {}
+        }
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
+        if beside == Some(crate::metal::rt::Beside::With) {
+            r.current.stream.lane_close();
+        }
         if reach {
             if known {
                 r.current.stream.run_touch(&r.reach_reads, &r.reach_writes);
@@ -3612,9 +3642,20 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         // Metal blit encoders execute copies strictly in order and automatically
         // synchronize via the bridge fence when switching to/from compute or render
         // encoders, so consecutive buffer copies coalesce into one blit encoder.
+        let (beside, waits) = crate::metal::rt::title_copy(dst, src, bytes);
+        if beside {
+            r.current.stream.lanes = true;
+            r.current.stream.lane_open();
+            r.current.stream.barrier();
+        } else if waits {
+            r.current.stream.rt_join();
+        }
         r.current.stream.copy((from.handle, from.offset), (to.handle, to.offset), bytes);
         r.current.stream.fix_place(0, 1, src, bytes);
         r.current.stream.fix_place(2, 3, dst, bytes);
+        if beside {
+            r.current.stream.lane_close();
+        }
         r.current.gpu_writes.push((dst as usize, bytes as usize));
     });
 }
@@ -4358,6 +4399,9 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
                 return;
             }
             r.end_pass();
+            if crate::metal::rt::beside_in(va, avail) || crate::metal::rt::read_beside_in(va, avail) {
+                r.current.stream.rt_join();
+            }
             let channels: u32 = desc.as_ref().map_or(1, |d| {
                 if d[1] != 1 || d[8] & 1 != 0 || d[5] != 0 || d[0] == 0 {
                     1

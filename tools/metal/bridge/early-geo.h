@@ -72,7 +72,7 @@ static int eg_on(void)
 // One submission's GPU time, on the feedback handler's thread.
 static void eg_gpu(double from, double to)
 {
-    if (!eg_mode() || !(to > from) || to - from > 60.0) return;
+    if (!(eg_mode() || rl_mode()) || !(to > from) || to - from > 60.0) return; // rt-lane.h compares by it too
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     static double seen;
     os_unfair_lock_lock(&lock);

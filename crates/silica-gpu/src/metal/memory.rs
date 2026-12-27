@@ -1801,6 +1801,7 @@ pub(crate) fn finished_frame() -> u64 {
 /// a frame whose submitted work the GPU has run (it runs frames behind:
 /// waiting for all of it to be done, the grave never emptied).
 pub(crate) fn reap(frame: u64, last_serial: u64) {
+    super::rt::lane_frame();
     // mac (`SILICA_METAL_GOVERNOR`): the device's memory, looked at once a frame; past its target the pass runs
     // without waiting for its turn.
     let for_target = super::governor::look(frame);

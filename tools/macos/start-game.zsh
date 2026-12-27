@@ -148,6 +148,12 @@ export SILICA_METAL_SCOPED_BARRIERS=${SILICA_METAL_SCOPED_BARRIERS:-1}
 # logs the time a frame took each way. By the barriers' stages alone 11 of 110 passes were free, with no gain; by what
 # the programs read 45 are, the frame 0.2 ms shorter (+-0.1), the GPU 0.3 ms less busy (M5, standing). Off.
 export SILICA_MTL4_EARLY_GEO=${SILICA_MTL4_EARLY_GEO:-0}
+# 26 Dec: the ray tracing structures are built beside the drawing that follows them; only the programs that trace wait
+# (rt-lane.h). 1 on, 0 in the list's order, ab: changes over every 2 s and logs the time a frame took each way.
+# Two drives with ab, 204 comparisons: 0.31 ms a frame won (90 % 0.21 to 0.41), the picture clean.
+# 27 Dec: 2 takes the passes that prepare them and the transforms of distant stand-ins along, and more of the frame gets
+# past them; ab2 changes between 1 and 2. One drive, 102 comparisons: 0.36 ms more (90 % 0.22 to 0.50). On.
+export SILICA_MTL4_RT_LANE=${SILICA_MTL4_RT_LANE:-2}
 # 20 Dec: the drawable passes detached from the next frame (PRESENT_DETACH) and on a queue of their own
 # (PRESENT_QUEUE), so the next frame no longer waits for the display to give a drawable back. Runs 1648 / 1702
 # (1440p render, frame generation on by settings.ini at the time, Metal 3, RT on, same drive): 15.0 -> 17.2 fps, GPU idle 19.1 -> 9.3 ms a frame, the gap after the

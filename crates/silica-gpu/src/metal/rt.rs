@@ -373,6 +373,9 @@ fn write_copy(pool: &Pool, stream: &mut Stream, p: &Placed, unmapped: Handle) ->
             for &(operand, va, bytes) in p.fixes.iter().filter(|f| (base..base + RT_GEOMETRY).contains(&f.0)) {
                 let operand = RT_POSITIONS_HEAD + operand - base;
                 stream.fix_place(operand, operand + 1, va, bytes);
+                if wide() {
+                    read_beside(va, bytes);
+                }
             }
         }
         first += words[7];
@@ -769,6 +772,7 @@ pub(crate) fn copy_into(m: &Metal, stream: &mut Stream, dest: u64, source: u64, 
         count(C_NO_MEMORY, 1);
         return Vec::new();
     };
+    stream.lane_open();
     stream.rt_copy(object.handle, from.object.handle, compacting);
     STAGE3[2].fetch_add(1, Ordering::Relaxed);
     if compacting {
@@ -1268,6 +1272,9 @@ fn answer(stream: &mut Stream, asks: &[(u64, u64)], written: &mut Vec<u64>) -> V
         }
     }
     for (slot, place, ask) in copies {
+        // Beside the list, with the builds whose sizes these are ([`title_copy`]).
+        stream.lane_open();
+        written_beside(ask, 4);
         stream.copy((sizes.buffer.handle(), slot), (place.handle, place.offset), 4);
         stream.fix_place(2, 3, ask, 4);
         written.push(ask);
@@ -1349,6 +1356,124 @@ fn refresh_due(dest: u64, previous: u32, interval: u32) -> bool {
     }
     let phase = ((dest >> 8).wrapping_mul(0x9e3779b97f4a7c15) >> 32) as u32 % interval;
     (u64::from(previous) + u64::from(phase) + 1) % u64::from(interval) == 0
+}
+
+/// Structure calls recorded: those whose builds touch the layer's memory alone, those that read the title's; the title's
+/// copies of a compacted size, and other copies that wait for one (`SILICA_MTL4_RT_LANE`).
+static LANE_CALLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Title memory written beside the list: the last compacted sizes ([`answer`]) and the title's own copies of them. A range
+/// each: its address, and its dwords in the low 16 bits.
+static BESIDE: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
+static BESIDE_N: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn written_beside(va: u64, len: u64) {
+    let n = BESIDE_N.fetch_add(1, Ordering::Relaxed) as usize % BESIDE.len();
+    BESIDE[n].store(va << 16 | len.div_ceil(4).min(0xffff), Ordering::Relaxed);
+}
+
+/// Whether one of the last ranges written beside the list is in the `len` bytes at `va`.
+pub(crate) fn beside_in(va: u64, len: u64) -> bool {
+    crate::mac_switches::metal_rt_lane()
+        && BESIDE.iter().map(|r| r.load(Ordering::Relaxed)).any(|r| r != 0 && r >> 16 < va + len && va < (r >> 16) + 4 * (r & 0xffff))
+}
+
+/// Title memory that passes beside the list read (`SILICA_MTL4_RT_LANE=2`), by pages of 64 KiB, 65,536 of them told apart:
+/// this frame's and the last one's.
+static READ_PAGES: [[AtomicU64; 1024]; 2] = [const { [const { AtomicU64::new(0) }; 1024] }; 2];
+static READ_NOW: AtomicU64 = AtomicU64::new(0);
+
+fn pages_of(va: u64, len: u64) -> impl Iterator<Item = (usize, u64)> {
+    (va >> 16..=(va + len.max(1) - 1) >> 16).map(|p| ((p >> 6) as usize % 1024, 1 << (p & 63)))
+}
+
+fn read_beside(va: u64, len: u64) {
+    let now = &READ_PAGES[READ_NOW.load(Ordering::Relaxed) as usize % 2];
+    for (word, bit) in pages_of(va, len) {
+        now[word].fetch_or(bit, Ordering::Relaxed);
+    }
+}
+
+/// Whether title memory at `va` is read by such a pass of this frame or the last (or may be): what writes there waits.
+pub(crate) fn read_beside_in(va: u64, len: u64) -> bool {
+    crate::mac_switches::metal_rt_lane_wide()
+        && (len > 1 << 26 || pages_of(va, len).any(|(word, bit)| READ_PAGES.iter().any(|f| f[word].load(Ordering::Relaxed) & bit != 0)))
+}
+
+/// Once a frame.
+pub(crate) fn lane_frame() {
+    if crate::mac_switches::metal_rt_lane_wide() {
+        let next = READ_NOW.load(Ordering::Relaxed) + 1;
+        READ_PAGES[next as usize % 2].iter().for_each(|w| w.store(0, Ordering::Relaxed));
+        READ_NOW.store(next, Ordering::Relaxed);
+    }
+}
+
+/// Whether the passes ahead of the next structure call's builds are marked too, and the title's dispatches [`beside_program`]
+/// names.
+pub(crate) fn wide() -> bool {
+    crate::mac_switches::metal_rt_lane_wide() && lanes()
+}
+
+#[cfg(test)]
+#[test]
+fn pages_read_beside_are_told_by_their_bits() {
+    let of = |va, len| pages_of(va, len).collect::<Vec<_>>();
+    assert_eq!(of(0x1_0000, 1), [(0, 2)]);
+    assert_eq!(of(0x1_FFFF, 2), [(0, 2), (0, 4)], "over the edge of a page");
+    assert_eq!(of(0x3F_0000, 0x1_0001), [(0, 1 << 63), (1, 1)]);
+    assert_eq!(of(0xB8_B728_0000, 0), of(0xB8_B728_0000, 1));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Beside {
+    /// Runs beside the list: only programs that are given a structure read what it writes.
+    With,
+    /// Has nothing to do with what runs there: goes ahead of it.
+    Ahead,
+}
+
+/// The title's programs that stand among the structure calls. `CS_ComputeImposterTransform` (about 110 dispatches a frame)
+/// writes one buffer, which `CS_RTDistantShadowTrace*` alone read (all of them trace). `CS_InstanceRotationFixup` (4) writes
+/// the instances' rotations, which many read, and reads nothing the structure calls write.
+pub(crate) fn beside_program(hash: &str) -> Option<Beside> {
+    match hash.get(..16)? {
+        "e30970f1727063fd" => Some(Beside::With),
+        "969c1cef8b783b39" => Some(Beside::Ahead),
+        _ => None,
+    }
+}
+
+/// A title copy of `len` bytes from `src` to `dst`. The title copies each compacted size it asked for to where its CPU
+/// reads it, once the list has run (about two a frame): such a copy goes beside the list with the size, or every list
+/// would wait for the builds right there. Another copy that touches one waits. (beside, waits)
+pub(crate) fn title_copy(dst: u64, src: u64, len: u64) -> (bool, bool) {
+    if !crate::mac_switches::metal_rt_lane() {
+        return (false, false);
+    }
+    let (from, to) = (beside_in(src, len), beside_in(dst, len) || read_beside_in(dst, len));
+    let beside = from && len <= 256 && lanes();
+    if beside {
+        written_beside(dst, len);
+        LANE_CALLS[2].fetch_add(1, Ordering::Relaxed);
+    } else if from || to {
+        LANE_CALLS[3].fetch_add(1, Ordering::Relaxed);
+    }
+    (beside, !beside && (from || to))
+}
+
+/// A draw was given a structure. It cannot wait inside its pass, so from then on nothing is built beside the list.
+static DRAWS_TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the next structure call may mark its builds (`SILICA_MTL4_RT_LANE`). The map of `SILICA_METAL_RT_VIEW` is
+/// read at the present, which waits for no such build.
+pub(crate) fn lanes() -> bool {
+    crate::mac_switches::metal_rt_lane() && !crate::mac_switches::metal_rt_view() && !DRAWS_TRACE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn draw_traces(hash: &str) {
+    if !DRAWS_TRACE.swap(true, Ordering::Relaxed) {
+        tracing::warn!(hash, "metal rt: a draw's program traces rays: structures are built in the list's order from now on (SILICA_MTL4_RT_LANE)");
+    }
 }
 
 /// `SILICA_METAL_RT_TOP_PLACES` (a test's own thread: bit 4 of its switches).
@@ -1606,6 +1731,9 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         for p in &d.passes {
             stream.rt_decode(p.pass, p.source, p.out, p.count, p.argument, p.most, unmapped);
             stream.fix_place(1, 2, p.va, p.len);
+            if wide() {
+                read_beside(p.va, p.len);
+            }
             match p.pass {
                 RtPass::Indices | RtPass::PlainIndices16 | RtPass::PlainIndices32 => count(C_DECODED, 1),
                 RtPass::Positions => {
@@ -1626,6 +1754,16 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             _ => None,
         })
         .collect();
+    // `SILICA_MTL4_RT_LANE`: what follows touches memory of the layer's alone (the passes above copied what the builds
+    // read of the title's), so it may run beside what the list holds after the call. Not where a geometry is read in the
+    // title's own memory: nothing would keep the title from writing there meanwhile.
+    if placed.iter().all(|p| p.fixes.is_empty()) {
+        LANE_CALLS[0].fetch_add(1, Ordering::Relaxed);
+        stream.lane_open();
+    } else {
+        LANE_CALLS[1].fetch_add(1, Ordering::Relaxed);
+        stream.lane_refuse();
+    }
     let mut sized = descs.into_iter();
     // Defer compacted-size queries and top-level side-buffer copies past the build loop so
     // consecutive bottom-level and top-level builds overlap on the GPU without Accel<->Blit stalls
@@ -2343,6 +2481,10 @@ pub(crate) fn tick() {
     if places_on() {
         let [refitted, anew] = [0, 1].map(|k: usize| PLACED_TOPS[k].swap(0, Ordering::Relaxed));
         tracing::info!("metal rt: top levels with places: {refitted} refitted, {anew} built anew (SILICA_METAL_RT_TOP_PLACES)");
+    }
+    if crate::mac_switches::metal_rt_lane() {
+        let [beside, inline, copies, waits] = [0, 1, 2, 3].map(|k: usize| LANE_CALLS[k].swap(0, Ordering::Relaxed));
+        tracing::info!("metal rt: marked to run beside the list: {beside} structure calls, {copies} title copies of a compacted size; in its order: {inline} calls that read title memory, {waits} other copies that wait (SILICA_MTL4_RT_LANE)");
     }
     kept_indices::tell();
 }

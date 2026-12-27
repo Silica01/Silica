@@ -1046,6 +1046,30 @@ pub(crate) fn metal_rt_top_places() -> bool {
     metal_rt_and(&ON, "SILICA_METAL_RT_TOP_PLACES", "top levels are refitted, their instances in places of their own")
 }
 
+/// mac, `SILICA_MTL4_RT_LANE` (`1`, `2`, or `ab`, `ab2` to compare in one run; off unless set; needs [`metal_rt`] and the Metal 4
+/// command path): structures are built, updated and copied beside what the title's list holds after them, and the
+/// dispatches that are given one wait (`tools/metal/bridge/rt-lane.h`). The marks it takes do nothing on Metal 3.
+pub(crate) fn metal_rt_lane() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("SILICA_MTL4_RT_LANE").is_ok_and(|v| matches!(v.trim(), "1" | "2" | "ab" | "ab2"));
+        let on = asked && metal_rt();
+        if on {
+            tracing::info!("SILICA_MTL4_RT_LANE: structures are built beside what follows them; the dispatches that trace wait");
+        } else if asked {
+            tracing::warn!("SILICA_MTL4_RT_LANE is ignored: it needs SILICA_METAL_RT=1");
+        }
+        on
+    })
+}
+
+/// mac, `SILICA_MTL4_RT_LANE=2` (or `ab2`): the passes ahead of the builds go beside the list too, and the title's transforms
+/// of distant stand-ins.
+pub(crate) fn metal_rt_lane_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| metal_rt_lane() && std::env::var("SILICA_MTL4_RT_LANE").is_ok_and(|v| matches!(v.trim(), "2" | "ab2")))
+}
+
 /// mac, `SILICA_METAL_RT_VIEW=1` (off unless set; needs [`metal_rt`]): a map traced
 /// straight down through the scene's Metal top level (the one with the most instances that
 /// name a built bottom level) is drawn in a corner of the picture

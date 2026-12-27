@@ -925,6 +925,7 @@ static void commit_took(u64 began, const char *where)
     drained_adds = drained_removes = 0; drained_bytes = 0;
 }
 #include "residency-defer.h"
+#include "rt-lane.h"
 #include "early-geo.h"
 // Called with residency_lock held: applies the pending changes to the set.
 static void drain_pending_residency(void)
@@ -3161,6 +3162,7 @@ static NTSTATUS present(void *p)
     struct present_args *a = p;
     if (pa_on()) pa_presents++;
     eg_frame();
+    rl_frame(atomic_load(&eg_busy_ns));
     fo_frame(atomic_load(&eg_busy_ns));
     atomic_store_explicit(&hud_pipes_left, a->pipes_left, memory_order_relaxed);
     atomic_store_explicit(&hud_pipes_done, a->pipes_done, memory_order_relaxed);
@@ -5237,6 +5239,9 @@ enum {
                          // geometry's 13 words as the build has them (rt_bottom): its triangles' positions into the copy
     K_DRAIN = 42,    // SILICA_DRAIN_BEFORE: commit the command buffer here; 1: and wait until the GPU has run it
     K_WIRE_RESOLVE = 45, // SILICA_WIRE_OVERLAY (wire-overlay.h)
+    K_RT_LANE = 46,  // SILICA_MTL4_RT_LANE (rt-lane.h): how many of the words that follow are structure work that may run beside what
+                     // comes after it (bit 32: at 2 alone). The Metal 3 path runs them in their place
+    K_RT_JOIN = 47,  // (nothing) what follows reads a structure: it waits for such work
  // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
 
@@ -9715,6 +9720,7 @@ static NTSTATUS submit(void *p)
                 END_ACCEL_RUN
                 break;
             }
+            case K_RT_LANE: case K_RT_JOIN: break; // the Metal 4 path's (rt-lane.h): here all runs in its place
             case K_DRAIN: {
                 // An indirect dispatch whose group count GPU passes just before it fill
                 // in ran with a stale count in the same command buffer; what was encoded is committed here first.

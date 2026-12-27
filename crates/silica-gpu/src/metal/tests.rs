@@ -2851,6 +2851,9 @@ fn an_address_is_found_at_its_place_until_its_wrap_goes() {
     (0..2).for_each(|i| memory::unwrap(base + i * STEP, STEP));
 }
 
+/// Held by the tests that count refits ([`rt::stage3`]): the counts are the process's.
+static REFITS_COUNTED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The roadmap's Stage 3: a bottom level built to allow updates and compaction is refitted after
 /// its vertices moved and the moved triangles are hit; the title's compacting copy of it is a
 /// smaller Metal structure of its own that traces the same; and structures ended (as a free
@@ -2861,6 +2864,7 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     use crate::rt::{Described, Geometry, Job};
     let name = "a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_is_safe";
     let Some(m) = bridge(name) else { return };
+    let _alone = REFITS_COUNTED.lock().unwrap_or_else(|e| e.into_inner());
     rt::switches_for_test(7);
     let memory = Memory::new(1 << 20);
     memory::wrap(memory.at as usize, memory.len);
@@ -3304,6 +3308,201 @@ fn a_top_level_with_places_is_refitted_and_keeps_the_titles_numbers() {
     println!("{name}: {hits} hits, {} refits", after[0] - before[0]);
     rt::switches_for_test(0);
     memory::unwrap(memory.at as usize, 0);
+    m.release(pipeline.handle);
+}
+
+/// `SILICA_MTL4_RT_LANE`: structures are updated in place, frame after frame, in an encoder of their own beside the rest
+/// of the list, and a program that traces waits for them, in the same submission or in the next: every ray meets its own
+/// frame's scene. Without the wait the rays meet an older frame's, which shows that the builds do run beside the list
+/// (told and not asserted: it takes the switch, the Metal 4 path and a build that is still running).
+#[cfg(silica_dxc_metal)]
+#[test]
+fn a_trace_waits_for_the_structures_built_beside_the_list() {
+    use crate::rt::{Described, Geometry, Job};
+    use silica_shader::RootType;
+    use silica_shader::emit::UserData;
+    use silica_shader::emit::root::{Visibility, with_root_signature};
+    let name = "a_trace_waits_for_the_structures_built_beside_the_list";
+    let Some(m) = bridge(name) else { return };
+    let _alone = REFITS_COUNTED.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(rt::positions_for_test(64), "the positions' pool");
+    let translation = translation_for_replacement(vec![UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 }]);
+    let host = crate::shader_replace::replaced_with_views_for_test(&translation, REPLACE_RT, Some(5), "0 0 8 positions\n").expect("the loader takes it");
+    let layout = crate::pipeline::layout::layout(&[(&host, Visibility::All)], true, true);
+    let container = with_root_signature(&host.dxil, &layout.root.for_stage(Visibility::All).serialize()).expect("container");
+    let pipeline = match m.compute_pipeline(&container) {
+        Ok(p) => p,
+        Err(e) if e.contains("SILICA_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    rt::switches_for_test(1 | 16);
+    let memory = Memory::new(1 << 20);
+    memory::wrap(memory.at as usize, memory.len);
+    let base = memory.at as u64;
+    // A square the rays can meet, and a grid of 20,000 triangles for eight others, far off, that take the GPU a while.
+    const SIDE: usize = 100;
+    let (vb, ib, grid_vb, grid_ib) = (0x1000usize, 0x2000usize, 0x1_0000usize, 0x4_0000usize);
+    for (k, i) in [0u16, 1, 2, 0, 2, 3].iter().enumerate() {
+        memory.bytes()[ib + 2 * k..ib + 2 * k + 2].copy_from_slice(&i.to_le_bytes());
+    }
+    for k in 0..(SIDE + 1) * (SIDE + 1) {
+        let (x, y) = (k % (SIDE + 1), k / (SIDE + 1));
+        let corner = [x as f32, y as f32, ((x * 7 + y * 13) % 11) as f32 * 0.1];
+        (0..3).for_each(|c| memory.words()[grid_vb / 4 + 3 * k + c] = corner[c].to_bits());
+    }
+    for k in 0..SIDE * SIDE {
+        let at = (k / SIDE * (SIDE + 1) + k % SIDE) as u16;
+        let below = at + SIDE as u16 + 1;
+        for (c, i) in [at, at + 1, below + 1, at, below + 1, below].iter().enumerate() {
+            let to = grid_ib + 12 * k + 2 * c;
+            memory.bytes()[to..to + 2].copy_from_slice(&i.to_le_bytes());
+        }
+    }
+    let (bottoms, top) = (std::array::from_fn::<u64, 9, _>(|k| base + 0xE_0000 + 0x800 * k as u64), base + 0xE_8000);
+    let bottom = |dest: u64, flags: u32, vb: usize, ib: usize, vertices: usize, indices: usize| Job {
+        dest,
+        top: false,
+        flags,
+        count: 1,
+        geometries: vec![Geometry {
+            described: Described { flags: 1, index_format: 57, vertex_format: 6, transform: 0, indices: indices as u32, vertices: vertices as u32, ib: base + ib as u64, vb: base + vb as u64, stride: 12, swap: false },
+            vertex_len: 12 * vertices as u64,
+            index_len: 2 * indices as u64,
+            transform: None,
+        }],
+        instances: Vec::new(),
+    };
+    let twin = crate::descriptor::metal::MetalHeap::new(false, 1 << 12).expect("a view heap's twin");
+    let samplers = crate::descriptor::metal::MetalHeap::new(true, 16).expect("a sampler heap's twin");
+    const TABLE: usize = 500;
+    const OUT: usize = 0x8000;
+    let place = memory::translate(base + OUT as u64, 16384).expect("the output's place");
+    twin.set_for_test(TABLE, crate::descriptor::metal::Entry { gpu: place.gpu, view: 0, metadata: 16384 });
+    let (pool, _counts) = rt::positions_views().expect("the pool's address");
+    let group_base = crate::shader_replace::host_word(crate::shader_replace::USER_GROUP_BASE).expect("the replacements' word");
+    let before = rt::stage3();
+    // The passes ahead of the builds as well (`SILICA_MTL4_RT_LANE=2`).
+    let wide = crate::mac_switches::metal_rt_lane_wide();
+    let target = m
+        .texture(TextureArgs { kind: 2, format: 70, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
+        .expect("target");
+    // One frame: how many rays met what is not there in it. `moves`: the square itself moves too, not only its record.
+    let frame = |n: usize, waits: bool, moves: bool| -> usize {
+        let step = if moves { (n % 12) as f32 * 0.05 } else { 0.0 };
+        if moves || n == 0 {
+            for (k, c) in [[step, 0.0, 0.0], [step + 1.0, 0.0, 0.0], [step + 1.0, 1.0, 0.0], [step, 1.0, 0.0]].iter().flatten().enumerate() {
+                memory.words()[vb / 4 + k] = c.to_bits();
+            }
+        }
+        let grid = (SIDE + 1) * (SIDE + 1);
+        let mut first: Vec<Job> = bottoms[1..].iter().map(|&b| bottom(b, 0, grid_vb, grid_ib, grid, 6 * SIDE * SIDE)).collect();
+        if moves || n == 0 {
+            first.push(bottom(bottoms[0], if n == 0 { 1 } else { 1 | 0x20 }, vb, ib, 4, 6));
+        }
+        let instances: Vec<[u32; 16]> = bottoms
+            .iter()
+            .enumerate()
+            .map(|(k, b)| {
+                let mut d = [0u32; 16];
+                let far = if k == 0 { 0.0 } else { 200.0 * k as f32 };
+                for (w, f) in [1.0, 0.0, 0.0, far, 0.0, 1.0, 0.0, far, 0.0, 0.0, 1.0, 0.0].iter().enumerate() {
+                    d[w] = f32::to_bits(*f);
+                }
+                d[12] = (0x100 + n as u32) | 0xFF << 24;
+                d[13] = 7 + n as u32;
+                d[14] = *b as u32;
+                d[15] = (b >> 32) as u32;
+                d
+            })
+            .collect();
+        let over = Job { dest: top, top: true, flags: 0, count: instances.len() as u32, geometries: Vec::new(), instances };
+        let mut s = Stream::default();
+        // Two calls, each as a list records it.
+        let (kept, _pins) = memory::collecting(|| {
+            let mut kept = Vec::new();
+            for jobs in [first, vec![over]] {
+                s.barrier();
+                s.lanes = true;
+                if wide {
+                    s.wide_open();
+                    s.barrier();
+                }
+                kept.extend(rt::record_jobs(m, &mut s, jobs, false));
+                s.lane_close();
+                s.barrier();
+            }
+            kept
+        });
+        assert_eq!(s.words().iter().filter(|&&w| w == 46 | 2 << 16).count(), if wide { 4 } else { 2 }, "both calls are marked");
+        // The list goes on beside them.
+        let (from, to) = (memory::translate(base + vb as u64, 256).unwrap(), memory::translate(base + 0xF_0000, 256).unwrap());
+        s.copy((from.handle, from.offset), (to.handle, to.offset), 256);
+        // Copies with a pass between them, each of what the one before wrote: they keep their order past what runs beside.
+        const ORDER: usize = 0xF_2000;
+        memory.words()[ORDER / 4..ORDER / 4 + 17].fill(0);
+        memory.words()[ORDER / 4] = 0xAB00_0000 + n as u32;
+        for k in 0..16 {
+            let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+            s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
+            s.end_pass();
+            let [a, b] = [0, 1].map(|e| memory::translate(base + (ORDER + 4 * (k + e)) as u64, 4).unwrap());
+            s.barrier();
+            s.copy((a.handle, a.offset), (b.handle, b.offset), 4);
+        }
+        // And copies that go with the builds, each of what the one before wrote, as the title's copy of a size is.
+        const CHAIN: usize = 0xF_1000;
+        memory.words()[CHAIN / 4..CHAIN / 4 + 5].copy_from_slice(&[0xC0DE_0000 + n as u32, 0, 0, 0, 0]);
+        for k in 0..4 {
+            let [a, b] = [0, 1].map(|e| memory::translate(base + (CHAIN + 4 * (k + e)) as u64, 4).unwrap());
+            s.barrier();
+            s.lanes = true;
+            s.lane_open();
+            s.barrier();
+            s.copy((a.handle, a.offset), (b.handle, b.offset), 4);
+            s.lane_close();
+        }
+        memory.bytes()[OUT..OUT + 16384].fill(0xEE);
+        // Every other frame the program is in the next submission.
+        if n % 2 == 1 {
+            m.submit(&mut s).expect("submit");
+            s = Stream::default();
+        }
+        let (header, array, _held) = rt::traced(Some(top), 0, false).expect("a header for the slot");
+        let views = [(false, u32::from(crate::shader_replace::SLOT_RTAS), header), (true, 248, array), (true, 254, pool)];
+        let arguments = replacement_arguments_with(&layout, &[(4, TABLE as u32 * 32), (5, group_base)], &views);
+        if waits {
+            s.next_traces();
+        }
+        s.dispatch(pipeline.handle, pipeline.threads, (twin.handle(), samplers.handle()), &arguments, [4, 1, 1]);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0);
+        drop(kept);
+        assert_eq!(memory.words()[CHAIN / 4 + 4], 0xC0DE_0000 + n as u32, "frame {n}: the last copy beside the list");
+        assert_eq!(memory.words()[ORDER / 4 + 16], 0xAB00_0000 + n as u32, "frame {n}: the last copy of the list's own");
+        (0..256usize)
+            .filter(|i| {
+                let x = -0.5 + ((i & 15) as f32 + 0.5) * 3.5 / 16.0;
+                let y = -0.5 + ((i >> 4) as f32 + 0.5) * 2.0 / 16.0;
+                let hit = x > step && x < step + 1.0 && y > 0.0 && y < 1.0;
+                let want = if hit { [1, 0x100 + n as u32, 7 + n as u32] } else { [0; 3] };
+                std::array::from_fn::<u32, 3, _>(|k| memory.words()[OUT / 4 + 16 * i + k]) != want
+            })
+            .count()
+    };
+    let wrong: Vec<usize> = (0..24).map(|n| frame(n, true, true)).collect();
+    assert!(wrong.iter().all(|&w| w == 0), "rays that met another frame's scene, by frame: {wrong:?}");
+    let refitted = rt::stage3()[0] - before[0];
+    frame(0, true, true);
+    // (the square stands still here: the rays go through a tree that is not being written)
+    let without: Vec<usize> = (1..13).map(|n| frame(n, false, false)).collect();
+    println!("{name}: 24 frames right, {refitted} updates in place; without the wait, wrong rays by frame: {without:?}");
+    rt::switches_for_test(0);
+    memory::unwrap(memory.at as usize, 0);
+    m.release(target.handle);
     m.release(pipeline.handle);
 }
 
