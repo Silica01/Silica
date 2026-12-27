@@ -2943,6 +2943,27 @@ impl Drop for Writing {
 pub fn writing(at: usize, len: usize) -> Writing {
     // mac: what is final there stops being so (`crate::finals`).
     crate::finals::written(at, len, crate::finals::Ended::Written);
+    held_open(at, len)
+}
+
+/// [`writing`] for the time title memory `[at, at + len)` must be writable with no write of ours (Metal makes a buffer over
+/// it): what is final there stays so. `None` where the guards hold nothing.
+pub(crate) fn kept_open(at: usize, len: usize) -> Option<Writing> {
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    {
+        let g = guards_read();
+        if g.protected.range(first..last).next().is_none()
+            && g.holders.range(first..last).next().is_none()
+            && g.alias_of.range(first..last).next().is_none()
+        {
+            return None;
+        }
+    }
+    Some(held_open(at, len))
+}
+
+/// The guards' part of [`writing`].
+fn held_open(at: usize, len: usize) -> Writing {
     if stripes() {
         return striped::writing_striped(at, len);
     }
@@ -3692,6 +3713,15 @@ pub(crate) mod tests {
         } as usize;
         assert!(p != 0 && p.is_multiple_of(PAGE));
         p
+    }
+
+    /// What the write-fault handler does for a write at `at`: true if the write goes on, false if the fault is nobody's (in the
+    /// game it ends the process).
+    pub(crate) fn fault_taken(at: usize) -> bool {
+        if stripes() {
+            return striped::fault_striped(at, 0) != 0;
+        }
+        changed(&mut guards(), at / PAGE, at / PAGE + 1, true) || writable(at)
     }
 
     /// Frees a test's allocation at `p`, unless the guards still guard or
