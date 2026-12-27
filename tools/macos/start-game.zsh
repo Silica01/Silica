@@ -175,6 +175,10 @@ export SILICA_MTL4_PRESENT=${SILICA_MTL4_PRESENT:-1}
 # 27 Dec: the processor sends them there once the title's picture is copied; the queue used to wait for the copy on the
 # GPU, which held up the title's own work for 4 s in a drive on 26 Dec.
 export SILICA_MTL4_PRESENT_QUEUE=${SILICA_MTL4_PRESENT_QUEUE:-1}
+# 27 Dec: the frame between made by Silica's own programs in place of MetalFX's interpolator (fg-own.h). In a test program
+# 1.4 ms against 3.2 ms and closer to the true frame; in a drive with both in turn its first version (1.1 ms) took 1.6 to
+# 1.9 ms less a frame. Does nothing with Metal 3. 0: MetalFX's.
+export SILICA_METALFX_FG_OWN=${SILICA_METALFX_FG_OWN:-1}
 # 20 Dec: the rest of the original project's 7973888 default set (its m4max-seriesx switches, 34.4 -> 38.5 fps upstream on a
 # 24 GB M5 Pro without frame generation). Its shader translation switches come from play-main-mac.sh already. Not
 # taken: METAL_MTL4_COMPILER (upstream's whole pipeline cache; load time only), SYNC_SCRATCH (no gain here, removed),

@@ -20,6 +20,7 @@
 // Included after mtl4-fx.h; `present` calls `mtl4_present` under submit_lock.
 
 #if SILICA_HAVE_MTL4 && SILICA_HAVE_MTL4FX
+#include "fg-own.h"
 
 enum { P4_RING = 6, P4_BYTES = 4096 };
 static __strong id p4_queue; // the queue `p4_fence` and the layer's residency set belong to
@@ -410,6 +411,8 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
     mtl4_last_was_render = 0;
 
     double half_dt = 0.0;
+    int ours = 0;
+    dispatch_block_t save = nil;
     if (made) {
         u64 now_fg = now_ns();
         double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns) ? (double)(now_fg - fg_prev_time_ns) * 1e-9 : (1.0 / 30.0);
@@ -445,19 +448,23 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
         fg.farPlane = far_p;
         fg.fieldOfView = fov_d;
         fg.aspectRatio = (float)out_w / (float)out_h;
-        fg.shouldResetHistory = (fg_need_reset || fg_snap_reset) ? YES : NO;
+        fg.shouldResetHistory = (fg_need_reset || fg_snap_reset || fo_took_over) ? YES : NO;
         fg.depthReversed = fg_snap_depth_rev ? YES : NO;
         fg.fence = p4_fence;
-        [fg encodeToCommandBuffer:one];
-        if (edge && !fg_need_reset && !fg_snap_reset) {
-            struct fg_edge_args ea = { (float)in_w, (float)in_h, mv_sx, mv_sy, (uint32_t)fg_edge_on, (uint32_t)fg_ride_on };
-            memcpy((uint8_t *)buf.contents + used, &ea, sizeof ea);
+        struct fg_edge_args ea = { (float)in_w, (float)in_h, mv_sx, mv_sy, (uint32_t)fg_edge_on, (uint32_t)fg_ride_on };
+        memcpy((uint8_t *)buf.contents + used, &ea, sizeof ea);
+        // SILICA_METALFX_FG_OWN: our own programs make it where they can (fg-own.h), or else MetalFX and the corrections.
+        int cut = fg_need_reset || fg_snap_reset || !fg_snap_depth_rev;
+        ours = fo_encode(one, p4_fence, buf.gpuAddress + used, in_w, in_h, cut, fg_depth_r32f, fg_motion_snap, fg_prev_color, picture, made, held);
+        save = fo_save(one, p4_fence, in_w, in_h, &ea.mv_sx, cut, fg_depth_r32f, fg_motion_snap, picture);
+        if (!ours) [fg encodeToCommandBuffer:one];
+        fo_took_over = ours;
+        if (edge && !ours && !fg_need_reset && !fg_snap_reset) {
             id<MTL4ArgumentTable> at = (id<MTL4ArgumentTable>)p4_at_c;
             id<MTLTexture> et[5] = { made, fg_prev_color, picture, fg_motion_snap, edge };
             for (NSUInteger i = 0; i < 5; i++) [at setTexture:et[i].gpuResourceID atIndex:i];
             [at setAddress:buf.gpuAddress + used atIndex:0];
             [at setAddress:fg_ride_found.gpuAddress atIndex:1];
-            used += (sizeof ea + 15) & ~(size_t)15;
             id<MTL4ComputeCommandEncoder> e = [one computeCommandEncoder];
             [e waitForFence:p4_fence beforeEncoderStages:MTLStageDispatch];
             [e setArgumentTable:at];
@@ -474,6 +481,7 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
             [e endEncoding];
             made = edge;
         }
+        used += (sizeof ea + 15) & ~(size_t)15;
         fg_need_reset = 0;
         if (++fg_interp_count == 1)
             fprintf(stderr, "silica_metal: MetalFX Frame Generation active on the Metal 4 queue (world=%lux%lu fmt=%lu, mv/depth=%lux%lu, mv_scale=%.2f,%.2f, near=%.3f far=%.1f fov=%.1f dt=%.4f, drawable=%lux%lu)\n",
@@ -539,8 +547,10 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
                     mtl4_note_fault_gen("present", serial, gen, fb.error);
                 } else if (fb.GPUEndTime > fb.GPUStartTime && fb.GPUEndTime - fb.GPUStartTime < 60.0) {
                     if (qt_on()) qt_note(k ? 10 : 9, fb.GPUStartTime, fb.GPUEndTime);
+                    if (!k && counted) fo_note(ours, fb.GPUEndTime - fb.GPUStartTime);
                     if (!k && counted && gpu_word) atomic_fetch_add(gpu_word, (u64)((fb.GPUEndTime - fb.GPUStartTime) * 1e9));
                 }
+                if (!k && save && !fb.error) save();
                 if (k) {
                     if (turn) p4_give(p4_shown, turn);
                     defer_unresident_drain(gone);
@@ -594,12 +604,16 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
 static int mtl4_present(struct present_args *a, id<CAMetalDrawable> between, id<CAMetalDrawable> real,
                         id<MTLRenderPipelineState> plain, int filter)
 {
-    if (@available(macOS 26.0, *)) return mtl4_present_impl(a, between, real, plain, filter);
+    if (@available(macOS 26.0, *)) {
+        if (mtl4_present_impl(a, between, real, plain, filter)) return 1;
+        fo_have = 0; // the caller presents this frame: ours do not follow each other
+    }
     return 0;
 }
 
 #else
 
+static void fo_frame(u64 busy_ns) { (void)busy_ns; }
 static int mtl4_present_on(void) { return 0; }
 static int mtl4_present(struct present_args *a, id<CAMetalDrawable> between, id<CAMetalDrawable> real,
                         id<MTLRenderPipelineState> plain, int filter)

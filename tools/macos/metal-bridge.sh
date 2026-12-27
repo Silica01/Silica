@@ -3151,6 +3151,7 @@ static void mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
 
 #include "hitch-memory.h"
 #include "frame-times.h"
+static void fo_frame(u64 busy_ns); // fg-own.h
 static NTSTATUS present(void *p)
 {
     hitch_memory_present();
@@ -3160,6 +3161,7 @@ static NTSTATUS present(void *p)
     struct present_args *a = p;
     if (pa_on()) pa_presents++;
     eg_frame();
+    fo_frame(atomic_load(&eg_busy_ns));
     atomic_store_explicit(&hud_pipes_left, a->pipes_left, memory_order_relaxed);
     atomic_store_explicit(&hud_pipes_done, a->pipes_done, memory_order_relaxed);
     @autoreleasepool {
