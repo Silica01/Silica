@@ -892,12 +892,23 @@ impl MetalHeap {
                 tracing::warn!(count, "metal: no page table for a view heap: its title memory reads read 0");
             }
         }
+        if !sampler {
+            for (at, bytes) in heap.slot_tables() {
+                crate::pinned::pin(at, bytes);
+            }
+        }
         let heap = Arc::new(heap);
         LIVE.lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_or_insert_with(HashMap::new)
             .insert(Arc::as_ptr(&heap) as usize, Arc::downgrade(&heap));
         Some(heap)
+    }
+
+    /// The tables with a word per slot every descriptor write touches (`crate::pinned`).
+    fn slot_tables(&self) -> [(usize, usize); 4] {
+        let of = |t: &[AtomicU64]| (t.as_ptr() as usize, size_of_val(t));
+        [of(&self.keys), of(&self.slot_wraps), of(&self.slot_nulls), (self.slot_shadows.as_ptr() as usize, size_of_val(&*self.slot_shadows))]
     }
 
     /// A view heap's page table and view addresses (GPU addresses, the
@@ -2158,6 +2169,11 @@ pub(crate) fn take_late(stream: &mut crate::metal::Stream) -> Option<crate::meta
 impl Drop for MetalHeap {
     fn drop(&mut self) {
         let self_addr = self as *const MetalHeap as usize;
+        if !self.sampler {
+            for (at, bytes) in self.slot_tables() {
+                crate::pinned::unpin(at, bytes);
+            }
+        }
         forget_missed_heap(self_addr);
         forget_late(self_addr);
         for slot in self.slot_shadows.iter() {

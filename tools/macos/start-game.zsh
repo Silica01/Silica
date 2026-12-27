@@ -179,6 +179,9 @@ export SILICA_MTL4_PRESENT_QUEUE=${SILICA_MTL4_PRESENT_QUEUE:-1}
 # 1.4 ms against 3.2 ms and closer to the true frame; in a drive with both in turn its first version (1.1 ms) took 1.6 to
 # 1.9 ms less a frame. Does nothing with Metal 3. 0: MetalFX's.
 export SILICA_METALFX_FG_OWN=${SILICA_METALFX_FG_OWN:-1}
+# And MetalFX's interpolator (52 MB at 1080p) is not even made while ours works. It used to make the two frames after a cut,
+# for which ours has no history yet: those are shown without one in between. 0: made and used for them.
+export SILICA_METALFX_FG_ALONE=${SILICA_METALFX_FG_ALONE:-1}
 # 20 Dec: the rest of the original project's 7973888 default set (its m4max-seriesx switches, 34.4 -> 38.5 fps upstream on a
 # 24 GB M5 Pro without frame generation). Its shader translation switches come from play-main-mac.sh already. Not
 # taken: METAL_MTL4_COMPILER (upstream's whole pipeline cache; load time only), SYNC_SCRATCH (no gain here, removed),
@@ -362,6 +365,17 @@ export SILICA_ARENA_LAZY=${SILICA_ARENA_LAZY:-1}
 [ "$SILICA_SET" = 32gb ] || export SILICA_ARENA_KEEP=${SILICA_ARENA_KEEP:-128}
 # The blocks the streamed textures lie in: 8 MB in place of 16, as a block goes back only when its last texture is gone.
 export SILICA_METAL_TEX_HEAP_MB=${SILICA_METAL_TEX_HEAP_MB:-8}
+# The title's large commits are wrapped in steps of 4 MB, each wired whole from its first use on. With 32 (as it was until
+# 27 Dec) 0.6 to 0.9 GB more was wired while driving on a Mac of 16 GB, much of it memory the title never wrote; the frames
+# were no faster with 4 in single drives (25 and 27 Dec), but macOS has that much more room when the city fills it.
+export SILICA_METAL_LAZY_STEP_MB=${SILICA_METAL_LAZY_STEP_MB:-4}
+# 27 Dec: our tables with a word per descriptor slot, and the shapes of the title's views, stay in memory (about 50 MB).
+# When memory ran short macOS packed them and had to unpack them again right after, some eight times in 4 s. 0: as any other.
+export SILICA_PIN_TABLES=${SILICA_PIN_TABLES:-1}
+# 27 Dec: a write DirectStorage announces takes the write watch's locks only where a block is guarded: in the city 95 % of
+# up to 170 a frame land where none is. On and off in turn within a drive: 2.6 ms less waiting a frame, all threads
+# together. 0: always. 2: on and off in turn, with a log line for each.
+export SILICA_WATCH_QUIET=${SILICA_WATCH_QUIET:-1}
 # The title's shared pool for passing images (297 MB) in one block. In pieces of 1 MB that get memory only when something
 # uses them (1, the default from 0.1.3 to 0.1.6) it takes about 0.1 GB less, but a range over two pieces has a second
 # address on the GPU, and what the GPU writes under one address it does not see under the other: triangle lists of the ray

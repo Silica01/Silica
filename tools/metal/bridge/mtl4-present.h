@@ -313,16 +313,18 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
     // What this frame is: with one made in between, the first of a history (kept for the next), or neither.
     NSMutableArray *held = [NSMutableArray new];
     NSUInteger out_w = src.width, out_h = src.height, in_w = fg_snap_w, in_h = fg_snap_h;
-    id<MTL4FXFrameInterpolator> fg = nil;
+    id<MTL4FXFrameInterpolator> fg = nil; // stays nil where ours stands alone (fo_alone)
+    int alone = 0;
     id<MTLTexture> picture = nil, made = nil, edge = nil;
     if (mfx_fg_enabled && mfx_fg_ok) {
         int snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel) && fg_depth_r32f && fg_motion_snap;
         fg_snap_w = 0;
         fg_snap_h = 0;
-        if (snap) fg = p4_interpolator(src.pixelFormat, fg_motion_snap.pixelFormat, in_w, in_h, out_w, out_h);
+        alone = snap && fo_alone();
+        if (snap && !alone) fg = p4_interpolator(src.pixelFormat, fg_motion_snap.pixelFormat, in_w, in_h, out_w, out_h);
         if (fg && ((fg_depth_r32f.usage & fg.depthTextureUsage) != fg.depthTextureUsage
                    || (fg_motion_snap.usage & fg.motionTextureUsage) != fg.motionTextureUsage)) fg = nil;
-        if (!fg) {
+        if (!fg && !alone) {
             // No depth and motion of this frame (a menu): the history ends.
             atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
             fg_need_reset = 1;
@@ -337,7 +339,7 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
                                                  out_w, out_h, src.pixelFormat, col_u, held);
                 made = mfx_ensure_private_tex(&fg_interp_out, &fg_out_w, &fg_out_h, &fg_out_fmt, &fg_out_usage,
                                               out_w, out_h, src.pixelFormat, out_u, held);
-                if (picture && made && fg_edge_pipeline())
+                if (picture && made && !alone && fg_edge_pipeline())
                     edge = mfx_ensure_private_tex(&fg_edge_out, &fg_edge_w, &fg_edge_h, &fg_edge_fmt, &fg_edge_usage,
                                                   out_w, out_h, src.pixelFormat, out_u, held);
                 if (!picture || !made) { picture = nil; made = nil; }
@@ -458,7 +460,7 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
         ours = fo_encode(one, p4_fence, buf.gpuAddress + used, in_w, in_h, cut, fg_depth_r32f, fg_motion_snap, fg_prev_color, picture, made, held);
         save = fo_save(one, p4_fence, in_w, in_h, &ea.mv_sx, cut, fg_depth_r32f, fg_motion_snap, picture);
         if (!ours) [fg encodeToCommandBuffer:one];
-        fo_took_over = ours;
+        fo_took_over = ours || !fg;
         if (edge && !ours && !fg_need_reset && !fg_snap_reset) {
             id<MTL4ArgumentTable> at = (id<MTL4ArgumentTable>)p4_at_c;
             id<MTLTexture> et[5] = { made, fg_prev_color, picture, fg_motion_snap, edge };
@@ -488,6 +490,9 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
                     (unsigned long)out_w, (unsigned long)out_h, (unsigned long)src.pixelFormat, (unsigned long)in_w, (unsigned long)in_h,
                     mv_sx, mv_sy, near_p, far_p, fov_d, dt, (unsigned long)between.texture.width, (unsigned long)between.texture.height);
     }
+    // The picture is the next one's before, whether or not one is shown in between.
+    int follows_on = made != nil;
+    if (made && !ours && !fg) made = nil;
     // Both pictures at the display's size, where the spatial scaler is asked for.
     id<MTLTexture> show_made = made, show = picture;
     if (filter == 2) {
@@ -515,7 +520,7 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
     for (id t in @[ src, picture, target, show ]) [held addObject:t];
     if (title_over) { [held addObject:title_over]; [held addObject:over]; }
     if (made) {
-        for (id t in @[ made, show_made, fg, fg_prev_color, fg_depth_r32f, fg_motion_snap, between ]) [held addObject:t];
+        for (id t in @[ made, show_made, fg ?: (id)made, fg_prev_color, fg_depth_r32f, fg_motion_snap, between ]) [held addObject:t];
     }
     NSMutableArray<id<MTLAllocation>> *gone = defer_unresident_take();
     dispatch_semaphore_t sem = p4_sem[slot];
@@ -581,8 +586,8 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
     else send();
     mtl4_last_on_m3 = 0;
 
-    if (counted) {
-        fg_note_shown();
+    if (counted) fg_note_shown();
+    if (follows_on) {
         id<MTLTexture> t = fg_prev_color; fg_prev_color = fg_curr_color; fg_curr_color = t;
 #define P4_SWAP(x, y) do { u64 _t = x; x = y; y = _t; } while (0)
         P4_SWAP(fg_prev_w, fg_curr_w); P4_SWAP(fg_prev_h, fg_curr_h);

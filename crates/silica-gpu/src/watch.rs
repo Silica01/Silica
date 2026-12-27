@@ -43,6 +43,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 pub(crate) mod holds;
+pub(crate) mod quiet;
 mod striped;
 
 /// `SILICA_WATCH_STRIPES=1` (off unless set): a
@@ -5017,6 +5018,41 @@ pub(crate) mod tests {
 
     #[test]
     fn writing_guarantees_writable_under_concurrent_faults_and_takes() {
+        for quiet in [false, true] {
+            quiet::set(quiet);
+            writable_while_written();
+        }
+        quiet::set(false);
+    }
+
+    /// `SILICA_WATCH_QUIET`: a write where nothing is guarded passes over the stripes, marks what it wrote and leaves
+    /// the blocks to the next take; one where a block is guarded opens it.
+    #[test]
+    fn a_quiet_write_is_marked_and_guarded_again() {
+        if !stripes() {
+            return;
+        }
+        let before = quiet::set(true);
+        let p = pool(2);
+        let t = track(p, 2 * PAGE, true).expect("tracked");
+        assert_eq!(t.take(p, p + 2 * PAGE), [(p, p + 2 * PAGE)]);
+        assert!(read_only(p) && read_only(p + PAGE));
+        for _ in 0..3 {
+            let w = writing(p, PAGE);
+            assert!(writable(p) && read_only(p + PAGE), "the guarded block is opened, the other left");
+            // Again where it is open already: nothing to open.
+            drop(writing(p, PAGE));
+            assert!(writable(p));
+            drop(w);
+            assert_eq!(t.take(p, p + 2 * PAGE), [(p, p + PAGE)], "the write is seen, and guarded again");
+            assert!(read_only(p));
+        }
+        assert!(quiet::set(false) > before, "some looks found nothing to open");
+        drop(t);
+        free(p);
+    }
+
+    fn writable_while_written() {
         let p = pool(2);
         let t = Arc::new(track(p, 2 * PAGE, true).expect("tracked"));
         let _ = t.take(p, p + 2 * PAGE);
@@ -5037,7 +5073,7 @@ pub(crate) mod tests {
                 v = v.wrapping_add(1);
             }
         });
-        for _ in 0..80 {
+        for _ in 0..400 {
             let _w = writing(p, 2 * PAGE);
             assert!(writable(p) && writable(p + PAGE), "writing() must guarantee PAGE_READWRITE");
         }

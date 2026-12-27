@@ -55,7 +55,38 @@ type Shape = (bool, [u32; 14], [u32; 14]);
 /// shared, apart from the table's.
 struct Shapes {
     list: ShapeList,
-    index: crate::quick::Map<Shape, u32>,
+    /// By a shape's hash, the number of the first shape that has it: what is found is compared with the list. The
+    /// shapes themselves as keys took 120 bytes each a second time, looked up at random by every placed view the title
+    /// writes, and macOS had to unpack them again and again in the city.
+    index: crate::quick::Map<u64, u32>,
+    /// The shapes whose hash another one had first.
+    twins: crate::quick::Map<Shape, u32>,
+}
+
+impl Shapes {
+    fn number(&self, hash: u64, shape: &Shape) -> Option<u32> {
+        let &at = self.index.get(&hash)?;
+        if self.list.get(at as usize) == Some(shape) { Some(at) } else { self.twins.get(shape).copied() }
+    }
+
+    fn add(&mut self, hash: u64, shape: Shape) -> u32 {
+        let at = self.list.len() as u32;
+        self.list.push(shape);
+        match self.index.entry(hash) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(at);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {
+                self.twins.insert(shape, at);
+            }
+        }
+        at
+    }
+}
+
+fn hash_of(shape: &Shape) -> u64 {
+    use std::hash::BuildHasher;
+    std::hash::BuildHasherDefault::<crate::quick::Quick>::default().hash_one(shape)
 }
 
 /// mac (from mtl4 3f6103fd): shapes in chunks of [`ShapeList::CHUNK`], so
@@ -84,7 +115,10 @@ impl ShapeList {
 
     fn push(&mut self, shape: Shape) {
         if self.chunks.last().is_none_or(|c| c.len() == Self::CHUNK) {
-            self.chunks.push(Vec::with_capacity(Self::CHUNK));
+            let chunk = Vec::with_capacity(Self::CHUNK);
+            // Never freed: the list only grows.
+            crate::pinned::pin(chunk.as_ptr() as usize, Self::CHUNK * size_of::<Shape>());
+            self.chunks.push(chunk);
         }
         if let Some(c) = self.chunks.last_mut() {
             c.push(shape);
@@ -94,7 +128,11 @@ impl ShapeList {
 }
 
 static SHAPE_TABLE: std::sync::RwLock<Shapes> =
-    std::sync::RwLock::new(Shapes { list: ShapeList::new(), index: crate::quick::Map::with_hasher(std::hash::BuildHasherDefault::new()) });
+    std::sync::RwLock::new(Shapes {
+        list: ShapeList::new(),
+        index: crate::quick::Map::with_hasher(std::hash::BuildHasherDefault::new()),
+        twins: crate::quick::Map::with_hasher(std::hash::BuildHasherDefault::new()),
+    });
 
 /// The kind a record's `generation` word says (0: a table entry).
 pub(super) fn kind(generation: u32) -> u32 {
@@ -166,20 +204,18 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
 /// The number of `shape`, a new one if it is not there yet; `None` when the
 /// shapes are full (the view is then a table entry).
 fn shape_number(shape: Shape) -> Option<u32> {
-    if let Some(&at) = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).index.get(&shape) {
+    let hash = hash_of(&shape);
+    if let Some(at) = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).number(hash, &shape) {
         return Some(at);
     }
     let mut shapes = SHAPE_TABLE.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(&at) = shapes.index.get(&shape) {
+    if let Some(at) = shapes.number(hash, &shape) {
         return Some(at);
     }
     if shapes.list.len() >= SHAPES {
         return None;
     }
-    let at = shapes.list.len() as u32;
-    shapes.list.push(shape);
-    shapes.index.insert(shape, at);
-    Some(at)
+    Some(shapes.add(hash, shape))
 }
 
 /// The record words that name `view` whole, if `placed` (`=all`) allows its
@@ -249,6 +285,24 @@ pub(super) fn shapes() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two shapes with the same hash keep numbers of their own.
+    #[test]
+    fn shapes_with_one_hash_are_told_apart() {
+        let mut s = Shapes { list: ShapeList::new(), index: Default::default(), twins: Default::default() };
+        let shape = |n: u32| -> Shape { (n % 2 == 0, [n; 14], [n + 1; 14]) };
+        for n in 0..6 {
+            // Hash 7 for three of them, 8 for the others.
+            let hash = 7 + u64::from(n / 3);
+            assert_eq!(s.number(hash, &shape(n)), None);
+            assert_eq!(s.add(hash, shape(n)), n);
+        }
+        for n in 0..6 {
+            assert_eq!(s.number(7 + u64::from(n / 3), &shape(n)), Some(n));
+        }
+        assert_eq!((s.index.len(), s.twins.len()), (2, 4));
+        assert_ne!(hash_of(&shape(0)), hash_of(&shape(1)));
+    }
 
     /// Constant buffer views are named whole in their records: any address
     /// a program can have, any size below 16 KiB, multiples of 256 bytes up

@@ -695,6 +695,22 @@ static int fo_on(void)
     return m == 2 ? atomic_load_explicit(&fo_way, memory_order_relaxed) : m;
 }
 
+// SILICA_METALFX_FG_ALONE=1 with SILICA_METALFX_FG_OWN=1: MetalFX's interpolator (52 MiB at 1080p, 90 at 1440p) and the
+// texture of its corrections are not made. The two frames after a cut, for which ours has no history yet, are shown
+// without one in between. If ours cannot be set up, MetalFX's is made after all.
+static int fo_broken;
+
+static int fo_alone(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("SILICA_METALFX_FG_ALONE");
+        on = v && *v && strcmp(v, "0") && fo_mode() == 1;
+        if (on) fprintf(stderr, "silica_metal: SILICA_METALFX_FG_ALONE=1: MetalFX's frame interpolator is made only if ours fails\n");
+    }
+    return on && !fo_broken;
+}
+
 static void fo_note(int ours, double seconds)
 {
     if (!fo_mode()) return;
@@ -805,7 +821,8 @@ static int fo_encode(id<MTL4CommandBuffer> cb, id<MTLFence> fence, u64 args_at, 
                      id<MTLTexture> depth, id<MTLTexture> motion, id<MTLTexture> before, id<MTLTexture> next, id<MTLTexture> out,
                      NSMutableArray *held)
 {
-    if (!fo_on() || !fo_ready(in_w, in_h, held)) { fo_have = 0; return 0; }
+    if (!fo_on()) { fo_have = 0; return 0; }
+    if (!fo_ready(in_w, in_h, held)) { fo_have = 0; fo_broken = 1; return 0; }
     if (cut) fo_have = 0;
     fo_turn++;
     if (fo_have < 3) fo_have++;

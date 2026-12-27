@@ -879,6 +879,7 @@ impl Metal {
             p.worst_ns = p.worst_ns.max(took);
             let limit = hitch_ms();
             crate::watch::holds::init();
+            crate::watch::quiet::init();
             let guards = crate::watch::holds::take_frame();
             if limit != 0 {
                 let made = crate::pipeline::metal::made();
@@ -983,6 +984,7 @@ impl Metal {
             );
             upload_pool::window_ended(frames);
             crate::watch::holds::log(frames);
+            crate::watch::quiet::log(frames);
             crate::descriptor::metal::view_cache_reasons(frames);
             if let Some(line) = crate::exception_sites::line(frames) {
                 tracing::info!("{line}");
