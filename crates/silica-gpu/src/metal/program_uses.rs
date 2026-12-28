@@ -7,10 +7,11 @@
 
 use std::sync::OnceLock;
 
-/// `SILICA_MTL4_EARLY_GEO` is on (or compares): passes say what their programs touch.
+/// `SILICA_MTL4_EARLY_GEO` or `SILICA_MTL4_BESIDE_PIXELS` is on (or compares): passes say what their programs touch.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SILICA_MTL4_EARLY_GEO").is_ok_and(|v| !matches!(v.trim(), "" | "0")))
+    let on = |name| std::env::var(name).is_ok_and(|v: String| !matches!(v.trim(), "" | "0"));
+    *ON.get_or_init(|| on("SILICA_MTL4_EARLY_GEO") || on("SILICA_MTL4_BESIDE_PIXELS"))
 }
 
 /// What one program (or all of a pipeline's before the pixels) touches.

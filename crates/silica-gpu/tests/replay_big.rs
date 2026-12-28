@@ -8,6 +8,9 @@
 //! 16 MB), `BIG_CARD` (300 buffers of 1 MB in the GPU's own memory),
 //! `BIG_VIEWS` (2359296) and `BIG_FOLDER` (a temporary one; a capture kept
 //! there can be run again with `silica replay`) change it.
+
+// mac: the crate's build.rs sets `windows` for the x86_64 macOS build.
+#![allow(explicit_builtin_cfgs_in_flags)]
 #![cfg(windows)]
 
 use std::mem::ManuallyDrop;

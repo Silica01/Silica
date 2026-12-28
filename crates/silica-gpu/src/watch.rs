@@ -76,12 +76,14 @@ fn stripes() -> bool {
 /// `SILICA_FAULT_TRACKING=1` asks for it. Without tracking, copies take
 /// their memory whole every time, as they do for memory that is not the
 /// runtime's (tens of GB per world frame). `0` turns tracking off
-/// anywhere. Tests keep it on: their stores do not cross pages.
+/// anywhere. Tests keep it on: their stores do not cross pages. The Mac's own
+/// launcher (`apps/silica-mac`) keeps it off on ARM64 as well: macOS has
+/// no `GetWriteWatch`, which the tracking asks.
 pub fn fault_tracking() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
         decide(
             std::env::var("SILICA_FAULT_TRACKING").ok().as_deref(),
-            cfg!(test) || !rosetta(),
+            cfg!(test) || !(rosetta() || cfg!(target_os = "macos")),
         )
     });
     *ON
@@ -92,7 +94,7 @@ pub fn fault_tracking() -> bool {
 /// after a `PAGE_READONLY` write fault and must be rewritten at load time
 /// (`silica_loader::masked`).
 pub fn stores_need_patching() -> bool {
-    fault_tracking() && wine_darwin()
+    fault_tracking() && on_mac()
 }
 
 /// `fault_tracking` from the variable's value and the default.
@@ -130,6 +132,12 @@ pub fn wine_darwin() -> bool {
     })
 }
 
+/// Whether the host is macOS: under Wine, or the native launcher
+/// (`apps/silica-mac`), which has no Wine to ask.
+pub fn on_mac() -> bool {
+    cfg!(target_os = "macos") || wine_darwin()
+}
+
 /// Whether this process is running under native ARM64 Wine on macOS
 /// (Wine 11.23+ / 12.0+ with ARM64EC/CrossArch/FEX) rather than x86-64 Wine under Rosetta 2.
 pub fn native_arm64_wine() -> bool {
@@ -148,7 +156,7 @@ pub fn native_arm64_wine() -> bool {
         }
         use std::ffi::c_void;
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-        type IsWow64Process2Fn = unsafe extern "system" fn(*mut c_void, *mut u16, *mut u16) -> i32;
+        type IsWow64Process2Fn = unsafe extern "system" /* host */ fn(*mut c_void, *mut u16, *mut u16) -> i32;
         const IMAGE_FILE_MACHINE_ARM64: u16 = 0xAA64;
         // SAFETY: kernel32 is always loaded; `IsWow64Process2` is queried dynamically
         // so older Wine builds without it return `false`.
@@ -170,6 +178,10 @@ pub fn native_arm64_wine() -> bool {
 /// Whether x86-64 code here runs under Rosetta 2: Wine on macOS without a
 /// native ARM64 Wine host.
 pub fn rosetta() -> bool {
+    if cfg!(target_os = "macos") {
+        // The native launcher (`apps/silica-mac`) has no Wine to ask.
+        return cfg!(target_arch = "x86_64");
+    }
     wine_darwin() && !native_arm64_wine()
 }
 
@@ -695,7 +707,7 @@ static OPENED_SEQ: AtomicU64 = AtomicU64::new(0);
 // open without being marked (counted); a bigger table if that shows up.
 fn open_under_lock(page: usize) {
     use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
-    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    use silica_os::win::{PAGE_READWRITE, VirtualProtect};
     let mut old = 0;
     // SAFETY: a block of this process; fails harmlessly if it is gone.
     unsafe { VirtualProtect((page * PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old) };
@@ -1219,9 +1231,8 @@ fn metal_physical_reservation_end(at: usize) -> Option<usize> {
 }
 
 fn runtime_pages(start: usize, end: usize, views: bool) -> Vec<usize> {
-    use windows_sys::Win32::System::Memory::{
-        GetWriteWatch, MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
-    };
+    use windows_sys::Win32::System::Memory::{GetWriteWatch, MEM_IMAGE, MEM_PRIVATE};
+    use silica_os::win::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let watched = |at: usize, len: usize| {
         let (mut found, mut count, mut granularity) = (0usize, 1usize, 0u32);
         // SAFETY: room for one answer; no reset, so nothing changes.
@@ -1738,7 +1749,7 @@ pub(crate) fn subpages_line(frames: f64) -> Option<String> {
 
 /// Gives write access back to page `page` if we guarded it.
 fn open(g: &mut Guards, page: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    use silica_os::win::{PAGE_READWRITE, VirtualProtect};
     if !g.protected.remove(&page) {
         return false;
     }
@@ -1753,7 +1764,7 @@ fn open(g: &mut Guards, page: usize) -> bool {
 
 /// [`open`] of the guarded pages `[first, last)`, all in `protected`.
 fn open_run(g: &mut Guards, first: usize, last: usize) {
-    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    use silica_os::win::{PAGE_READWRITE, VirtualProtect};
     if last - first == 1 {
         open(g, first);
         return;
@@ -2630,9 +2641,7 @@ fn protect_asked(
         crate::copystat::add(crate::copystat::C::ProtectCalls, calls);
         crate::copystat::add(crate::copystat::C::ProtectPages, pages);
     };
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualProtect, VirtualQuery,
-    };
+    use silica_os::win::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualProtect, VirtualQuery};
     #[cfg(feature = "diagnostics")]
     let _timed = Timed(std::time::Instant::now(), crate::copystat::C::ProtectUs);
     let set = |from: usize, to: usize| {
@@ -2762,9 +2771,8 @@ impl RuntimeRegions {
     /// `run_end`: where the run of consecutive pages asked about from `page`
     /// on ends.
     fn region(&mut self, page: usize, run_end: usize) -> Option<usize> {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
-        };
+        use windows_sys::Win32::System::Memory::MEM_PRIVATE;
+        use silica_os::win::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
         if let Some((a, b, yes)) = self.last
             && (a..b).contains(&page)
         {
@@ -3252,11 +3260,11 @@ pub(crate) fn shown_elsewhere(ranges: impl Iterator<Item = (usize, usize)>, out:
 /// of the crash reporter's.
 fn install() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    use silica_os::x64::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
-        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
-        EXCEPTION_POINTERS,
+        EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
     };
-    unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
+    unsafe extern "system" /* host */ fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         // mac: the sampler leaves a thread alone while it takes exceptions
         // (`crate::profile::excepted`; one load without `SILICA_PROFILE`).
         crate::profile::excepted();
@@ -3417,9 +3425,7 @@ fn fault_sites(g: &Guards, at: usize) {
 /// Whether `at` is committed memory that is read-only, as our guards make
 /// it.
 fn read_only(at: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery,
-    };
+    use silica_os::win::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery};
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
@@ -3429,9 +3435,7 @@ fn read_only(at: usize) -> bool {
 
 /// Whether `at` is committed read-write memory now.
 fn writable(at: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
-    };
+    use silica_os::win::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery};
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
@@ -3641,7 +3645,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_fault_under_the_guard_lock_does_not_hang() {
-        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        use silica_os::win::{PAGE_READONLY, VirtualProtect};
         install();
         // SAFETY: a fresh block of our own.
         let block = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
@@ -3663,9 +3667,7 @@ pub(crate) mod tests {
         assert_ne!(unsafe { VirtualFree(block.cast(), 0, MEM_RELEASE) }, 0);
     }
 
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-    };
+    use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
     pub(crate) const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
     #[test]
@@ -3689,7 +3691,7 @@ pub(crate) mod tests {
         assert!(!decide(None, false));
         assert!(!decide(Some("2"), false));
         // Stores are patched whenever tracking runs under Wine on macOS.
-        assert_eq!(stores_need_patching(), fault_tracking() && wine_darwin());
+        assert_eq!(stores_need_patching(), fault_tracking() && on_mac());
     }
 
     #[test]
@@ -3749,7 +3751,7 @@ pub(crate) mod tests {
 
     /// Whether the guards guard or hold a page of the allocation at `p`.
     pub(crate) fn still_watched(p: usize) -> bool {
-        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        use silica_os::win::{MEMORY_BASIC_INFORMATION, VirtualQuery};
         // The allocation's length: its regions, while they start from `p`
         // (guarded and open pages are regions of their own).
         let mut len = 0;
@@ -3777,10 +3779,7 @@ pub(crate) mod tests {
     /// (copied whole at each use, so the tracker is never clean).
     #[test]
     fn plain_committed_memory_is_never_guarded() {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualAlloc,
-            VirtualFree, VirtualQuery,
-        };
+        use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualQuery};
         // SAFETY: plain reservation and commit of our own memory.
         let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
         assert_ne!(base, 0);
@@ -4179,7 +4178,7 @@ pub(crate) mod tests {
     /// and leaves the other allocation alone: taking guards the pool only.
     #[test]
     fn a_range_over_foreign_memory_guards_only_the_runtimes() {
-        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery};
+        use silica_os::win::{MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery};
         // This test tracks a mostly free address range. In the parallel suite,
         // other tests can map their views in its holes even after both of our
         // allocations succeed. Keep those views out of this address space.
@@ -4487,11 +4486,9 @@ pub(crate) mod tests {
     /// mappings make them, then one view of `single` pages: the address of
     /// the first, and of the long one.
     fn views_side_by_side(single: usize) -> (usize, usize) {
-        use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER,
-            MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, VirtualAlloc2,
-        };
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, VirtualAlloc2};
+        use silica_os::win::PAGE_NOACCESS;
+        use silica_os::win::GetCurrentProcess;
         let len = 2 * single * PAGE;
         // SAFETY: a pagefile section and a placeholder of our own, split
         // and filled with views of the section; the test keeps them.
@@ -4643,7 +4640,7 @@ pub(crate) mod tests {
     /// take it again, and leaves it guarded: a later write still counts.
     #[test]
     fn a_retake_marks_the_copies_and_keeps_the_guard() {
-        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery};
+        use silica_os::win::{MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery};
         let protection = |at: usize| {
             // SAFETY: plain data filled in by the query.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };

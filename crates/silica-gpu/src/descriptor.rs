@@ -1591,13 +1591,72 @@ fn views_current_into(records: &[[u32; 3]], out: &mut Vec<bool>) {
 /// for none) the view a descriptor slot's words (tag, index, generation) name is of. A slot that holds no view
 /// names none. `None`: it cannot be told (a record no longer current, a resource with no bound).
 #[cfg(any(windows, test))]
-pub(crate) fn view_ranges([tag, i, generation]: [u32; 3]) -> Option<([(u64, u64); 2], bool)> {
+pub(crate) fn view_ranges(words: [u32; 3]) -> Option<([(u64, u64); 2], bool)> {
+    ranges_of(words, true)
+}
+
+/// mac, diagnostics (`SILICA_METAL_TWO_ADDRESSES`): as [`view_ranges`], but a texture's are none.
+#[cfg(any(windows, test))]
+pub(crate) fn buffer_ranges(words: [u32; 3]) -> Option<([(u64, u64); 2], bool)> {
+    ranges_of(words, false)
+}
+
+/// mac, diagnostics (`SILICA_METAL_WORK_ORDER`): what the view a descriptor slot's words name is of, buffers by their title
+/// memory and textures by the Metal texture, and whether the view is one for unordered access. False if it cannot be told.
+#[cfg(any(windows, test))]
+pub(crate) fn things_of(words: [u32; 3], out: &mut Vec<(crate::metal::work_order::Thing, bool)>) -> bool {
+    use crate::metal::work_order::{Thing, WHOLE, span};
+    let [tag, i, generation] = words;
+    if tag != VIEW_TAG || (i == 0 && generation == 0) {
+        return true;
+    }
+    let Some((ranges, unordered)) = ranges_of(words, false) else { return false };
+    out.extend(ranges.into_iter().filter(|r| r.1 > r.0).map(|(from, to)| (Thing::Buffer(from, to), unordered)));
+    let Some(view) = view_at(i, generation) else { return false };
+    let placed = host::placed_texture(&view);
+    let (resource, desc, unordered) = match placed.as_ref().unwrap_or(&view) {
+        View::Shader(r, d) => (*r as This, d, false),
+        View::Unordered(r, _, d) => (*r as This, d, true),
+        View::Placed(_, resource, _) => return resource[0] == 1,
+        _ => return true,
+    };
+    if resource.is_null() || crate::resource::buffer_bytes(resource).is_some() {
+        return true;
+    }
+    // Those the GPU draws or writes to: another holds what was uploaded, and looking it up here could make it.
+    if crate::resource::texture_memory(resource).is_none_or(|(_, d)| d.flags & 7 == 0) {
+        return true;
+    }
+    let Some(t) = crate::metal::texture::texture_as(resource, desc.map_or(0, |d| d[0])) else { return false };
+    // Levels and slices as `metal::texture_entry_of` reads them.
+    let (levels, slices) = match desc {
+        Some(d) if unordered => (span(d[2], 1), if matches!(d[1], 3 | 5) { span(d[3], d[4]) } else { WHOLE }),
+        Some(d) => (
+            if matches!(d[1], 6 | 7) { WHOLE } else { span(d[4], d[5]) },
+            match d[1] {
+                3 | 5 => span(d[6], d[7]),
+                7 => span(d[4], d[5]),
+                10 => span(d[6], d[7].saturating_mul(6)),
+                _ => WHOLE,
+            },
+        ),
+        None => (WHOLE, WHOLE),
+    };
+    out.push((Thing::Texture(t.handle, levels, if t.kind == crate::metal::texture::kind::THREE { WHOLE } else { slices }), unordered));
+    true
+}
+
+#[cfg(any(windows, test))]
+fn ranges_of([tag, i, generation]: [u32; 3], textures: bool) -> Option<([(u64, u64); 2], bool)> {
     const NONE: (u64, u64) = (0, 0);
     if tag != VIEW_TAG || (i == 0 && generation == 0) {
         return Some(([NONE; 2], false));
     }
     // A buffer view's own bytes of its buffer (`whole`), as its description says; a texture's, all of it.
     let part = |whole: (u64, u64), buffer: bool, desc: Option<&[u32; 10]>, unordered: bool| -> (u64, u64) {
+        if !buffer && !textures {
+            return NONE;
+        }
         let Some(d) = desc.filter(|_| buffer) else { return whole };
         let (offset, size) = metal::buffer_range(d, unordered, whole.1 - whole.0);
         let start = whole.0.saturating_add(offset).min(whole.1);

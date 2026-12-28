@@ -21,6 +21,9 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+// mac: the crate's build.rs sets `windows` for the x86_64 macOS build.
+#![allow(explicit_builtin_cfgs_in_flags)]
+
 #[cfg(windows)]
 mod crash;
 pub mod descriptor_sites;
@@ -99,6 +102,9 @@ pub use crash::{
     locate, log_crash, log_crashes_to, nop_clwb_loops, note_title_output, report_crashes,
     report_unhandled,
 };
+// mac: for the native launcher's dispatcher (no Wine).
+#[cfg(all(windows, not(target_os = "windows")))]
+pub use crash::amd_only_handler;
 #[cfg(windows)]
 pub use patch::patch_code;
 // What the added recording threads are made with
@@ -113,7 +119,9 @@ pub use relocate::move_data;
 #[cfg(windows)]
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
 #[cfg(windows)]
-pub use tls::title_tls_index;
+pub use tls::{title_tls_index, tls_array};
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), target_os = "macos"))]
+pub use tls::native as native_tls;
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(all(windows, feature = "diagnostics"))]

@@ -500,6 +500,8 @@ fn pump(s: &mut State) -> u32 {
                 batch_words.stream(resolve);
                 any_commands = true;
             }
+            super::two_addresses::ran(&segment.uses);
+            segment.stream.order.write();
             o.segments.push(segment);
         }
         if !o.writes.is_empty() {

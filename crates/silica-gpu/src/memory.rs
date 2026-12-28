@@ -1433,11 +1433,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// `pages` 64 KiB pages, write-watched as its pools.
     fn pool(pages: usize) -> usize {
         use crate::watch::PAGE;
-        use windows_sys::Win32::System::Memory::{
-            MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements,
-            PAGE_READWRITE, VirtualAlloc2,
-        };
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        use windows_sys::Win32::System::Memory::{MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MemExtendedParameterAddressRequirements, VirtualAlloc2};
+        use silica_os::win::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
+        use silica_os::win::GetCurrentProcess;
         // Placed by address requirements, as the runtime places title
         // memory (`XMemVirtualAlloc`): Wine refuses fixed addresses there.
         let mut requirements = MEM_ADDRESS_REQUIREMENTS {
@@ -1591,7 +1589,7 @@ void main() {
     fn a_submission_that_missed_leaves_the_copies_at_once() {
         let _guard = gpu_test_lock();
         use crate::watch::PAGE;
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        use silica_os::win::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let (Some(host), Some(views)) = (crate::host::host(), heap()) else {
             return; // no host GPU here
         };
@@ -1672,7 +1670,7 @@ void main() {
     fn memory_reached_by_a_pointer_has_a_copy_after_its_miss() {
         let _guard = gpu_test_lock();
         use crate::watch::PAGE;
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        use silica_os::win::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let (Some(host), Some(views)) = (crate::host::host(), heap()) else {
             return; // no host GPU here
         };

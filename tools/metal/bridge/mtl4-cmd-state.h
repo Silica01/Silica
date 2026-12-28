@@ -12,7 +12,7 @@ enum {
     MTL4_CMD_RING = 32,
     MTL4_COMP_RING = 64,
     MTL4_FAULT_RING = 16,
-    GT4_POOL_MAX = 20,
+    GT4_POOL_MAX = 40, // one for each of the ring's, and the reserve
     GT4_HEAVY_RESERVE = 8,
 };
 
@@ -893,6 +893,7 @@ static void mtl4_cmd_init(void)
         mtl4_recovery_init();
         mtl4_fx_init();
         mtl4_cmd_is_active = 1;
+        sw_start(); // stand-watch.h
         fprintf(stderr, "silica_metal: Metal 4 command path active (SILICA_METAL4_CMD=1, ring=%d, tbdr=%d, coalesce=%d, gpu_times=%d, fx4=%d, recovery=%d, trail=%d)\n",
                 MTL4_CMD_RING, mtl4_tbdr_pipe_on(), mtl4_blit_coalesce_mode(), gt_env_level(), mtl4_fx_enabled(),
                 mtl4_queue_recovery_on(), mtl4_gpu_trail_on());

@@ -5,9 +5,9 @@
 /// False if the bytes differ (another build) or the page could not be made
 /// writable.
 pub fn patch_code(base: u64, rva: u32, original: &[u8], replacement: &[u8]) -> bool {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use silica_os::win::FlushInstructionCache;
+    use silica_os::win::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use silica_os::win::GetCurrentProcess;
     if original.len() != replacement.len() {
         return false;
     }

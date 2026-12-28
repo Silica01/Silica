@@ -13,22 +13,12 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
-};
-use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
-    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
-};
-use windows_sys::Win32::System::ProcessStatus::{
-    K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
-    PROCESS_MEMORY_COUNTERS,
-};
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
-use windows_sys::core::BOOL;
+use silica_os::win::{CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE};
+use silica_os::win::{CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, MemExtendedParameterAddressRequirements, SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc2, VirtualQueryEx};
+use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+use silica_os::win::{K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS};
+use silica_os::win::GetCurrentProcess;
+use silica_os::win::BOOL;
 
 use crate::{HleModule, hle_export};
 
@@ -37,7 +27,7 @@ const MIB: usize = 1 << 20;
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
     static WINE: LazyLock<bool> = LazyLock::new(|| {
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        use silica_os::win::{GetModuleHandleA, GetProcAddress};
         // SAFETY: plain lookups in ntdll, always loaded.
         unsafe {
             let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
@@ -371,7 +361,7 @@ fn hooks() -> [usize; 2] {
         // Looked up once the title is mapped, which is before it runs.
         None => match crate::runtime::main_image() {
             Some(base) => *AT.get_or_init(|| {
-                use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+                use silica_os::win::GetProcAddress;
                 // SAFETY: a mapped image and a NUL-terminated name.
                 let at = unsafe {
                     GetProcAddress(base as _, c"__XMemAllocationHooks__".as_ptr().cast())
@@ -508,7 +498,7 @@ const OWN_VIEW_FLOOR: usize = 2 << 40;
 /// (DirectStorage destinations), starting at or above [`OWN_VIEW_FLOOR`] under
 /// Wine and falling back to [`MapViewOfFile`] if the host refuses the hint.
 unsafe fn map_own_view(section: HANDLE, offset: u64, size: usize) -> MEMORY_MAPPED_VIEW_ADDRESS {
-    use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+    use silica_os::win::{FILE_MAP_WRITE, MapViewOfFile};
     if wine_addr_hints() {
         let mut requirements = MEM_ADDRESS_REQUIREMENTS {
             LowestStartingAddress: OWN_VIEW_FLOOR as *mut c_void,
@@ -596,7 +586,7 @@ impl Section {
 
 impl Drop for Section {
     fn drop(&mut self) {
-        use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        use silica_os::win::UnmapViewOfFile;
         // mac: stage 2's counts.
         if silica_gpu::physical_counts() {
             silica_gpu::physical_section(self.size, -1);
@@ -1157,7 +1147,7 @@ impl View {
 
 impl Drop for View {
     fn drop(&mut self) {
-        use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        use silica_os::win::UnmapViewOfFile;
         if let Some(own) = self.own {
             // SAFETY: the view this mapped.
             unsafe { UnmapViewOfFile(own) };
@@ -2419,7 +2409,7 @@ mod tests {
         let (mut found, mut count, mut granularity) = ([0usize; 4], 4, 0);
         // SAFETY: room for `count` addresses.
         let watched = unsafe {
-            windows_sys::Win32::System::Memory::GetWriteWatch(
+            silica_os::win::GetWriteWatch(
                 0,
                 p,
                 4 * MIB,
@@ -3147,7 +3137,7 @@ mod tests {
 
     #[test]
     fn own_section_views_start_above_two_tib_under_wine() {
-        use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        use silica_os::win::UnmapViewOfFile;
         let pages = allocate(2);
         let slice = physical().pages.get(&pages[1]).cloned().expect("known page");
         let whole = slice.section.whole().expect("whole view");
@@ -3190,10 +3180,7 @@ const FOUR_GIB: usize = 1 << 32;
 pub mod low_guards {
     use std::sync::Mutex;
 
-    use windows_sys::Win32::System::Memory::{
-        MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc,
-        VirtualFree, VirtualQuery,
-    };
+    use silica_os::win::{MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc, VirtualFree, VirtualQuery};
 
     use super::FOUR_GIB;
 
@@ -3310,7 +3297,7 @@ pub mod low_guards {
         bytes: usize,
         mut allocate: impl FnMut() -> *mut std::ffi::c_void,
     ) -> *mut std::ffi::c_void {
-        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+        use silica_os::win::{GetLastError, SetLastError};
 
         // Preserve the allocation error across address queries and reservations.
         // SAFETY: reads this thread's last-error value.

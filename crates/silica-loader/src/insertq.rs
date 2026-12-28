@@ -28,9 +28,9 @@
 //! instruction leaves it undefined).
 use std::sync::Mutex;
 use silica_pe::{ImageInfo, layout::section_flags::MEM_EXECUTE};
-use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-use windows_sys::Win32::System::Memory::{MEM_RELEASE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualFree, VirtualProtect};
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use silica_os::win::FlushInstructionCache;
+use silica_os::win::{MEM_RELEASE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualFree, VirtualProtect};
+use silica_os::win::GetCurrentProcess;
 
 /// Room for each site's two masks (32 bytes, 16-byte aligned) and code.
 const SLOT: usize = 128;
@@ -223,7 +223,7 @@ pub(crate) fn translate(site: usize, i: Insertq) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    use silica_os::win::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
 
     #[test]
     fn decodes_the_titles_forms_only() {

@@ -290,6 +290,8 @@ pub(crate) struct Stream {
     traces: bool,
     /// The next dispatch goes ahead of the marked commands that wait ([`Stream::next_ahead`]).
     ahead: bool,
+    /// `SILICA_METAL_WORK_ORDER` (diagnostics): what its commands read and write.
+    pub(crate) order: super::work_order::Ops,
 }
 
 impl Stream {
@@ -332,7 +334,8 @@ impl Stream {
         let traces = self.traces && (matches!(kind, Kind::Dispatch) || matches!(kind, Kind::Indirect) && operands[0] == 2);
         self.traces &= !traces;
         let ahead = matches!(kind, Kind::Dispatch) && std::mem::take(&mut self.ahead);
-        self.words.push(kind as u64 | len << 16 | if traces { Self::TRACES } else { 0 } | if ahead { Self::AHEAD } else { 0 });
+        let number = if super::work_order::on() { self.order.command(kind, operands) } else { 0 };
+        self.words.push(kind as u64 | len << 16 | if traces { Self::TRACES } else { 0 } | if ahead { Self::AHEAD } else { 0 } | number);
         self.words.extend_from_slice(operands);
         self.commands += 1;
     }

@@ -10,12 +10,18 @@
 //! `*__wine_unix_call_dispatcher`) runs entry `code` of its
 //! `__wine_unix_call_funcs` with `args`.
 //!
+//! mac, without Wine (the native launcher, x86_64 macOS): the library is
+//! `dlopen`ed (`SILICA_METAL_SO`, else `x86_64-unix/silica_metal.so` (ARM64: `aarch64-unix`)
+//! beside the stub's folder) and its entries are called directly, as Wine's
+//! `__wine_unix_call` would (probe P5).
+//!
 //! The argument structs below hold only 64-bit words and byte arrays, so
 //! Win64 and SysV lay them out alike. They must match the library's; [`ABI`]
 //! is checked at [`Call::Init`].
 
 use std::ffi::c_void;
 
+#[cfg(not(target_os = "macos"))]
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 
 /// The library's version of the entries, structs and stream commands;
@@ -558,7 +564,8 @@ pub(crate) fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
-type UnixCall = unsafe extern "system" fn(u64, u32, *mut c_void) -> i32;
+type UnixCall = unsafe extern "system" /* ours */ fn(u64, u32, *mut c_void) -> i32;
+#[cfg(not(target_os = "macos"))]
 type QueryMemory = unsafe extern "system" fn(*mut c_void, *const c_void, i32, *mut c_void, usize, *mut usize) -> i32;
 
 /// The loaded library.
@@ -690,14 +697,57 @@ pub(crate) fn efficiency_thread_qos() -> (bool, i32, i64, i64) {
 
 /// `NtQueryVirtualMemory`'s class for a module's unix library (Wine's
 /// `MemoryWineUnixFuncs`).
+#[cfg(not(target_os = "macos"))]
 const WINE_UNIX_FUNCS: i32 = 1000;
 
+#[cfg(not(target_os = "macos"))]
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+/// mac: entry `code` of the table at `handle`, as Wine's `__wine_unix_call` runs it.
+#[cfg(target_os = "macos")]
+unsafe extern "system" /* ours */ fn native_call(handle: u64, code: u32, args: *mut c_void) -> i32 {
+    // SAFETY: `handle` is the library's `__wine_unix_call_funcs`, `code` one of its entries.
+    unsafe {
+        let entry: unsafe extern "C" fn(*mut c_void) -> u32 = std::mem::transmute(*(handle as *const usize).add(code as usize));
+        entry(args) as i32
+    }
+}
+
 impl Bridge {
+    /// mac: loads the unix library itself, with no Wine to bind it.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn load() -> Result<Bridge, String> {
+        unsafe extern "C" {
+            fn dlopen(path: *const std::ffi::c_char, mode: i32) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, name: *const std::ffi::c_char) -> *mut c_void;
+            fn dlerror() -> *const std::ffi::c_char;
+        }
+        let path = std::env::var("SILICA_METAL_SO").unwrap_or_else(|_| {
+            let dll = std::path::PathBuf::from(std::env::var("SILICA_METAL_DLL").unwrap_or_default());
+            let dir = dll.parent().and_then(|d| d.parent()).unwrap_or(std::path::Path::new("."));
+            let arch = if cfg!(target_arch = "aarch64") { "aarch64-unix" } else { "x86_64-unix" };
+            dir.join(arch).join("silica_metal.so").display().to_string()
+        });
+        let c = std::ffi::CString::new(path.clone()).map_err(|e| e.to_string())?;
+        // SAFETY: a library path; RTLD_NOW.
+        let lib = unsafe { dlopen(c.as_ptr(), 2) };
+        if lib.is_null() {
+            // SAFETY: dlerror's text after a failed dlopen.
+            let why = unsafe { std::ffi::CStr::from_ptr(dlerror()) }.to_string_lossy().into_owned();
+            return Err(format!("{path} did not load ({why}); set SILICA_METAL_SO to silica_metal.so"));
+        }
+        // SAFETY: a symbol name.
+        let table = unsafe { dlsym(lib, c"__wine_unix_call_funcs".as_ptr()) };
+        if table.is_null() {
+            return Err(format!("{path} has no __wine_unix_call_funcs"));
+        }
+        Ok(Bridge { handle: table as u64, unix_call: native_call })
+    }
+
     /// Loads the stub and finds its unix library.
+    #[cfg(not(target_os = "macos"))]
     pub(crate) fn load() -> Result<Bridge, String> {
         let path = std::env::var("SILICA_METAL_DLL").unwrap_or_else(|_| "silica_metal.dll".into());
         // SAFETY: plain loader calls with NUL-ended names; the function

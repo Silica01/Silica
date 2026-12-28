@@ -254,7 +254,7 @@ fn working_set() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use silica_os::win::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS {
         cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
         ..Default::default()
@@ -269,7 +269,7 @@ fn working_set() -> u64 {
 /// each entry, the process id at +0x50.
 fn hard_faults() -> u64 {
     #[link(name = "ntdll")]
-    unsafe extern "system" {
+    unsafe extern "system" /* host */ {
         fn NtQuerySystemInformation(class: u32, info: *mut u8, len: u32, ret: *mut u32) -> i32;
     }
     const PROCESSES: u32 = 5;
@@ -299,7 +299,7 @@ pub(crate) fn page_faults() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use silica_os::win::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS {
         cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
         ..Default::default()
@@ -462,7 +462,7 @@ pub(crate) fn log(frames: f64) {
     let mut ranges: Vec<_> = merged().into_iter().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
     for ((src, len), (n, bytes, us, _)) in ranges.into_iter().take(10) {
-        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        use silica_os::win::{MEMORY_BASIC_INFORMATION, VirtualQuery};
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.

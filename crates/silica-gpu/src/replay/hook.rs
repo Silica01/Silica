@@ -263,8 +263,9 @@ pub(super) fn noted_entry<const AT: usize>() -> usize {
 /// On `arm64ec`, `#[unsafe(naked)]` does not emit the `#`-prefixed EC symbol,
 /// so emit a 28-byte x86-64 trampoline into executable memory instead. Wine's
 /// ARM64EC indirect-call dispatcher treats non-CodeMap pages as x86-64, so
-/// both ARM64EC and x86-64 callers pass all arguments through untouched.
-#[cfg(target_arch = "arm64ec")]
+/// both ARM64EC and x86-64 callers pass all arguments through untouched. The same for the native ARM64 launcher, whose
+/// title calls it through the framework.
+#[cfg(any(target_arch = "arm64ec", target_arch = "aarch64"))]
 pub(super) fn noted_entry<const AT: usize>() -> usize {
     use std::sync::OnceLock;
     use windows_sys::Win32::System::Memory::{

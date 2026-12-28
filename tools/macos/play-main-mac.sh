@@ -264,4 +264,8 @@ fi
 [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -lt 51539607552 ] ||
   [ "$(sysctl -n vm.global_user_wire_limit 2>/dev/null || echo 0)" -ge 68719476736 ] ||
   echo "play-main-mac.sh: runs may slow down partway; see docs/SLOW-RUNS.md \"Optional: the wire limit\" (needs sudo)" >&2
+# Without Wine: tools/macos/nowine.sh in its place.
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+. "$ROOT/tools/macos/runtime.sh"
+[ "$SILICA_RUNTIME" = nowine ] && exec "$ROOT/tools/macos/nowine.sh" "$exe" "$@"
 exec "$(dirname "$0")/silica.sh" run --execute "$exe" "$@"

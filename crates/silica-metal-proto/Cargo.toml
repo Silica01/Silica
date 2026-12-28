@@ -7,7 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[target.'cfg(windows)'.dependencies]
+# mac: also the x86_64 macOS build, which build.rs builds as the Windows one.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_Memory", "Win32_System_Threading", "Win32_Foundation"] }
 
 [lints]

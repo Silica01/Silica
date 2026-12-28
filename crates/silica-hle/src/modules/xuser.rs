@@ -124,7 +124,7 @@ extern "system" fn add_async(_: This, options: u32, block: *mut AsyncBlock) -> H
         std::ptr::null_mut(),
         (&raw const ADD).cast(),
         std::ptr::null(),
-        Some(add_provider),
+        Some(add_provider /* ours */),
     )
 }
 extern "system" fn add_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {

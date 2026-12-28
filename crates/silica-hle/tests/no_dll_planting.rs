@@ -1,5 +1,8 @@
 //! Host pass-through must only load DLLs from System32, never from the
 //! current folder (e.g. a title's folder shipping its own `msvcp140_*.dll`).
+
+// mac: the crate's build.rs sets `windows` for the x86_64 macOS build.
+#![allow(explicit_builtin_cfgs_in_flags)]
 #![cfg(windows)]
 
 use silica_hle::{HleResolver, HostPolicy};

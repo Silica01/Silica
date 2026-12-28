@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
 use super::*;
 
@@ -98,7 +98,7 @@ fn a_wrap_made_resident_later_takes_the_gpus_work() {
 /// (`memory::wrap_writable`): the GPU's fill lands.
 #[test]
 fn gpu_writes_land_in_memory_read_only_when_wrapped() {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+    use silica_os::win::{PAGE_READONLY, VirtualProtect};
     let Some(m) = bridge("gpu_writes_land_in_memory_read_only_when_wrapped") else { return };
     let memory = Memory::new(1 << 16);
     let mut old = 0;
@@ -412,6 +412,123 @@ fn a_dual_source_blend_reads_the_pixel_programs_second_target() {
     let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
     assert_eq!(wrong, 0, "{wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
     for h in [target.handle, pipeline.handle] {
+        m.release(h);
+    }
+}
+
+/// Compute work that reads what a slow pass before it draws takes the finished picture where a barrier says so, straight
+/// after the pass and in an encoder that already runs beside it (`SILICA_MTL4_BESIDE_PIXELS`), with a dispatch that
+/// has nothing to do with the pass between the two. How many frames went wrong without a barrier is told only: with
+/// the switch that shows that the work really overlaps.
+#[cfg(silica_dxc_metal)]
+#[test]
+fn compute_work_after_a_barrier_reads_what_the_pass_before_it_drew() {
+    use silica_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "compute_work_after_a_barrier_reads_what_the_pass_before_it_drew";
+    let Some(m) = bridge(name) else { return };
+    let compute = match m.compute_pipeline(BINDING) {
+        Ok(p) => p,
+        Err(e) if e.contains("SILICA_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA16_FLOAT: u64 = 115;
+    const SIDE: u32 = 1024;
+    // Every layer is added to what lies below it, so none may be left out.
+    const LAYERS: u32 = 1536;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA16_FLOAT;
+    targets.blend[0] = blend_word(true, [1, 1, 0], [1, 1, 0], 15);
+    let draw = m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]).expect("render pipeline");
+    let texture = |side: u32| {
+        let side = side.into();
+        m.texture(TextureArgs { kind: 2, format: RGBA16_FLOAT, width: side, height: side, usage: 1 | 4, storage: 0, ..Default::default() })
+            .expect("texture")
+    };
+    let (target, still) = (texture(SIDE), texture(4));
+    // 1.5 as halves.
+    let mut texels = [0x3E00u16; 64];
+    m.texture_region(still.handle, true, (4, 4), texels.as_mut_ptr().cast(), 32);
+    let sampler = m
+        .sampler(SamplerArgs { min: 1, mag: 1, lod_max: u64::from(f32::MAX.to_bits()), normalized: 1, ..Default::default() })
+        .expect("sampler");
+    let (heap, samplers, data) = (Memory::new(1 << 16), Memory::new(1 << 16), Memory::new(1 << 20));
+    let (wh, ws, wd) = (
+        m.wrap(heap.at, heap.len).unwrap(),
+        m.wrap(samplers.at, samplers.len).unwrap(),
+        m.wrap(data.at, data.len).unwrap(),
+    );
+    const OUT: u64 = 0x2000;
+    const BESIDE: u64 = 0x9000;
+    // SAFETY: both heaps hold well over 8 entries of 24 bytes.
+    unsafe {
+        let views = heap.at.cast::<Entry>();
+        views.add(4).write(Entry { gpu: 0, view: still.resource_id, metadata: 0 });
+        views.add(5).write(Entry { gpu: 0, view: target.resource_id, metadata: 0 });
+        views.add(6).write(Entry { gpu: wd.gpu + BESIDE, view: 0, metadata: 256 });
+        views.add(7).write(Entry { gpu: wd.gpu + OUT, view: 0, metadata: 256 });
+        samplers.at.cast::<Entry>().add(3).write(Entry { gpu: sampler.resource_id, view: 0, metadata: 0 });
+    }
+    let arguments = |view: u32, out: u32| {
+        let mut a = [0u8; 128];
+        for (i, v) in [view, 3, out].iter().enumerate() {
+            a[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, offset) in [0x5000u64, 0x6000, 0x3000, 0x8000, 0x4000, 0x7000].iter().enumerate() {
+            a[64 + i * 8..72 + i * 8].copy_from_slice(&(wd.gpu + offset).to_le_bytes());
+        }
+        a
+    };
+    // The picture's value changes from frame to frame: a read ahead of the pass sees the one before.
+    let frame = |n: u32, beside: bool, barrier: bool| -> bool {
+        let layer = if n % 2 == 0 { 1.0f32 } else { 0.5 } / 1024.0;
+        data.words()[OUT as usize / 4..OUT as usize / 4 + 64].fill(0);
+        data.words()[BESIDE as usize / 4..BESIDE as usize / 4 + 64].fill(0);
+        let mut s = Stream::default();
+        let run = |s: &mut Stream, view: u32, out: u32| {
+            s.dispatch(compute.handle, compute.threads, (wh.handle, ws.handle), &arguments(view, out), [1, 1, 1]);
+        };
+        run(&mut s, 4, 6);
+        let attachment = stream::Attachment { texture: target.handle, load: 2, ..Default::default() };
+        s.pass(&[(attachment, [0.0; 4])], None, None, (SIDE, SIDE), 1, 1);
+        // Its programs write to nothing but the target.
+        s.render_pipeline_that(draw.handle, 0, crate::metal::program_uses::Uses::default());
+        s.raster(0, 0, 0, [0.0; 3], 0);
+        s.viewports(&[[0.0, 0.0, SIDE as f32, SIDE as f32, 0.0, 1.0]]);
+        s.scissors(&[[0, 0, SIDE, SIDE]]);
+        let colour: Vec<u8> = [layer; 4].iter().flat_map(|c| c.to_le_bytes()).collect();
+        s.args(stream::RenderStage::Fragment, (0, 0), &colour);
+        s.draw(3, 0, 3, LAYERS, 0);
+        s.end_pass();
+        if beside {
+            run(&mut s, 4, 6);
+        }
+        if barrier {
+            // From drawing to compute, with what the caches hold.
+            s.barrier_scoped(8 | 1 << 4 | 1 << 8);
+        }
+        run(&mut s, 5, 7);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let right = |at: u64, value: f32| (0..64).all(|i| data.words()[at as usize / 4 + i] == (2.0 * value).to_bits());
+        assert!(right(BESIDE, 1.5), "frame {n}: the work that has nothing to do with the pass");
+        right(OUT, layer * LAYERS as f32)
+    };
+    let wrong = |beside: bool, barrier: bool| (0..12).filter(|&n| !frame(n, beside, barrier)).count();
+    assert_eq!(wrong(false, true), 0, "frames that read the picture before it was drawn, straight after the pass");
+    assert_eq!(wrong(true, true), 0, "frames that read the picture before it was drawn, after work beside the pass");
+    println!("{name}: 24 frames right; without a barrier {} and {} of 12 wrong", wrong(false, false), wrong(true, false));
+    for h in [wh.handle, ws.handle, wd.handle, target.handle, still.handle, sampler.handle, compute.handle, draw.handle] {
         m.release(h);
     }
 }
@@ -927,11 +1044,9 @@ fn indirect_draws_run_their_records_up_to_the_count() {
 #[test]
 fn two_adjacent_mapped_views_are_one_wrap() {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::System::Memory::{
-        CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS,
-        MapViewOfFile3, PAGE_NOACCESS, SEC_COMMIT, UnmapViewOfFile2, VirtualAlloc2,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, SEC_COMMIT, UnmapViewOfFile2, VirtualAlloc2};
+    use silica_os::win::PAGE_NOACCESS;
+    use silica_os::win::GetCurrentProcess;
     let Some(m) = bridge("two_adjacent_mapped_views_are_one_wrap") else { return };
     const PAGE: usize = 64 << 10;
     // SAFETY: a section, a placeholder split in two, a view in each half;
@@ -999,11 +1114,9 @@ fn two_adjacent_mapped_views_are_one_wrap() {
 #[test]
 fn a_wrap_over_views_of_pages_out_of_order_reads_each_page() {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::System::Memory::{
-        CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS,
-        MapViewOfFile3, PAGE_NOACCESS, SEC_COMMIT, UnmapViewOfFile2, VirtualAlloc2,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, SEC_COMMIT, UnmapViewOfFile2, VirtualAlloc2};
+    use silica_os::win::PAGE_NOACCESS;
+    use silica_os::win::GetCurrentProcess;
     let Some(m) = bridge("a_wrap_over_views_of_pages_out_of_order_reads_each_page") else { return };
     const PAGE: usize = 64 << 10;
     // SAFETY: a section of two pages; a placeholder split in two; view k
@@ -1397,6 +1510,67 @@ fn temporal_upscale_runs_metalfx_and_packs_rgb9e5() {
     for h in [color.handle, depth.handle, motion.handle, dst.handle] {
         m.release(h);
     }
+}
+
+/// MetalFX's temporal scaler at the size the title is played at, 60 frames, one submission each. Where macOS refuses the
+/// scaler's model (a process without a valid signature), a frame takes seconds instead of milliseconds.
+#[test]
+fn temporal_upscale_keeps_its_pace_at_the_titles_size() {
+    let Some(m) = bridge("temporal_upscale_keeps_its_pace_at_the_titles_size") else { return };
+    let (input, output) = ([854u32, 480u32], [1280u32, 720u32]);
+    let texture = |format, [w, h]: [u32; 2], usage| {
+        let args = TextureArgs { kind: texture::kind::TWO, format, width: w.into(), height: h.into(), usage, storage: 0, ..Default::default() };
+        m.texture(args).expect("texture").handle
+    };
+    let color = texture(format::mtl::RGBA16_FLOAT, input, 1);
+    let depth = texture(format::mtl::R32_FLOAT, input, 1);
+    let motion = texture(format::mtl::RG16_FLOAT, input, 1);
+    let dst = texture(format::mtl::RGBA16_FLOAT, output, 1 | 2);
+    let pixels = (input[0] * input[1]) as usize;
+    let mut color_px: Vec<u16> = [0x3c00, 0x3800, 0x3400, 0x3c00].repeat(pixels);
+    let mut depth_px = vec![0.5f32; pixels];
+    let mut motion_px = vec![0u16; pixels * 2];
+    let size = (input[0], input[1]);
+    m.texture_region(color, true, size, color_px.as_mut_ptr().cast(), input[0] as usize * 8);
+    m.texture_region(depth, true, size, depth_px.as_mut_ptr().cast(), input[0] as usize * 4);
+    m.texture_region(motion, true, size, motion_px.as_mut_ptr().cast(), input[0] as usize * 4);
+
+    let errors_before = m.errors();
+    let mut times = Vec::new();
+    for frame in 0..60u32 {
+        let jitter = [(frame % 8) as f32 / 8.0 - 0.4375, (frame % 3) as f32 / 3.0 - 0.3333];
+        let flags = (0x01u64 | 0x08 | 0x20) | (u64::from(frame == 0) << 16);
+        let mut commands = Stream::default();
+        let camera = [0.1, 1000.0, 60.0, 1.0 / 30.0];
+        commands.temporal_upscale(color, depth, motion, 0, 0, dst, input, output, input, jitter, [1.0, 1.0], 1.0, 0.0, camera, flags);
+        let start = Instant::now();
+        let serial = m.submit(&mut commands).expect("submit temporal upscale");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "frame {frame} timed out");
+        times.push(start.elapsed().as_secs_f64() * 1e3);
+    }
+    assert_eq!(m.errors(), errors_before, "GPU errors");
+    let first = times[0];
+    times.sort_by(f64::total_cmp);
+    println!("{input:?} to {output:?}: the first {first:.1} ms, half of the 60 within {:.1} ms, the slowest {:.1} ms", times[30], times[59]);
+    assert!(times[30] < 50.0 && times[59] < 2000.0, "slow: {times:.1?}");
+    let mut out = vec![0u16; (output[0] * output[1] * 4) as usize];
+    m.texture_region(dst, false, (output[0], output[1]), out.as_mut_ptr().cast(), output[0] as usize * 8);
+    let center = &out[(360 * output[0] as usize + 640) * 4..][..3];
+    for (got, want) in center.iter().zip([0x3c00u16, 0x3800, 0x3400]) {
+        assert!(got.abs_diff(want) < 0x60, "center {center:x?}");
+    }
+    for h in [color, depth, motion, dst] {
+        m.release(h);
+    }
+}
+
+/// `release_copies` decides by the Mac's memory; it is read through the bridge.
+#[test]
+fn the_macs_memory_is_read() {
+    let Some(m) = bridge("the_macs_memory_is_read") else { return };
+    let (total, level, compressor, swap) = m.host_memory().expect("host_memory");
+    assert!(total >= 8 << 30 && (1..=100).contains(&level), "{total} bytes, {level} %");
+    assert!(compressor.is_some() && swap.is_some(), "compressor {compressor:?}, swap {swap:?}");
 }
 
 #[test]
@@ -3622,7 +3796,7 @@ fn every_compiled_replacement_is_read_wrapped_and_made_a_pipeline() {
     let (mut compute, mut pixel, mut structures) = (0, 0, 0);
     for path in &paths {
         let (host, stage) = crate::shader_replace::standalone_for_test(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let is_compute = stage == "compute";
+        let is_compute = stage.starts_with("compute");
         let visibility = if is_compute { Visibility::All } else { Visibility::Pixel };
         let layout = crate::pipeline::layout::layout(&[(&host, visibility)], is_compute, true);
         let container = with_root_signature(&host.dxil, &layout.root.for_stage(visibility).serialize())

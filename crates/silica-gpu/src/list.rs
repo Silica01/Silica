@@ -1573,10 +1573,8 @@ pub(crate) struct Upload {
 impl Upload {
     #[cfg(windows)]
     fn new(len: usize) -> Option<Upload> {
-        use windows_sys::Win32::System::Memory::{
-            MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE,
-            MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc2,
-        };
+        use windows_sys::Win32::System::Memory::{MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MemExtendedParameterAddressRequirements, VirtualAlloc2};
+        use silica_os::win::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
         let on_metal = crate::metal::on();
         let alloc_len = if on_metal { len.next_multiple_of(1 << 16) } else { len };
         if on_metal {
@@ -1654,7 +1652,7 @@ impl Upload {
 #[cfg(windows)]
 impl Drop for Upload {
     fn drop(&mut self) {
-        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        use silica_os::win::{MEM_RELEASE, VirtualFree};
         UPLOADS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         UPLOADS[1].fetch_sub(self.len as u64, std::sync::atomic::Ordering::Relaxed);
         if crate::metal::on() {

@@ -353,14 +353,11 @@ fn trampoline(
     Some(c)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn patch(base: u64, list: &std::path::Path) -> (usize, usize) {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
-        VirtualAlloc, VirtualProtect,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use silica_os::win::FlushInstructionCache;
+    use silica_os::win::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+    use silica_os::win::GetCurrentProcess;
     let Ok(text) = std::fs::read_to_string(list) else {
         tracing::warn!(?list, "SILICA_PATCH_WIDE: the site list cannot be read");
         return (0, 0);

@@ -2,17 +2,19 @@
 //! Run on its own with the same Wine client and bottle for each server:
 //! `tools/macos/test-wine.sh -p silica-hle --release --test wine_views -- --ignored --nocapture`.
 
-#![cfg(windows)]
+// mac: the crate's build.rs sets `windows` for the x86_64 macOS build.
+#![allow(explicit_builtin_cfgs_in_flags)]
+
+// mac: Windows sections under Wine only.
+#![cfg(target_os = "windows")]
 
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE,
-    UnmapViewOfFile,
-};
+use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile};
+use silica_os::win::PAGE_READWRITE;
 
 const VIEW_BYTES: usize = 64 * 1024;
 const LIVE_VIEWS: usize = 20_000;

@@ -13,7 +13,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CStr, c_char, c_void};
-use std::os::windows::ffi::OsStrExt;
+use silica_os::os_win::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -97,6 +97,15 @@ pub fn mount_at(letter: char, root: &Path) {
     let mut drives = drives_write();
     drives[index as usize] = Some(root_wide(root));
     MOUNTED.fetch_or(1 << index, Ordering::Release);
+}
+
+/// The host folder behind a virtual drive: for the native macOS launcher's
+/// own file functions, which the title's imports reach there.
+pub fn drive_root(letter: char) -> Option<std::path::PathBuf> {
+    let index = u32::from(letter.to_ascii_uppercase()).checked_sub(u32::from('A'))?;
+    let drives = drives_read();
+    let root = drives.get(index as usize)?.as_ref()?;
+    Some(String::from_utf16_lossy(root).into())
 }
 
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
@@ -595,7 +604,7 @@ pub extern "system" fn ReadFile(
 /// cannot complete otherwise shows only as a load that never ends.
 fn failed_read(buffer: *mut u8, len: u32, error: u32) {
     use std::sync::atomic::{AtomicU64, Ordering};
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use silica_os::win::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     static FAILED: AtomicU64 = AtomicU64::new(0);
     let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
     if n > 8 && !n.is_power_of_two() {
@@ -822,7 +831,7 @@ mod tests {
 
     #[test]
     fn kernel_reads_reach_the_buffer() {
-        use std::os::windows::io::AsRawHandle;
+        use silica_os::os_win::AsRawHandle;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.bin");
         std::fs::write(&path, b"0123456789").unwrap();
@@ -841,8 +850,8 @@ mod tests {
     /// the host gave it.
     #[test]
     fn overlapped_reads_reach_the_buffer() {
-        use std::os::windows::fs::OpenOptionsExt;
-        use std::os::windows::io::AsRawHandle;
+        use silica_os::os_win::OpenOptionsExt;
+        use silica_os::os_win::AsRawHandle;
         use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError};
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
         let dir = tempfile::tempdir().unwrap();

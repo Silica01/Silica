@@ -12,12 +12,18 @@ fn on() -> bool {
 
 static PINNED: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn mlock(at: *const std::ffi::c_void, bytes: usize) -> i32;
+    fn munlock(at: *const std::ffi::c_void, bytes: usize) -> i32;
+}
+
 /// Keeps `[at, at + bytes)`, memory of ours, from being packed until [`unpin`] or until it is freed.
 pub(crate) fn pin(at: usize, bytes: usize) {
     if bytes == 0 || !on() {
         return;
     }
-    #[cfg(windows)]
+    #[cfg(all(windows, not(target_os = "macos")))]
     {
         use windows_sys::Win32::{Foundation::GetLastError, System::Memory::VirtualLock};
         // SAFETY: committed memory of ours; nothing of it changes.
@@ -28,6 +34,14 @@ pub(crate) fn pin(at: usize, bytes: usize) {
             return;
         }
     }
+    // Without Wine: what its VirtualLock does.
+    #[cfg(target_os = "macos")]
+    // SAFETY: committed memory of ours; nothing of it changes.
+    if unsafe { mlock(at as *const _, bytes) } != 0 {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(mb = bytes >> 20, %error, "SILICA_PIN_TABLES: a table could not be kept in memory");
+        return;
+    }
     let all = PINNED.fetch_add(bytes as u64, Relaxed) + bytes as u64;
     tracing::info!(kb = bytes >> 10, all_mb = all >> 20, "SILICA_PIN_TABLES: a table is kept in memory");
 }
@@ -37,13 +51,18 @@ pub(crate) fn unpin(at: usize, bytes: usize) {
     if bytes == 0 || !on() {
         return;
     }
-    #[cfg(windows)]
+    #[cfg(all(windows, not(target_os = "macos")))]
     {
         use windows_sys::Win32::System::Memory::VirtualUnlock;
         // SAFETY: as in `pin`; failing harmlessly if it was not kept.
         if unsafe { VirtualUnlock(at as *const _, bytes) } == 0 {
             return;
         }
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: as in `pin`; failing harmlessly if it was not kept.
+    if unsafe { munlock(at as *const _, bytes) } != 0 {
+        return;
     }
     PINNED.fetch_sub(bytes as u64, Relaxed);
 }

@@ -41,6 +41,7 @@ pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
 pub mod xgameui;
+// mac: builds on macOS once silica-gpu's Metal backend does (its alias and physical heaps).
 #[cfg(windows)]
 pub mod xmem;
 pub mod xnetworking;
@@ -70,7 +71,7 @@ pub(crate) fn all() -> Vec<HleModule> {
     ];
     #[cfg(windows)]
     all.push(apu::module());
-    #[cfg(windows)]
+    #[cfg(all(windows, not(target_os = "macos")))]
     all.push(audio::silent::module());
     #[cfg(windows)]
     all.push(media::module());

@@ -1,3 +1,6 @@
+
+// mac: the crate's build.rs sets `windows` for the x86_64 macOS build.
+#![allow(explicit_builtin_cfgs_in_flags)]
 use std::hint::black_box;
 use std::time::Instant;
 

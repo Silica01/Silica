@@ -1,4 +1,7 @@
 //! A title DLL that cannot be loaded is named in the error.
+
+// mac: the crate's build.rs sets `windows` for the x86_64 macOS build.
+#![allow(explicit_builtin_cfgs_in_flags)]
 #![cfg(windows)]
 
 #[test]

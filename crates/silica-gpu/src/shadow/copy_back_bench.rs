@@ -12,7 +12,7 @@ use crate::mac_switches::tests::CopyBackSpansHere;
 use crate::watch::{PAGE, tests as watch_tests};
 
 fn page_protections(base: usize, n_pages: usize) -> Vec<u32> {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use silica_os::win::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     (0..n_pages)
         .map(|k| {
             // SAFETY: plain data filled in by the query.
@@ -44,12 +44,9 @@ fn shadow_bytes(copy: &Shadow) -> Vec<u8> {
 /// each page `i` as its own `MapViewOfFile3` view onto physical page
 /// `slots[i]` of a shared pagefile section (`section_pages` pages).
 fn mapped_placeholder_views(section_pages: usize, slots: &[usize]) -> usize {
-    use windows_sys::Win32::System::Memory::{
-        CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-        MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc2,
-        VirtualFree, MEM_RELEASE,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, VirtualAlloc2};
+    use silica_os::win::{MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualFree, MEM_RELEASE};
+    use silica_os::win::GetCurrentProcess;
     let total_len = slots.len() * PAGE;
     // SAFETY: a pagefile section and placeholder reservation of our own, split
     // into one view per entry of `slots`.
@@ -143,7 +140,7 @@ fn blocks_differing(a: &[u8], b: &[u8], base: usize, start: usize, end: usize) -
 /// copy-backs.
 #[test]
 fn copy_back_spans_matches_default_across_marked_and_snapshot_cases() {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE};
+    use silica_os::win::{PAGE_READONLY, PAGE_READWRITE};
 
     // A D3D12 host test: not beside the frame tick test.
     let _timing = crate::frame::timing_tests();
@@ -376,7 +373,7 @@ fn copy_back_spans_matches_default_across_marked_and_snapshot_cases() {
 /// protections, and `changed` sets against the default path.
 #[test]
 fn alias_inside_same_copy_and_across_copies_matches_whole_pages() {
-    use windows_sys::Win32::System::Memory::PAGE_READONLY;
+    use silica_os::win::PAGE_READONLY;
 
     // A D3D12 host test: not beside the frame tick test.
     let _timing = crate::frame::timing_tests();
@@ -555,7 +552,7 @@ fn alias_inside_same_copy_and_across_copies_matches_whole_pages() {
 /// flag.
 #[test]
 fn one_view_per_page_guards_one_view_per_call_and_matches_whole_pages() {
-    use windows_sys::Win32::System::Memory::PAGE_READONLY;
+    use silica_os::win::PAGE_READONLY;
 
     // A D3D12 host test: not beside the frame tick test.
     let _timing = crate::frame::timing_tests();
@@ -643,7 +640,7 @@ fn one_view_per_page_guards_one_view_per_call_and_matches_whole_pages() {
 ///    counts those on both paths.
 #[test]
 fn concurrent_title_thread_writes_during_copy_back_are_never_lost() {
-    use windows_sys::Win32::System::Memory::PAGE_READONLY;
+    use silica_os::win::PAGE_READONLY;
     // Its title thread writes flat out: not beside the frame tick test.
     let _timing = crate::frame::timing_tests();
 

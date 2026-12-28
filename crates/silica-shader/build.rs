@@ -15,6 +15,13 @@ use std::hash::{DefaultHasher, Hasher};
 use std::path::{Path, PathBuf};
 
 fn main() {
+    // mac: the macOS build (the native launcher, no Wine) is built as
+    // the Windows one is (silica-gpu's build.rs says why).
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+        && matches!(std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("x86_64" | "aarch64"))
+    {
+        println!("cargo:rustc-cfg=windows");
+    }
     let dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("set by cargo"));
     let mut files = vec![
         dir.join("Cargo.toml"),

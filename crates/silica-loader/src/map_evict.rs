@@ -353,12 +353,9 @@ mod live {
     /// `base` at a trampoline that also calls [`tick`]. Before any title
     /// thread runs. Says why if it does not.
     pub fn patch(base: u64) -> Result<(), &'static str> {
-        use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc,
-            VirtualProtect,
-        };
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        use silica_os::win::FlushInstructionCache;
+        use silica_os::win::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+        use silica_os::win::GetCurrentProcess;
         let at = |rva: u32| (base + u64::from(rva)) as *const u8;
         // SAFETY: the image is mapped and these RVAs are inside its code.
         let known = unsafe {

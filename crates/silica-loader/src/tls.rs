@@ -12,12 +12,9 @@ use std::ffi::c_void;
 use anyhow::{Result, bail};
 use silica_pe::ImageInfo;
 use silica_pe::layout::section_flags;
-use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
-    VirtualAlloc, VirtualProtect,
-};
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use silica_os::win::FlushInstructionCache;
+use silica_os::win::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+use silica_os::win::GetCurrentProcess;
 
 const TLS64_ADDRESS_OF_INDEX: usize = 16;
 /// `mov r64, gs:[0x58]` is `65 REX 8B ModRM 25 58 00 00 00`.
@@ -35,6 +32,86 @@ static TITLE_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 pub fn title_tls_index() -> Option<u32> {
     let index = TITLE_INDEX.load(std::sync::atomic::Ordering::Relaxed);
     (index != u32::MAX).then_some(index)
+}
+
+/// The calling thread's TLS array (`TEB.ThreadLocalStoragePointer`).
+#[inline(always)]
+pub fn tls_array() -> usize {
+    #[cfg(not(target_arch = "aarch64"))]
+    let array: usize;
+    // SAFETY: reads the TEB, which every thread that runs title code has.
+    #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    // SAFETY: as above; x18 holds the TEB on arm64ec.
+    #[cfg(target_arch = "arm64ec")]
+    unsafe { std::arch::asm!("ldr {}, [x18, #0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    // SAFETY: as above; the native launcher keeps the TEB's address in a thread-local slot of the Mac's `gs`.
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    unsafe {
+        std::arch::asm!("mov {0}, gs:[{1:r}]", "mov {0}, [{0} + 0x58]", out(reg) array, in(reg) native::teb_slot(), options(nostack, readonly, preserves_flags))
+    };
+    // SAFETY: as above; the launcher says where the calling thread's TEB is.
+    #[cfg(target_arch = "aarch64")]
+    let array = unsafe { ((native::teb() + 0x58) as *const usize).read() };
+    array
+}
+
+/// mac: the native launcher's TEBs (apps/silica-mac, teb.rs): `gs` is the Mac's, and one of its slots holds the TEB.
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+pub mod native {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEB_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+    /// `teb_slot` is the `gs` displacement of the TEB's address, `title_index` the title's place in the TLS array.
+    /// Before any hook is placed.
+    pub fn set(teb_slot: u32, title_index: u32) {
+        TEB_SLOT.store(teb_slot as usize, Ordering::Release);
+        super::TITLE_INDEX.store(title_index, Ordering::Release);
+    }
+
+    pub(super) fn teb_slot() -> usize {
+        TEB_SLOT.load(Ordering::Relaxed)
+    }
+
+    /// `code` with its one `mov rax, gs:[0x58]` made a call of a routine put after it, which reads the same field
+    /// of the native TEB.
+    pub(crate) fn tls_load_redirected(code: &[u8]) -> Result<Vec<u8>, String> {
+        const LOAD: [u8; 9] = [0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0];
+        let slot = TEB_SLOT.load(Ordering::Acquire) as u32;
+        let mut sites = (0..code.len().saturating_sub(LOAD.len() - 1)).filter(|&i| code[i..].starts_with(&LOAD));
+        let (Some(at), None, true) = (sites.next(), sites.next(), slot != 0) else {
+            return Err("the TLS load is not there once, or the TEB's slot is not known".into());
+        };
+        let mut out = code.to_vec();
+        let routine = out.len();
+        out[at] = 0xE8;
+        out[at + 1..at + 5].copy_from_slice(&((routine - (at + 5)) as u32).to_le_bytes());
+        out[at + 5..at + 9].copy_from_slice(&[0x0F, 0x1F, 0x40, 0x00]);
+        out.extend_from_slice(&[0x65, 0x48, 0x8B, 0x04, 0x25]);
+        out.extend_from_slice(&slot.to_le_bytes());
+        out.extend_from_slice(&[0x48, 0x8B, 0x40, 0x58, 0xC3]);
+        Ok(out)
+    }
+}
+
+/// mac, ARM64: the same launcher's TEBs. The title's `gs` is its own there, and its loads stay as they are.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub mod native {
+    use std::sync::OnceLock;
+    use std::sync::atomic::Ordering;
+
+    static TEB: OnceLock<fn() -> usize> = OnceLock::new();
+
+    /// `teb` gives the calling thread's TEB, `title_index` is the title's place in the TLS array. Before any hook is placed.
+    pub fn set(teb: fn() -> usize, title_index: u32) {
+        let _ = TEB.set(teb);
+        super::TITLE_INDEX.store(title_index, Ordering::Release);
+    }
+
+    pub(super) fn teb() -> usize {
+        TEB.get().expect("a thread's TEB is asked for before the launcher said where it is")()
+    }
 }
 
 /// Redirects the image's TLS-array loads if the OS gave it an index other
@@ -189,7 +266,8 @@ pub(crate) fn near_image(base: usize, size: usize, bytes: usize) -> Result<*mut 
     bail!("no free page near the image for TLS thunks")
 }
 
-#[cfg(test)]
+// They run x86-64 code, which an ARM64 process cannot without the translator.
+#[cfg(all(test, not(all(target_os = "macos", target_arch = "aarch64"))))]
 mod tests {
     use super::*;
 

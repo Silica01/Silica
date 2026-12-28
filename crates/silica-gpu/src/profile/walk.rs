@@ -9,10 +9,10 @@
 
 use std::ptr::null_mut;
 
-use windows_sys::Win32::System::Diagnostics::Debug::{
+use silica_os::x64::{
     CONTEXT, IMAGE_RUNTIME_FUNCTION_ENTRY, RtlLookupFunctionEntry, RtlVirtualUnwind,
-    UNW_FLAG_NHANDLER,
 };
+use windows_sys::Win32::System::Diagnostics::Debug::UNW_FLAG_NHANDLER;
 
 /// Zeroed bytes kept after the room for a stack's copy: what one frame's
 /// unwinding may read beyond the copy at most.

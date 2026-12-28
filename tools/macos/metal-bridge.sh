@@ -926,7 +926,9 @@ static void commit_took(u64 began, const char *where)
 }
 #include "residency-defer.h"
 #include "rt-lane.h"
+#include "mesh-count.h"
 #include "early-geo.h"
+#include "beside-pixels.h"
 // Called with residency_lock held: applies the pending changes to the set.
 static void drain_pending_residency(void)
 {
@@ -1144,6 +1146,17 @@ static struct macdrv_functions *macdrv;
 static CAMetalLayer *layer;
 static void *metal_view;
 
+// The game's window, nil while there is none; on the main thread. Under Wine metal_view is a view in it. Without Wine it
+// is the Metal layer itself, and the window is that of the view whose layer it lies in.
+static NSWindow *game_window(void)
+{
+    NSView *view = (__bridge NSView *)metal_view;
+    NSWindow *window = [view isKindOfClass:[NSView class]] ? view.window : nil;
+    for (CALayer *l = layer; l && !window; l = l.superlayer)
+        if ([l.delegate isKindOfClass:[NSView class]]) window = ((NSView *)l.delegate).window;
+    return window;
+}
+
 // SILICA_METAL_RETINA=1 (off unless set). The backing scale of the screen the layer's window
 // is on (2 on Retina displays). winemac leaves the Metal layer at its default scale of 1, so on a 2x display the drawable
 // had half the window's pixels in each direction and the system scaled the presented picture up a second time, which
@@ -1156,8 +1169,7 @@ static CGFloat window_scale(void)
         retina = v && *v && strcmp(v, "0");
     }
     if (!retina) return layer.contentsScale;
-    NSView *view = (__bridge NSView *)metal_view;
-    NSWindow *window = [view isKindOfClass:[NSView class]] ? view.window : nil;
+    NSWindow *window = game_window();
     CGFloat scale = window ? window.backingScaleFactor : NSScreen.mainScreen.backingScaleFactor;
     return scale >= 1 ? scale : layer.contentsScale;
 }
@@ -1339,8 +1351,7 @@ static void install_mouse_monitor_main(void)
 {
     if (mouse_monitor_installed || !mouse_pad_enabled()) return;
     mouse_monitor_installed = 1;
-    NSView *view = (__bridge NSView *)metal_view;
-    NSWindow *win = [view isKindOfClass:[NSView class]] ? view.window : nil;
+    NSWindow *win = game_window();
     mouse_window = win;
     int pressure = trackpad_pressure_enabled();
     if (pressure && win) set_pressure_config_main(win.contentView);
@@ -1376,12 +1387,9 @@ static void install_mouse_monitor_main(void)
     [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
         NSWindow *gw = mouse_window;
         if (!gw && metal_view) {
-            NSView *v = (__bridge NSView *)metal_view;
-            if ([v isKindOfClass:[NSView class]]) {
-                gw = v.window;
-                mouse_window = gw;
-                if (gw && pressure) set_pressure_config_main(gw.contentView);
-            }
+            gw = game_window();
+            mouse_window = gw;
+            if (gw && pressure) set_pressure_config_main(gw.contentView);
         }
         NSEventType type = event.type;
         if (type == NSEventTypePressure) {
@@ -1753,6 +1761,8 @@ static int host_attach(CGSize size)
     return 1;
 }
 
+#include "hdr-out.h"
+
 // SILICA_METAL_FULLSCREEN=1 (off unless set): the game's window goes to macOS full screen (its own space, the whole
 // display), so the window server can hand the opaque layer straight to the display instead of composing the desktop
 // at every refresh. The picture keeps its proportions (black bars); with SILICA_METAL_DRAWABLE=<W>x<H> at the game's
@@ -1764,8 +1774,7 @@ static void go_fullscreen_main(void)
     layer.opaque = YES;
     layer.contentsGravity = kCAGravityResizeAspect;
     layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
-    NSView *view = (__bridge NSView *)metal_view;
-    NSWindow *window = [view isKindOfClass:[NSView class]] ? view.window : nil;
+    NSWindow *window = game_window();
     if (!window) { fprintf(stderr, "silica_metal: full screen: no window\n"); return; }
     window.collectionBehavior = (window.collectionBehavior & ~NSWindowCollectionBehaviorFullScreenAuxiliary)
                                 | NSWindowCollectionBehaviorFullScreenPrimary;
@@ -1809,7 +1818,7 @@ static NTSTATUS make_layer(void *p)
                 return 0;
             }
             macdrv->on_main_thread(^{
-                layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                hdr_layer(layer);
                 // `SILICA_METAL_DISPLAY_SYNC=0` presents without waiting for the display's refresh,
                 // lifting the cap at the display rate (tearing possible). Default: on, as before.
                 const char *ds = getenv("SILICA_METAL_DISPLAY_SYNC");
@@ -1845,8 +1854,6 @@ struct panel_rect {
     float inv_target[4];
 };
 static NSString *const PRESENT_SOURCE = @
-    "#include <metal_stdlib>\n"
-    "using namespace metal;\n"
     "struct V { float4 position [[position]]; float2 uv; };\n"
     "vertex V present_vertex(uint id [[vertex_id]]) {\n"
     "    float2 uv = float2((id << 1) & 2, id & 2);\n"
@@ -1855,11 +1862,11 @@ static NSString *const PRESENT_SOURCE = @
     "fragment float4 present_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "    uint2 at = min(uint2(v.uv * float2(size)), size - 1);\n"
-    "    return float4(plane.read(at).rgb, 1);\n"
+    "    return float4(PLANE(plane.read(at).rgb), 1);\n"
     "}\n"
     "fragment float4 present_linear_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
-    "    return float4(plane.sample(s, v.uv).rgb, 1);\n"
+    "    return float4(PLANE(plane.sample(s, v.uv).rgb), 1);\n"
     "}\n"
     // The plane and the overlay plane in one pass: what overlay_fragment's blend over present_fragment gives (lerp by the
     // overlay's alpha, alpha 1), without writing and reading the drawable twice.
@@ -1869,12 +1876,13 @@ static NSString *const PRESENT_SOURCE = @
     "    uint2 osize = uint2(over.get_width(), over.get_height());\n"
     "    uint2 oat = min(uint2(v.uv * float2(osize)), osize - 1);\n"
     "    float4 o = over.read(oat);\n"
-    "    return float4(mix(plane.read(at).rgb, o.rgb, o.a), 1);\n"
+    "    return float4(mix(PLANE(plane.read(at).rgb), SRGB(o.rgb), o.a), 1);\n"
     "}\n"
     "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "    uint2 at = min(uint2(v.uv * float2(size)), size - 1);\n"
-    "    return plane.read(at);\n"
+    "    float4 c = plane.read(at);\n"
+    "    return float4(SRGB(c.rgb), c.a);\n"
     "}\n"
     "struct PanelRect { float4 rect; float4 inv_target; };\n"
     "vertex V panel_vertex(uint id [[vertex_id]], constant PanelRect &h [[buffer(0)]]) {\n"
@@ -1888,7 +1896,10 @@ static NSString *const PRESENT_SOURCE = @
     "fragment float4 panel_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "    uint2 at = min(uint2(v.uv), size - 1);\n"
-    "    return plane.read(at);\n"
+    // Its colours are multiplied by its alpha already.
+    "    float4 c = plane.read(at);\n"
+    "    float a = c.a > 0 ? c.a : 1;\n"
+    "    return float4(SRGB(c.rgb / a) * a, c.a);\n"
     "}\n";
 
 // What the environment asks for; the settings menu changes `fps_overlay_on` while the title runs (entry 18).
@@ -2156,11 +2167,29 @@ static void draw_hud(id<MTLRenderCommandEncoder> encoder, id<MTLTexture> target)
     if (hud_tex) draw_panel(encoder, target, panel_pipeline, hud_tex, inset, inset);
 }
 
-static id<MTLRenderPipelineState> make_present_pipeline(void)
+// `coded`: the title's picture is PQ coded (hdr_coded); the passes of the other kind are kept for its next picture.
+static id<MTLRenderPipelineState> make_present_pipeline(int coded)
 {
-    if (present_pipeline) return present_pipeline;
+    static id<MTLRenderPipelineState> kept[2][6];
+    static int now;
+    if (present_pipeline && now == coded) return present_pipeline;
+    if (present_pipeline) {
+        id<MTLRenderPipelineState> all[6] = { present_pipeline, present_linear_pipeline, present_overlay_pipeline, overlay_pipeline, panel_pipeline, panel_opaque_pipeline };
+        for (int i = 0; i < 6; i++) kept[now][i] = all[i];
+        fprintf(stderr, "silica_metal: SILICA_HDR: the title's picture is %s\n", coded ? "in ten bits now, PQ coded" : "in eight bits now");
+    }
+    now = coded;
+    present_pipeline = kept[coded][0];
+    if (present_pipeline) {
+        present_linear_pipeline = kept[coded][1];
+        present_overlay_pipeline = kept[coded][2];
+        overlay_pipeline = kept[coded][3];
+        panel_pipeline = kept[coded][4];
+        panel_opaque_pipeline = kept[coded][5];
+        return present_pipeline;
+    }
     NSError *e = nil;
-    id<MTLLibrary> library = [device newLibraryWithSource:PRESENT_SOURCE options:nil error:&e];
+    id<MTLLibrary> library = [device newLibraryWithSource:[HDR_SOURCE stringByAppendingString:PRESENT_SOURCE] options:hdr_options(coded) error:&e];
     if (!library) {
         fprintf(stderr, "silica_metal: present shader failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         return nil;
@@ -2168,7 +2197,7 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [library newFunctionWithName:@"present_vertex"];
     d.fragmentFunction = [library newFunctionWithName:@"present_fragment"];
-    d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    d.colorAttachments[0].pixelFormat = shown_format();
     present_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     d.fragmentFunction = [library newFunctionWithName:@"present_linear_fragment"];
     present_linear_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
@@ -2248,7 +2277,7 @@ static id<MTLRenderPipelineState> pd_take_pipeline(id<MTLTexture> over, NSUInteg
     if (fmt == over.pixelFormat) return pso;
     fmt = over.pixelFormat;
     NSError *e = nil;
-    id<MTLLibrary> lib = [device newLibraryWithSource:PRESENT_SOURCE options:nil error:&e];
+    id<MTLLibrary> lib = [device newLibraryWithSource:[HDR_SOURCE stringByAppendingString:PRESENT_SOURCE] options:nil error:&e];
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [lib newFunctionWithName:@"present_vertex"];
     d.fragmentFunction = [lib newFunctionWithName:@"overlay_fragment"];
@@ -3050,7 +3079,7 @@ static void cap_at_present(void)
 static void frame_levels(id<MTLCommandBuffer> commands, id<MTLTexture> plane)
 {
     id<MTLRenderPipelineState> pipe = present_linear_pipeline ?: present_pipeline;
-    if (!pipe || !plane) return;
+    if (!pipe || !plane || hdr_on()) return; // its passes are for eight bits
     u64 seq = lv_next++;
     unsigned slot = (unsigned)(seq % LV_RING);
     if (frame_levels_on() == 2) fp_frame(seq);
@@ -3163,7 +3192,9 @@ static NTSTATUS present(void *p)
     if (pa_on()) pa_presents++;
     eg_frame();
     rl_frame(atomic_load(&eg_busy_ns));
+    bp_frame(atomic_load(&eg_busy_ns));
     fo_frame(atomic_load(&eg_busy_ns));
+    mc_frame();
     atomic_store_explicit(&hud_pipes_left, a->pipes_left, memory_order_relaxed);
     atomic_store_explicit(&hud_pipes_done, a->pipes_done, memory_order_relaxed);
     @autoreleasepool {
@@ -3188,8 +3219,8 @@ static NTSTATUS present(void *p)
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = target;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderPipelineState> pipeline = a->texture ? make_present_pipeline() : nil;
-        if (!pipeline && (fps_overlay_enabled() || panels_shown)) make_present_pipeline();
+        id<MTLRenderPipelineState> pipeline = a->texture ? make_present_pipeline(hdr_coded([(id<MTLTexture>)OBJ(a->texture) pixelFormat])) : nil;
+        if (!pipeline && (fps_overlay_enabled() || panels_shown)) make_present_pipeline(0);
         if (pipeline) {
             pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         } else {
@@ -7279,7 +7310,9 @@ struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz; u64 pipe; ui
                 // A render pass's first eight render pipelines, in the order bound (`nrp` counts every bind of another).
                 u64 rp[8]; uint32_t nrp;
                 // pieces.h: `how` it was timed (1 an encoder, 2 between barriers, 3 a program), and whether an encoder starts here.
-                uint8_t how, head; };
+                uint8_t how, head;
+                // pieces.h: the first and the last numbered command in it (SILICA_METAL_WORK_ORDER)
+                uint32_t id0, id1; };
 static int gt_enabled(void)
 {
     static int on = -1;

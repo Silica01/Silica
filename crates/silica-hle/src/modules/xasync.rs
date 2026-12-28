@@ -80,7 +80,7 @@ impl Task {
     fn new(context: *mut c_void, callback: Callback) -> Task {
         Task {
             context: context as usize,
-            callback: callback as usize,
+            callback: callback as usize /* title */,
         }
     }
 
@@ -513,7 +513,7 @@ pub fn XTaskQueueRegisterMonitor(
         return E_INVALIDARG;
     }
     let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    lock(&queue.monitors).push((id, context as usize, callback as usize));
+    lock(&queue.monitors).push((id, context as usize, callback as usize /* title */));
     // SAFETY: checked non-null.
     unsafe { token.write(id) };
     S_OK
@@ -721,7 +721,7 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
         return E_INVALIDARG;
     };
     let context = Box::into_raw(Box::new(Work { call, block }));
-    let hr = queue.submit(WORK, delay_ms, Task::new(context.cast(), work));
+    let hr = queue.submit(WORK, delay_ms, Task::new(context.cast(), work /* ours */));
     if hr < 0 {
         // Refused, so the task never runs.
         // SAFETY: still ours.
@@ -773,7 +773,7 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
     drop(lock(&PUBLISHED.0));
     PUBLISHED.1.notify_all();
     if routine.is_some() {
-        let task = Task::new(block.cast(), complete);
+        let task = Task::new(block.cast(), complete /* ours */);
         match queue(handle) {
             Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
             _ => task.run(true),
@@ -926,7 +926,7 @@ pub fn finished_with(
         context.cast(),
         identity,
         std::ptr::null(),
-        Some(provider),
+        Some(provider /* ours */),
     );
     if hr < 0 {
         // Refused before the call existed, so no cleanup will come.
@@ -995,7 +995,7 @@ pub fn pending_with(
         context.cast(),
         identity,
         std::ptr::null(),
-        Some(provider),
+        Some(provider /* ours */),
     );
     if hr < 0 {
         // SAFETY: refused before the call existed; still ours.
@@ -1046,10 +1046,10 @@ pub fn XAsyncRun(block: *mut AsyncBlock, work: Option<Work>) -> HRESULT {
     let identity = XAsyncRun as *const c_void;
     XAsyncBegin(
         block,
-        work as *mut c_void,
+        work as usize /* title */ as *mut c_void,
         identity,
         std::ptr::null(),
-        Some(provider),
+        Some(provider /* ours */),
     )
 }
 
@@ -1595,7 +1595,7 @@ mod tests {
                 std::ptr::null_mut(),
                 identity,
                 std::ptr::null(),
-                Some(provider),
+                Some(provider /* ours */),
             ),
             S_OK
         );

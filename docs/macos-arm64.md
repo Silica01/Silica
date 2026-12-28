@@ -1,6 +1,6 @@
 # Native ARM64 Wine + ARM64EC on Apple Silicon (Optional)
 
-By default, Silica runs under CrossOver Wine via Rosetta 2 (`./setup.sh`, see [docs/macos.md](macos.md)). That remains the default and is completely untouched.
+On macOS 27 Silica runs without any Wine by default: see [without-wine.md](without-wine.md). This page is about the other way there, through a native ARM64 Wine: the launcher's switch **Without Wine** off, or `SILICA_RUNTIME=wine`. On macOS 15 and 26 Silica runs under CrossOver Wine via Rosetta 2 (`./setup.sh`, see [docs/macos.md](macos.md)).
 
 If you are on **macOS 27 or newer** and want Silica's own runtime, GPU command translation, descriptor sync, texture hashing/staging, DirectStorage workers, and Metal bridge to execute as **native ARM64 code** (zero Rosetta 2), you can opt in with `SILICA_WINE_ARM64=1`. The x86-64 title runs in-process inside ARM64 Wine 12 via either **Apple CrossArchitecture.framework** (GPTK 4.0 beta 4+, recommended) or **FEX-darwin**.
 
@@ -18,7 +18,7 @@ If you are on **macOS 27 or newer** and want Silica's own runtime, GPU command t
 
 If you use `Silica.app`, open **System → Native ARM64 Wine** for the guided checklist and one-click installer, then switch **Performance → Wine runtime** once installed.
 
-**Silica Launcher** (see [Install with the launcher](../README.md#install-with-the-launcher-macos-27)) has a setup page of its own that runs the same script, and an update button.
+**Silica Launcher** (see [Install with the launcher](../README.md#install-with-the-launcher-macos-27)) has a setup page of its own; with **Without Wine** off on its Advanced page it runs this script.
 
 From the command line, run the guided setup script from the top of the repository:
 

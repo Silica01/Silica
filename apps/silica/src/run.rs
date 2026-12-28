@@ -553,7 +553,7 @@ pub fn run(
     // mac (`SILICA_METAL_RT=1`): the title's calls into its ray-tracing structure
     // builder are observed.
     if silica_hle::bvh::wanted() {
-        bvh_builder(&image)?;
+        crate::title_setup::bvh_builder(&image)?;
         crate::hooks::bvh_failures(hash.as_str(), image.base());
         // mac (`SILICA_METAL_RT_FREE=1`): the title's frees of structure memory are observed.
         if silica_hle::bvh::frees_wanted() {
@@ -571,7 +571,7 @@ pub fn run(
     //   SILICA_PROMPTS=playstation|ps|dualsense: always PlayStation symbols;
     //   SILICA_PROMPTS=xbox: always the title's own.
     if let Some(build) = known
-        && let Some(style) = prompt_style()
+        && let Some(style) = crate::title_setup::prompt_style()
     {
         // SAFETY: no title thread runs yet.
         match unsafe { silica_game::prompts::hook::install(&image, build.key_prompts, style) } {
@@ -915,38 +915,6 @@ impl LoaderLock {
     }
 }
 
-/// mac (`SILICA_METAL_RT=1`): the title's calls into the console's
-/// ray-tracing structure builder (`XboxBvhBuilder.dll`) go through `silica_gpu::bvh`, which
-/// calls the DLL's own function and reads the same description for a Metal structure. The
-/// DLL's functions still run, and the title's structure memory's two functions
-/// are not detoured. Only if all four imports are there and bound; else no import is touched.
-#[cfg(windows)]
-fn bvh_builder(image: &silica_loader::LoadedImage) -> Result<()> {
-    use silica_hle::bvh;
-    const DLL: &str = "xboxbvhbuilder";
-    let imports = [
-        ("?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@", bvh::prebuild as *const () as usize),
-        ("?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::build as *const () as usize),
-        ("?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::rehydrate as *const () as usize),
-        ("?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@", bvh::copy as *const () as usize),
-    ];
-    // All four first: one missing, or bound to nothing (every hook calls on), leaves every
-    // slot as it was.
-    let bound = |symbol: &str| image.bound_import(DLL, symbol).is_some_and(|(_, at)| at != 0);
-    if let Some((missing, _)) = imports.iter().find(|(symbol, _)| !bound(symbol)) {
-        tracing::warn!("hook: none for the ray-tracing structure builder: no bound import {missing}");
-        return Ok(());
-    }
-    let mut console = [0usize; 4];
-    for (slot, (symbol, entry)) in console.iter_mut().zip(imports) {
-        *slot = image.hook_import(DLL, symbol, entry)?.unwrap_or(0);
-        tracing::debug!("hook: {symbol} (Metal structures beside the console's)");
-    }
-    bvh::now_hooked(console);
-    println!("metal rt       the structure builder's four calls are observed (SILICA_METAL_RT=1)");
-    Ok(())
-}
-
 #[cfg(test)]
 mod absent_tests {
     use super::absent_title_dlls;
@@ -1026,31 +994,6 @@ mod tests {
         #[cfg(not(target_arch = "x86_64"))]
         let expected_ok = true;
         assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
-    }
-}
-
-/// The button prompt style `SILICA_PROMPTS` asks for (see `run`): `None`
-/// keeps the title's own Xbox prompts.
-#[cfg(windows)]
-fn prompt_style() -> Option<silica_game::prompts::Style> {
-    use silica_game::prompts::Style;
-    let asked = std::env::var("SILICA_PROMPTS").unwrap_or_default();
-    match asked.trim().to_ascii_lowercase().as_str() {
-        "xbox" => None,
-        "playstation" | "ps" | "dualsense" => Some(Style::PlayStation),
-        _ => {
-            // The native pad connects after the bridge is made, later than this: it is asked for, so it counts.
-            let native = silica_hle::modules::gameinput::native_dualsense_requested()
-                && std::env::var("SILICA_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
-            let pad = native || silica_hle::modules::gameinput::playstation_pad_present();
-            tracing::info!(
-                native_dualsense = native,
-                playstation_pad = pad,
-                "prompts: SILICA_PROMPTS=auto picked {}",
-                if pad { "PlayStation symbols" } else { "the title's own" }
-            );
-            pad.then_some(Style::PlayStation)
-        }
     }
 }
 

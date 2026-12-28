@@ -1064,7 +1064,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn an_older_version_that_cannot_be_removed_does_not_fail_the_saves_after_it() {
-        use std::os::windows::fs::OpenOptionsExt;
+        use silica_os::os_win::OpenOptionsExt;
         let root = tempfile::tempdir().unwrap();
         let dir = container_dir(root.path(), "Slot");
         let versions = || {

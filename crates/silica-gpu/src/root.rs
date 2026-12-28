@@ -10,7 +10,7 @@ use std::ffi::{CStr, c_void};
 use std::sync::OnceLock;
 
 use crate::object::{
-    self, E_INVALIDARG, E_NOTIMPL, HRESULT, Iid, Object, ROOT_SIGNATURE, Table, This, guid,
+    self, E_INVALIDARG, HRESULT, Iid, Object, ROOT_SIGNATURE, Table, This, guid,
 };
 use crate::resource::PAGEABLE_IIDS;
 
@@ -104,8 +104,9 @@ pub extern "system" fn serialize(
     };
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
     let Some(address) = host_export(&FUNCTION, c"D3D12SerializeRootSignature") else {
-        tracing::warn!("no host d3d12.dll to serialize root signatures");
-        return E_NOTIMPL;
+        // mac: no host d3d12.dll natively; ours writes the same blob.
+        let plain = without_console_flags(desc);
+        return crate::root_native::serialize(version.max(1), (&raw const plain).cast(), plain.flags, blob, error);
     };
     // SAFETY: the export has this signature; it takes what the title passed.
     unsafe {
@@ -129,13 +130,13 @@ pub extern "system" fn serialize_versioned(
         return E_INVALIDARG;
     };
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
-    let Some(address) = host_export(&FUNCTION, c"D3D12SerializeVersionedRootSignature") else {
-        tracing::warn!("no host d3d12.dll to serialize root signatures");
-        return E_NOTIMPL;
-    };
     let desc = VersionedDesc {
         desc: without_console_flags(desc.desc),
         ..desc
+    };
+    let Some(address) = host_export(&FUNCTION, c"D3D12SerializeVersionedRootSignature") else {
+        // mac: as in `serialize`.
+        return crate::root_native::serialize(desc.version, (&raw const desc.desc).cast(), desc.desc.flags, blob, error);
     };
     // SAFETY: the export has this signature; it takes what the title passed.
     unsafe { std::mem::transmute::<usize, SerializeVersioned>(address)(&desc, blob, error) }
@@ -162,8 +163,9 @@ pub extern "system" fn create_deserializer(
     }
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
     let Some(address) = host_export(&FUNCTION, c"D3D12CreateRootSignatureDeserializer") else {
-        tracing::warn!("no host d3d12.dll to deserialize root signatures");
-        return E_NOTIMPL;
+        // mac: our blobs, read back by ours.
+        // SAFETY: the title passes `size` bytes.
+        return crate::root_native::deserializer(unsafe { std::slice::from_raw_parts(blob, size) }, iid, out);
     };
     // SAFETY: the export has this signature; it takes what the title passed.
     unsafe { std::mem::transmute::<usize, Deserialize>(address)(blob, size, iid, out) }
@@ -218,7 +220,7 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object::{E_NOINTERFACE, E_POINTER, S_FALSE, S_OK, slot};
+    use crate::object::{E_NOINTERFACE, E_NOTIMPL, E_POINTER, S_FALSE, S_OK, slot};
 
     /// An interface we do not implement.
     const OTHER_IID: Iid = guid(0x5a5a_5a5a, 0x5a5a, 0x5a5a, [0x5a; 8]);
@@ -474,7 +476,8 @@ mod tests {
     }
 
     /// The host's deserializer reads our blobs back (the upscaler's call).
-    #[cfg(windows)]
+    /// Windows only: on macOS the `windows` bindings call with the C ABI.
+    #[cfg(all(windows, target_os = "windows"))]
     #[test]
     fn our_blobs_deserialize_on_the_host() {
         use windows::Win32::Graphics::Direct3D12::ID3D12RootSignatureDeserializer;

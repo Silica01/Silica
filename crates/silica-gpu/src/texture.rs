@@ -1824,9 +1824,7 @@ fn subresource_len(offset: u64, pitch: usize, rows: u32, depth: u32, total: u64)
 /// Whether `[at, at + len)` is committed, readable memory (streamed textures
 /// may be unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
-    };
+    use silica_os::win::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
     let mut p = at as usize;
     let Some(end) = p.checked_add(len) else {
         return false;
@@ -2381,10 +2379,7 @@ pub(crate) mod tests {
 
     #[test]
     fn kernel_reads_refuse_the_pages_committed_refuses() {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
-            VirtualFree, VirtualProtect,
-        };
+        use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect};
         const PAGE: usize = 4096;
         // SAFETY: reserving and committing three private pages for the test,
         // freed below.
@@ -2429,10 +2424,7 @@ pub(crate) mod tests {
 
     #[test]
     fn committed_rejects_overflow_and_noaccess_pages() {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
-            VirtualFree,
-        };
+        use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         assert!(!committed(usize::MAX as *const u8, 16));
         // SAFETY: reserving and committing one private page for the test, freed below.
         let noaccess =
@@ -2553,12 +2545,9 @@ pub(crate) mod tests {
     impl PlaceholderPages {
         fn new(pages: usize) -> Self {
             use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-            use windows_sys::Win32::System::Memory::{
-                CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_RESERVE,
-                MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT, VirtualAlloc2,
-                VirtualFree,
-            };
-            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            use windows_sys::Win32::System::Memory::{CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, SEC_COMMIT, VirtualAlloc2};
+            use silica_os::win::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualFree};
+            use silica_os::win::GetCurrentProcess;
             let page = crate::watch::PAGE;
             let total = pages * page;
             // SAFETY: reserves a fresh placeholder region for this test.
@@ -2606,10 +2595,9 @@ pub(crate) mod tests {
         }
 
         fn map(&mut self, index: usize, fill: u8) {
-            use windows_sys::Win32::System::Memory::{
-                MEM_REPLACE_PLACEHOLDER, MapViewOfFile3, PAGE_READWRITE,
-            };
-            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            use windows_sys::Win32::System::Memory::{MEM_REPLACE_PLACEHOLDER, MapViewOfFile3};
+            use silica_os::win::PAGE_READWRITE;
+            use silica_os::win::GetCurrentProcess;
             let page = crate::watch::PAGE;
             let at = self.base + index * page;
             assert!(!self.mapped[index]);
@@ -2639,7 +2627,7 @@ pub(crate) mod tests {
             use windows_sys::Win32::System::Memory::{
                 MEM_PRESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile2,
             };
-            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            use silica_os::win::GetCurrentProcess;
             let page = crate::watch::PAGE;
             let at = self.base + index * page;
             assert!(self.mapped[index]);
@@ -2660,10 +2648,9 @@ pub(crate) mod tests {
     impl Drop for PlaceholderPages {
         fn drop(&mut self) {
             use windows_sys::Win32::Foundation::CloseHandle;
-            use windows_sys::Win32::System::Memory::{
-                MEM_RELEASE, MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile2, VirtualFree,
-            };
-            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile2};
+            use silica_os::win::{MEM_RELEASE, VirtualFree};
+            use silica_os::win::GetCurrentProcess;
             let page = crate::watch::PAGE;
             for index in 0..self.pages {
                 let at = self.base + index * page;

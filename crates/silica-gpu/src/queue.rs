@@ -757,6 +757,40 @@ fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
     }
 }
 
+/// `SILICA_HDR=1`: logs what the title presents whenever it changes: each
+/// plane's first resource as (width, height, the title's format), and the
+/// words after the first plane's resource list, where the plane's colour
+/// space lies (its place is not known).
+#[cfg(windows)]
+fn log_hdr_planes(frame: u64, found: &[Vec<This>], shown: usize, plane: *const Plane) {
+    use std::sync::{Mutex, OnceLock};
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("SILICA_HDR")) {
+        return;
+    }
+    static LAST: Mutex<Vec<Option<(u64, u32, u32)>>> = Mutex::new(Vec::new());
+    let now: Vec<_> = found
+        .iter()
+        .map(|p| p.first().and_then(|&r| crate::resource::texture_kind(r)))
+        .collect();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last == now {
+        return;
+    }
+    let mut b = [0u8; 104];
+    let read = crate::host::read_into((plane as usize + 24) as *const u8, &mut b);
+    let words: Vec<u32> = b.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+    tracing::info!(
+        frame,
+        shown,
+        planes = ?now,
+        read,
+        after_the_list = %words.iter().map(|w| format!("{w:x}")).collect::<Vec<_>>().join(" "),
+        "SILICA_HDR: presented planes as (width, height, format)"
+    );
+    *last = now;
+}
+
 /// The plane whose first resource is shown: `SILICA_PRESENT_PLANE=<n>`
 /// (counted from 0) when that plane was found, else the plane whose first
 /// resource has the most pixels (on Series S plane 0 is a 1920x1080
@@ -783,7 +817,28 @@ fn shown_plane(found: &[Vec<This>]) -> usize {
             })
         })
         .collect();
+    static HDR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *HDR.get_or_init(|| crate::switch::on("SILICA_HDR")) {
+        let formats: Vec<Option<u32>> = found
+            .iter()
+            .map(|plane| plane.first().and_then(|&r| crate::resource::texture_kind(r)).map(|(_, _, f)| f))
+            .collect();
+        if let Some(i) = ten_bit_plane(&formats) {
+            return i;
+        }
+    }
     pick_plane(want, &areas)
+}
+
+/// With HDR on the picture is the one plane in ten bits (R10G10B10A2), wherever
+/// it stands: the title puts it behind its overlay then, before it without HDR.
+#[cfg(any(windows, test))]
+fn ten_bit_plane(formats: &[Option<u32>]) -> Option<usize> {
+    let mut ten = formats.iter().enumerate().filter(|(_, f)| matches!(f, Some(23 | 24)));
+    match (ten.next(), ten.next()) {
+        (Some((i, _)), None) => Some(i),
+        _ => None,
+    }
 }
 
 /// The plane to show given an override and each plane's first resource
@@ -896,6 +951,8 @@ extern "system" fn present(
     let shown = shown_plane(&found);
     #[cfg(windows)]
     log_planes(frame, planes, &found, shown);
+    #[cfg(windows)]
+    log_hdr_planes(frame, &found, shown, plane_parameters);
     #[cfg(windows)]
     if crate::metal::on() {
         crate::metal::queue::run_ready();
@@ -1189,6 +1246,16 @@ mod tests {
     /// it names one, else the plane whose first resource has the most
     /// pixels. It only weighs the areas it is handed, so it runs on every
     /// host.
+    #[test]
+    fn the_picture_in_ten_bits_is_shown_with_hdr() {
+        assert_eq!(super::ten_bit_plane(&[Some(28), Some(24)]), Some(1));
+        assert_eq!(super::ten_bit_plane(&[Some(24), Some(28)]), Some(0));
+        assert_eq!(super::ten_bit_plane(&[Some(28), Some(28)]), None);
+        assert_eq!(super::ten_bit_plane(&[Some(24), Some(24)]), None);
+        assert_eq!(super::ten_bit_plane(&[None, Some(24)]), Some(1));
+        assert_eq!(super::ten_bit_plane(&[]), None);
+    }
+
     #[test]
     fn the_largest_plane_is_shown_unless_one_is_named() {
         // Series S: a 1080p overlay, then the 4K picture.

@@ -172,8 +172,10 @@ final class LauncherSettings: ObservableObject {
     @AppStorage("frameGen") var frameGen = true
     @AppStorage("metal4") var metal4 = metal4Default
     @AppStorage("gpuTimes") var gpuTimes = false
-    @AppStorage("texCompress") var texCompress = false
+    @AppStorage("texCompress") var texCompress = true
     @AppStorage("prebuild") var prebuild = true
+    /// What runs the game's Windows code: Silica's own runtime (tools/macos/nowine.sh), or Wine.
+    @AppStorage("withoutWine") var withoutWine = true
     /// The memory profile: a set's name (tools/macos/sets), or empty for the start script's own.
     @AppStorage("memory") var memory = ""
     @AppStorage(Language.key) private var chosenLanguage = ""
@@ -219,6 +221,7 @@ final class LauncherSettings: ObservableObject {
         var env = [
             "SILICA_GAME_EXE": GameFolder.winePath(gameFolder),
             "SILICA_LANG": language.rawValue,
+            "SILICA_RUNTIME": withoutWine ? "nowine" : "wine",
             "SILICA_FSR4": upscaler,
             "SILICA_UPSCALER_MODE": mode,
             "SILICA_OUTPUT": output,
@@ -727,9 +730,12 @@ struct Workshop: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 56) {
-            VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: 15) {
                 Text(tr("Technik", "Advanced", "Avancé")).font(Theme.poster(40)).foregroundStyle(Theme.paper)
                 Group {
+                    SwitchRow(title: tr("Ohne Wine", "Without Wine", "Sans Wine"),
+                              detail: tr("Silica startet das Spiel selbst. Gleiche Spielstände.", "Silica starts the game itself. The same saves.",
+                                         "Silica lance lui-même le jeu. Mêmes sauvegardes."), on: $settings.withoutWine)
                     SwitchRow(title: "Metal 4", detail: tr("Neuer Befehlsweg zur GPU, ab macOS 27 Standard. Bei schwarzem Bild oder Standbildern ausschalten.", "New command path to the GPU, the default from macOS 27 on. Turn it off if the picture is black or freezes.", "Nouvelle voie de commande vers le GPU, par défaut à partir de macOS 27. À désactiver si l’image est noire ou se fige."), on: $settings.metal4)
                     MemoryRow(memory: $settings.memory)
                     SwitchRow(title: tr("Pipelines vor dem Start bauen", "Build pipelines before the start", "Construire les pipelines avant le démarrage"),
@@ -886,6 +892,8 @@ struct LauncherView: View {
         }
         .animation(.easeOut(duration: 0.28), value: workshop)
         .animation(.easeOut(duration: 0.28), value: setupShown)
+        // Each way needs its own parts.
+        .onChange(of: settings.withoutWine) { setup.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await updater.check() } }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in setup.stop(); fsr4.stop() }
         .ignoresSafeArea()

@@ -623,6 +623,19 @@ fn lazy() -> bool {
     *ON.get_or_init(|| std::env::var("SILICA_ARENA_LAZY").map_or(true, |v| v.trim() != "0"))
 }
 
+/// The addresses at which the title's windows show what lies at `at`: itself, and its place in the other window.
+pub(crate) fn shown_at(at: usize) -> [Option<usize>; 2] {
+    let (base, size, b) = (ARENA[0].load(Relaxed), ARENA[1].load(Relaxed), WINDOW_B.load(Relaxed));
+    let other = if in_arena(at, 1) {
+        in_window_b(at)
+    } else if b != 0 && (b..b + size).contains(&at) {
+        Some(base + (at - b))
+    } else {
+        None
+    };
+    [Some(at), other]
+}
+
 /// mac: how long a step stands with no page handed out before it goes back
 /// to the system ([`tick`]).
 const IDLE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -975,6 +988,7 @@ impl State {
                 return false;
             }
         }
+        count::handed_out(page, pages);
         for (i, (first, n)) in self.pieces_of(page, pages).into_iter().enumerate() {
             if let Some(p) = self.pieces.get_mut(&first) {
                 if p.live == 0 && p.idle.take().is_some() {
@@ -2101,6 +2115,42 @@ fn replaceable(at: usize, gpu: bool) -> bool {
     (gpu && DIRECT.load(Relaxed)) || crate::metal::memory::step_waits(at)
 }
 
+/// Whether `SILICA_ARENA_COUNT=1` counts what the arena holds.
+pub(crate) fn counts() -> bool {
+    count::on()
+}
+
+/// A lookup of `len` bytes at `va` for GPU work, by `who`: counted if it lies in the arena (`SILICA_ARENA_COUNT=1`).
+#[inline]
+pub(crate) fn looked_up(va: u64, len: u64, who: &'static std::panic::Location<'static>) {
+    if count::on() {
+        count::looked_up(va as usize, len as usize, who);
+    }
+}
+
+/// A heap slot gets a buffer view of `len` bytes at `va`; `again`: the slot's wrap went before (`SILICA_ARENA_COUNT=1`).
+#[inline]
+pub(crate) fn viewed(va: u64, len: u64, again: bool) {
+    if count::on() {
+        count::viewed(va as usize, len as usize, again);
+    }
+}
+
+/// mac (diagnostics): why the piece `[at, at + len)` of the GPU's half is in the GPU's memory.
+fn why_resident(at: usize, len: usize) -> count::Why {
+    let views = [Some(at), in_window_b(at)];
+    let any = |f: fn(usize, usize) -> bool| views.into_iter().flatten().any(|at| f(at, len));
+    if waits(at, true) {
+        count::Why::Not
+    } else if any(crate::metal::memory::touched_in) {
+        count::Why::LookedUp
+    } else if any(crate::metal::pages::asked) {
+        count::Why::Asked
+    } else {
+        count::Why::NamedBefore
+    }
+}
+
 /// mac (diagnostics): whether the piece at `at` is not in the GPU's memory: nothing has handed it to GPU work yet.
 fn waits(at: usize, gpu: bool) -> bool {
     if gpu && let Some(heap) = HEAPS.lock().unwrap_or_else(|e| e.into_inner()).get(&at) {
@@ -2165,6 +2215,11 @@ fn commit_step(at: usize, len: usize, gpu: bool) -> bool {
             crate::metal::memory::wrap_slice(b, len, handle, offset, gpu_at);
             let twice: Vec<(usize, Vec<usize>)> = (0..len / PAGE).map(|i| (b + i * PAGE, vec![at + i * PAGE])).collect();
             crate::watch::title_memory_aliased_many(&twice);
+        }
+        if counts() {
+            count::fresh(at, len);
+            crate::metal::pages::fresh(at, len);
+            in_window_b(at).into_iter().for_each(|b| crate::metal::pages::fresh(b, len));
         }
         HEAPS.lock().unwrap_or_else(|e| e.into_inner()).insert(at, heap);
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
@@ -2565,6 +2620,59 @@ mod tests {
             *state() = None;
             ARENA[1].store(0, Relaxed);
         }
+    }
+
+    /// A new piece is out of the GPU's memory until something asks for a page of it; where a window was named before, that
+    /// window alone brings it in, all of it, and `asked` tells the two apart.
+    #[test]
+    fn a_window_named_before_brings_a_new_piece_in() {
+        use crate::metal::memory::section_waits;
+        use crate::metal::pages::{asked, name_holding, shown};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::metal::metal().filter(|_| crate::alias::metal_physical_heaps()).is_none() || !lazy() {
+            println!("SKIPPED a_window_named_before_brings_a_new_piece_in: no Metal bridge");
+            return;
+        }
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        const SIZE: usize = 128 * MIB;
+        let (title, _) = arena(64 << 20);
+        // SAFETY: fresh memory, never given back.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert!(base != 0);
+        DIRECT.store(true, Relaxed);
+        ARENA[0].store(base, Relaxed);
+        ARENA[1].store(SIZE, Relaxed);
+        *state() = Some(State::new(base, (SIZE / PAGE) as u32));
+        let half = base + SIZE / 2;
+        // SAFETY: maps of the title's shape, ours.
+        let take = || {
+            let mut m = map(&[], &[2 * MIB as u64]);
+            assert!(unsafe { alloc_map_locked(m.as_mut_ptr(), Locked::of(title)) }.is_ok());
+            assert_eq!(destination(&m, 0), half);
+            m
+        };
+        let give = |mut m: Vec<u8>| {
+            unsafe { free_map_locked(m.as_mut_ptr(), Locked::of(title)) };
+            assert_eq!(state().as_mut().unwrap().reap(Instant::now() + Duration::from_secs(1)), 1);
+        };
+        let there = || {
+            let heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+            !section_waits(heaps.get(&half).expect("a piece").slice(0).0)
+        };
+        let first = take();
+        assert_eq!((there(), shown(half)), (false, false));
+        name_holding((half + 5000) as u64, 16);
+        assert_eq!((there(), shown(half), shown(half + 2 * MIB - 1)), (true, true, true));
+        give(first);
+        assert!(!shown(half));
+        let second = take();
+        assert_eq!((there(), shown(half), shown(half + MIB)), (true, true, true));
+        assert!(!asked(half, 2 * MIB), "nothing has asked for this memory");
+        give(second);
+        assert_eq!(BREACHES.load(Relaxed), 0);
+        *state() = None;
+        DIRECT.store(false, Relaxed);
+        ARENA[1].store(0, Relaxed);
     }
 
     /// With Metal's own buffers in a real reservation: a piece is out of the GPU's memory until a lookup hands it to GPU

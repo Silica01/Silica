@@ -1,5 +1,5 @@
 //! A title function run again for threads the title was not built for.
-#![cfg_attr(not(any(target_arch = "x86_64", target_arch = "arm64ec")), allow(dead_code, unused_imports, unused_macros))]
+#![cfg_attr(not(any(target_arch = "x86_64", target_arch = "arm64ec", target_arch = "aarch64")), allow(dead_code, unused_imports, unused_macros))]
 //!
 //! The title keeps a copy of its render state per recording thread ("slot")
 //! and its state setters have two ways through them: on a recording thread
@@ -77,24 +77,18 @@ struct Entry {
     dirty: u32,
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec", target_arch = "aarch64"))]
 /// The calling thread's block of the title's static TLS.
 fn block() -> usize {
-    let array: usize;
-    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
-    #[cfg(target_arch = "x86_64")]
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
-    // SAFETY: as above; x18 holds the TEB on arm64ec.
-    #[cfg(target_arch = "arm64ec")]
-    unsafe { std::arch::asm!("ldr {}, [x18, #0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    let array = crate::tls_array();
     // SAFETY: the array has a slot for every TLS index of the process.
     unsafe { ((array + TLS_SLOT.load(Ordering::Relaxed)) as *const usize).read() }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec", target_arch = "aarch64"))]
 /// Called by the thunk with the flag 0, before the function's first run:
 /// how many more runs follow it.
-extern "C" fn begin(entry: *const Entry) -> u32 {
+extern "C" /* title */ fn begin(entry: *const Entry) -> u32 {
     // SAFETY: an entry of `replay_install`, never freed.
     if unsafe { (*entry).dirty } != 0 {
         // Not a call under way in the sense of the others: what it calls
@@ -109,10 +103,10 @@ extern "C" fn begin(entry: *const Entry) -> u32 {
     ADDED_COUNT.load(Ordering::Relaxed) as u32
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec", target_arch = "aarch64"))]
 /// Before each added run (`left` of them still to make, this one counted):
 /// the thread's bytes say it records for that slot.
-extern "C" fn pass(_entry: *const Entry, left: u32) {
+extern "C" /* title */ fn pass(_entry: *const Entry, left: u32) {
     let count = ADDED_COUNT.load(Ordering::Relaxed);
     let Some(slot) = count.checked_sub(left as usize) else { return };
     let block = block();
@@ -130,11 +124,11 @@ extern "C" fn pass(_entry: *const Entry, left: u32) {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec", target_arch = "aarch64"))]
 /// After the added runs, before the function runs as the title called it
 /// (last, so what it leaves in the calling thread's own state is what the
 /// title left there): the thread's two bytes as they were.
-extern "C" fn restore(_entry: *const Entry) {
+extern "C" /* title */ fn restore(_entry: *const Entry) {
     if !FAKED.replace(false) {
         return;
     }
@@ -146,8 +140,8 @@ extern "C" fn restore(_entry: *const Entry) {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
-extern "C" fn end(entry: *const Entry) {
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec", target_arch = "aarch64"))]
+extern "C" /* title */ fn end(entry: *const Entry) {
     // SAFETY: an entry of `replay_install`, never freed.
     let dirty = unsafe { (*entry).dirty };
     if dirty == 0 {
@@ -166,7 +160,7 @@ extern "C" fn end(entry: *const Entry) {
 }
 
 /// One run of the function at [rbx] with the arguments the thunk saved.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 macro_rules! run {
     () => {
         "
@@ -188,7 +182,7 @@ macro_rules! run {
     };
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 // In: r11 = the function's `Entry`; everything else as the function's
 // caller left it. rax and r11 carry nothing between functions in the
 // title's calling convention.
@@ -276,19 +270,19 @@ std::arch::global_asm!(
     end = sym end,
 );
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 unsafe extern "C" {
     fn silica_replay_thunk();
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 fn thunk() -> Result<usize, String> {
     Ok(silica_replay_thunk as *const () as usize)
 }
 
 /// arm64ec: [`crate::x86::replay_blob`], the same thunk as x86-64 bytes
 /// (without its unwind data), placed once.
-#[cfg(target_arch = "arm64ec")]
+#[cfg(any(target_arch = "arm64ec", target_os = "macos"))]
 fn thunk() -> Result<usize, String> {
     static PLACED: std::sync::OnceLock<Result<usize, String>> = std::sync::OnceLock::new();
     PLACED
@@ -301,8 +295,12 @@ fn thunk() -> Result<usize, String> {
                 (0x0BAD_C0DE_0B00_0005, restore as *const () as u64),
                 (0x0BAD_C0DE_0B00_0006, end as *const () as u64),
             ];
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            let code = &crate::tls::native::tls_load_redirected(&crate::x86::replay_blob::CODE)?;
+            #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+            let code = &crate::x86::replay_blob::CODE;
             // SAFETY: the generated thunk, with what it reads and calls.
-            unsafe { crate::x86code::place_x86(&crate::x86::replay_blob::CODE, &values) }.map(|base| base + crate::x86::replay_blob::REPLAY_THUNK)
+            unsafe { crate::x86code::place_x86(code, &values) }.map(|base| base + crate::x86::replay_blob::REPLAY_THUNK)
         })
         .clone()
 }
@@ -403,7 +401,7 @@ pub fn replayed() -> usize {
     REPLAYED.load(Ordering::Relaxed)
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec", target_arch = "aarch64"))]
 /// Detours each function of `functions` (its start, its end, and the dirty
 /// bits it sets in the added slots instead of running again, or 0) to the
 /// replay thunk. Returns the ones that could not be detoured, with why.
@@ -458,7 +456,7 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
 
 /// Without an x86-64 thunk no function is run again: each is reported as
 /// not placed, and the title's recording threads draw as it was built for.
-#[cfg(not(any(target_arch = "x86_64", target_arch = "arm64ec")))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "arm64ec", target_arch = "aarch64")))]
 pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, DetourError)> {
     functions.iter().map(|&(target, ..)| (target, DetourError::NoRoom(target))).collect()
 }

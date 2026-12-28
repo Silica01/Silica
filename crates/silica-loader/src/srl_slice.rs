@@ -88,9 +88,9 @@ fn retargeted(site: &[u8; 8], stock: [u8; 4], target: (u32, f32), at_target: [u8
 /// says why nothing was changed.
 #[cfg(windows)]
 pub fn patch(base: u64, k: u32) -> Result<u32, &'static str> {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use silica_os::win::FlushInstructionCache;
+    use silica_os::win::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use silica_os::win::GetCurrentProcess;
     let target = nearest(k);
     let site = (base + u64::from(SITE)) as *mut u8;
     let float_at = |rva: u32| (base + u64::from(rva)) as *const [u8; 4];

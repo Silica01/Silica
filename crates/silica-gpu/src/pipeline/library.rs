@@ -284,12 +284,10 @@ struct Mapped {
 impl Mapped {
     /// Maps `file` (`len` bytes, not zero) for reading, or for writing.
     fn map(file: std::fs::File, len: usize, write: bool) -> Option<Mapped> {
-        use std::os::windows::io::AsRawHandle;
+        use crate::os_win::AsRawHandle;
         use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, PAGE_READONLY,
-            PAGE_READWRITE,
-        };
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile};
+        use silica_os::win::{PAGE_READONLY, PAGE_READWRITE};
         if len == 0 {
             return None;
         }

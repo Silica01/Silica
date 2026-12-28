@@ -406,7 +406,9 @@ pub(crate) fn resolve_root_view(va: u64) -> (super::Handle, u64, u64, u64, Optio
 /// contiguous mapped run (up to the enclosing title buffer or a 16–32 MiB
 /// aligned window, stopping at any unmapped gap) and ensures the span has a
 /// heap pair slot (`Place::id`).
+#[track_caller]
 pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
+    crate::pager::looked_up(va, 1, std::panic::Location::caller());
     const CHUNK: u64 = 16 << 20;
     const MAX_BUF: u64 = 32 << 20;
     let buf = crate::shadow::buffer_holding(va, 1);
@@ -585,6 +587,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
         // mac (`SILICA_PAGER_ARENA`): a span over steps, said (the first of them).
         crate::pager::span_made(va, cur - va, run_start, run_len);
         note_span_made(run_signature(map, run_start, cur), run_len);
+        span_asked(va, 0, run_start, run_len);
         let made = wrap_writable(m, run_start, run_len, false)?;
         (
             Wrap {
@@ -797,6 +800,7 @@ pub(crate) fn first_gap(va: u64, len: u64) -> Option<u64> {
 /// (else counted in [`crossings`], and the place in the first wrap given).
 /// When called inside [`collecting`], pins the returned wrap while holding
 /// `WRAPS`' read lock so a concurrent `unwrap` cannot bury it first.
+#[track_caller]
 pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
     translate_checked(va, len).map(|(p, _)| p)
 }
@@ -804,7 +808,9 @@ pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
 /// Like [`translate`], also reporting whether the returned `Place` is a single
 /// contiguous wrap (safe to range-cache for smaller sub-ranges while
 /// `move_epoch` is unchanged) rather than a multi-wrap span.
+#[track_caller]
 pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
+    crate::pager::looked_up(va, len, std::panic::Location::caller());
     if va == 0 {
         MISSES.fetch_add(1, Ordering::Relaxed);
         note_miss();
@@ -975,6 +981,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
         // mac (`SILICA_PAGER_ARENA`): a span over steps of the pager's arena, said (the first of them).
         crate::pager::span_made(va, len, first, run_len);
         note_span_made(run_signature(map, first, run_end), run_len);
+        span_asked(va, len, first, run_len);
         let made = wrap_writable(m, first, run_len, false)?;
         (
             Wrap {
@@ -1191,6 +1198,12 @@ pub(crate) fn step_waits(at: usize) -> bool {
     WRAPS.read().unwrap_or_else(|e| e.into_inner()).get(&at).is_some_and(|w| w.lazy.load(Ordering::Acquire))
 }
 
+/// mac (`crate::pager`, a count): whether a lookup handed a wrap that starts in `[at, at + len)` to GPU work.
+pub(crate) fn touched_in(at: usize, len: usize) -> bool {
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    map.range(at..at + len).any(|(_, w)| w.touched.load(Ordering::Relaxed))
+}
+
 /// [`wrap`]'s one range; `lazy`: its buffer is not resident until used.
 fn wrap_range(m: &super::Metal, at: usize, len: usize, who: usize, lazy: bool) {
     let mut fast = wrap_fast();
@@ -1285,7 +1298,7 @@ fn wrap_writable(m: &super::Metal, at: usize, len: usize, lazy: bool) -> Option<
 
 /// `make` with the read-only pages of `[at, at + len)` writable, and their protection put back after.
 fn with_others_writable<T>(at: usize, len: usize, make: impl FnOnce() -> T) -> T {
-    use windows_sys::Win32::System::Memory::{
+    use silica_os::win::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect, VirtualQuery,
     };
     let end = at.saturating_add(len);
@@ -1801,6 +1814,8 @@ pub(crate) fn finished_frame() -> u64 {
 /// a frame whose submitted work the GPU has run (it runs frames behind:
 /// waiting for all of it to be done, the grave never emptied).
 pub(crate) fn reap(frame: u64, last_serial: u64) {
+    super::two_addresses::frame(frame);
+    super::work_order::frame(frame);
     super::rt::lane_frame();
     // mac (`SILICA_METAL_GOVERNOR`): the device's memory, looked at once a frame; past its target the pass runs
     // without waiting for its turn.
@@ -1861,7 +1876,7 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
     }
     for at in memories {
         // SAFETY: memory of ours, no longer read.
-        unsafe { windows_sys::Win32::System::Memory::VirtualFree(at as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+        unsafe { silica_os::win::VirtualFree(at as *mut _, 0, silica_os::win::MEM_RELEASE) };
     }
 }
 
@@ -2247,6 +2262,180 @@ pub(crate) fn wrapped_by_kind() -> [(usize, usize); 4] {
     kinds
 }
 
+/// mac, diagnostics (`SILICA_METAL_TWO_ADDRESSES`): the spans that are buffers of their own, so the same memory a second
+/// time, by what they lie over: wraps that are buffers of their own, then slices of sections. `<count>/<MiB>` and the
+/// first four of each.
+pub(crate) fn spans_over() -> [String; 2] {
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut over = [const { Vec::new() }; 2];
+    for (&(at, len), _) in SPANS.read().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, w)| w.owned) {
+        over[usize::from(map.range(at..at + len).any(|(_, w)| !w.owned))].push((at, len));
+    }
+    over.map(|spans| {
+        let first: Vec<String> = spans.iter().take(4).map(|(at, len)| format!("{at:#x}+{} KiB", len >> 10)).collect();
+        format!("{}/{} {}", spans.len(), spans.iter().map(|s| s.1).sum::<usize>() >> 20, first.join(" "))
+    })
+}
+
+/// mac, diagnostics (`SILICA_METAL_TWO_ADDRESSES`): the title's addresses whose memory the GPU can be given under more than
+/// one, in order and joined: under a span that is a buffer of its own, or physical pages under a wrap made in the place of
+/// several that other title addresses show too. `None` where nothing has changed since the last call.
+pub(crate) fn reached_twice() -> Option<Vec<(u64, u64)>> {
+    const PAGE: usize = 64 << 10;
+    static LAST: Mutex<(u64, usize)> = Mutex::new((0, 0));
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let spans: Vec<(usize, usize)> =
+        SPANS.read().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, w)| w.owned).map(|(&k, _)| k).collect();
+    let now = (WRAP_EPOCH.load(Ordering::Acquire), spans.len());
+    if std::mem::replace(&mut *LAST.lock().unwrap_or_else(|e| e.into_inner()), now) == now {
+        return None;
+    }
+    // The physical pages of a wrap by title address: (address, page).
+    let pages = |start: usize, w: &Wrap| -> Vec<(usize, u64)> {
+        let own = [Under { at: start, len: w.len, handle: w.handle, base_offset: w.base_offset, gpu: w.gpu }];
+        let slices = if w.owned { w.cut.as_ref().map_or(&[][..], |c| &c.under) } else { &own[..] };
+        slices.iter().flat_map(|s| (0..s.len).step_by(PAGE).map(|off| (s.at + off, s.gpu + off as u64))).collect()
+    };
+    let mut shown: crate::quick::Map<u64, u32> = crate::quick::Map::default();
+    for (&start, w) in map.iter() {
+        for (_, page) in pages(start, w) {
+            *shown.entry(page).or_default() += 1;
+        }
+    }
+    let mut twice: crate::quick::Set<u64> = crate::quick::Set::default();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (at, len) in spans {
+        for (&start, w) in map.range(at..at + len) {
+            let pages = pages(start, w);
+            if pages.is_empty() {
+                out.push((start as u64, (start + w.len) as u64));
+            }
+            twice.extend(pages.iter().map(|p| p.1));
+        }
+    }
+    for (&start, w) in map.iter().filter(|(_, w)| w.owned && w.cut.is_some()) {
+        twice.extend(pages(start, w).iter().map(|p| p.1).filter(|page| shown.get(page).is_some_and(|n| *n > 1)));
+    }
+    if !twice.is_empty() {
+        for (&start, w) in map.iter() {
+            out.extend(pages(start, w).iter().filter(|p| twice.contains(&p.1)).map(|p| (p.0 as u64, (p.0 + PAGE) as u64)));
+        }
+    }
+    out.sort_unstable();
+    out.dedup_by(|next, last| {
+        let joins = next.0 <= last.1;
+        if joins {
+            last.1 = last.1.max(next.1);
+        }
+        joins
+    });
+    Some(out)
+}
+
+/// mac, diagnostics (`SILICA_METAL_TWO_ADDRESSES`): the memory of `[from, to)` by where it really is, as (bytes from `from`,
+/// how many, where): the same bytes are at the same place whichever title address shows them and whichever buffer they are
+/// reached through.
+pub(crate) fn real_places(from: u64, to: u64) -> Vec<(u64, u64, u64)> {
+    /// Memory that is no section's is where the title has it, apart from the sections' addresses.
+    const TITLE: u64 = 1 << 62;
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let (lo, hi) = (from as usize, to as usize);
+    let mut out: Vec<(u64, u64, u64)> = Vec::new();
+    let mut put = |at: usize, len: usize, place: u64| match out.last_mut() {
+        Some((off, n, last)) if *off + *n == (at - lo) as u64 && *last + *n == place => *n += len as u64,
+        _ => out.push(((at - lo) as u64, len as u64, place)),
+    };
+    let first = map.range(..=lo).next_back().map_or(lo, |(start, _)| *start);
+    for (&start, w) in map.range(first..hi) {
+        let (at, end) = (start.max(lo), (start + w.len).min(hi));
+        if at >= end {
+            continue;
+        }
+        match &w.cut {
+            None if !w.owned => put(at, end - at, w.gpu + (at - start) as u64),
+            Some(c) if !c.under.is_empty() => c.under.iter().filter_map(|s| s.part(at, end)).for_each(|s| put(s.at, s.len, s.gpu)),
+            _ => put(at, end - at, TITLE + at as u64),
+        }
+    }
+    out
+}
+
+/// What the spans made since the last [`spans_told`] were made for: the address, the bytes asked for (0: a root view, which
+/// names none), and the span.
+static ASKED: Mutex<Vec<(usize, usize, usize, usize)>> = Mutex::new(Vec::new());
+
+fn span_asked(va: usize, len: usize, start: usize, run: usize) {
+    if super::two_addresses::on() {
+        ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((va, len, start, run));
+    }
+}
+
+/// mac, diagnostics (`SILICA_METAL_TWO_ADDRESSES`): each span that is a buffer of its own, once: what it lies over, how
+/// the physical pages under it follow each other, and how many of them other title addresses show too.
+pub(crate) fn spans_told() {
+    static TOLD: Mutex<std::collections::BTreeSet<(usize, usize)>> = Mutex::new(std::collections::BTreeSet::new());
+    const PAGE: usize = 64 << 10;
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    let mut lines = Vec::new();
+    {
+        let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+        let new: Vec<(usize, usize)> = spans.iter().filter(|(k, w)| w.owned && !told.contains(k)).map(|(&k, _)| k).collect();
+        if new.is_empty() {
+            return;
+        }
+        let mut shown: std::collections::HashMap<(Handle, usize), u32> = std::collections::HashMap::new();
+        for w in map.values().filter(|w| !w.owned) {
+            for offset in (w.base_offset..w.base_offset + w.len).step_by(PAGE) {
+                *shown.entry((w.handle, offset)).or_default() += 1;
+            }
+        }
+        for (at, len) in new {
+            told.insert((at, len));
+            let mut wraps = 0;
+            // Runs of physical pages: the buffer, its first page there, the pages, and the step from one to the next.
+            let mut runs: Vec<(Handle, usize, usize, isize)> = Vec::new();
+            let mut elsewhere = 0;
+            for (_, w) in map.range(at..at + len) {
+                wraps += 1;
+                if w.owned {
+                    runs.push((w.handle, 0, w.len / PAGE, 1));
+                    continue;
+                }
+                for offset in (w.base_offset..w.base_offset + w.len).step_by(PAGE) {
+                    elsewhere += usize::from(shown.get(&(w.handle, offset)).is_some_and(|n| *n > 1));
+                    let page = offset / PAGE;
+                    match runs.last_mut() {
+                        Some((h, first, n, step)) if *h == w.handle && *n == 1 && page.abs_diff(*first) == 1 => {
+                            (*n, *step) = (2, page as isize - *first as isize);
+                        }
+                        Some((h, first, n, step)) if *h == w.handle && page as isize == *first as isize + *step * *n as isize => *n += 1,
+                        _ => runs.push((w.handle, page, 1, 1)),
+                    }
+                }
+            }
+            let mut buffers: Vec<Handle> = runs.iter().map(|r| r.0).collect();
+            buffers.sort_unstable();
+            buffers.dedup();
+            let which = |h: Handle| buffers.binary_search(&h).unwrap_or(0);
+            let text: Vec<String> = runs.iter().take(40).map(|(h, first, n, step)| format!("{}:{first}{}{n}", which(*h), if *step < 0 { "-" } else { "+" })).collect();
+            lines.push((at, len, wraps, buffers.len(), runs.len(), elsewhere, text.join(" ")));
+        }
+    }
+    let asked = std::mem::take(&mut *ASKED.lock().unwrap_or_else(|e| e.into_inner()));
+    for (at, len, wraps, buffers, runs, elsewhere, text) in lines {
+        let by = match asked.iter().find(|a| (a.2, a.3) == (at, len)) {
+            Some((va, 0, ..)) => format!("a root view at {va:#x}"),
+            Some((va, n, ..)) => format!("a range {va:#x}+{n:#x}"),
+            None => "not known".to_owned(),
+        };
+        let holder = crate::shadow::buffer_holding(at as u64, 1).map_or("none".to_owned(), |(start, len)| format!("{start:#x}+{len:#x}"));
+        tracing::info!(
+            "metal two addresses: a span {at:#x}+{len:#x} over {wraps} wraps of {buffers} buffers, {runs} runs of pages, {elsewhere} pages shown elsewhere too; made for {by}; the title's buffer at its start: {holder}; runs (buffer:first page and count): {text}"
+        );
+    }
+}
+
 /// mac: the title memory wrapped as buffers of their own, (address, bytes).
 pub(crate) fn own_ranges() -> Vec<(usize, usize)> {
     WRAPS.read().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, w)| w.owned).map(|(&at, w)| (at, w.len)).collect()
@@ -2572,7 +2761,7 @@ mod tests {
             println!("SKIPPED {name}: no Metal bridge");
             return;
         }
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         // SAFETY: three contiguous 64 KiB pages we wrap separately.
         let base = unsafe { VirtualAlloc(std::ptr::null(), 3 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(base, 0);
@@ -2782,6 +2971,11 @@ mod tests {
         assert!((0..4).all(|k| place(k, 1).gpu == whole.gpu + (k * P) as u64 && place(k, 1).gpu != section(k)));
         let bytes: Vec<u8> = (0..4).flat_map(|k| vec![0x10 + k; P]).collect();
         assert_eq!(gpu_reads(base, 4 * P), bytes);
+        assert_eq!(
+            real_places(base as u64, (base + 4 * P) as u64),
+            [(0, 2 * P as u64, section(0)), (2 * P as u64, 2 * P as u64, section(2))],
+            "where the pages really are"
+        );
         slice(1);
         assert_eq!(place(0, 4).wrap_id, whole.wrap_id, "the same page mapped there again changes nothing");
         // The second page goes: the others are views of their section again.
@@ -2810,7 +3004,7 @@ mod tests {
             println!("SKIPPED {name}: requires Rosetta mach_vm_remap");
             return;
         }
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         const PAGE: usize = 64 << 10;
         let heap = crate::alias::MetalPhysicalHeap::new(4 * PAGE).expect("MetalPhysicalHeap");
         // SAFETY: fresh 4-page VA range to remap onto `heap`.

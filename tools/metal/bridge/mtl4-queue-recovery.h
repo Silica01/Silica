@@ -313,6 +313,7 @@ static int mtl4_replace_queue_locked(const char *reason, u64 at_serial, int fata
     mtl4_fence = nf;
     mtl4_rfence = nrf;
     mtl4_rfence_armed = 0;
+    bp_due = 1; bp_open = bp_both = 0; // beside-pixels.h
     mtl4_last_was_render = 0;
     mtl4_need_queue_bar = 1;
     mtl4_last_on_m3 = 0;

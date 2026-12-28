@@ -9,7 +9,9 @@
 //! - An instance goes to the place that held the same bottom level nearest to it. What is left over goes to free
 //!   places. Both count as moved far when the place's last object stood away from it.
 //! - A place without an instance stays in the tree with a mask of 0 where its last one stood.
-//! - The tree is made anew when the places do not suffice, when many moved far, and after [`REFITS`] refits.
+//! - The tree is made anew when the places do not suffice, when many are new at once, after [`REFITS`] refits, and
+//!   (`SILICA_METAL_RT_TOP_FRESH`) as soon as one object in [`WORN`] stands far from where its place stood when the
+//!   tree was made: rays cost a third more by then where the camera drives, and a build runs beside the drawing.
 //!
 //! Only how fast rays go depends on this, never what they hit: every place's record is written for every build.
 
@@ -19,6 +21,8 @@ use std::collections::HashMap;
 const REFITS: u32 = 120;
 /// One in this many instances may have moved far before the tree is made anew.
 const FAR: usize = 16;
+/// One in this many objects may stand far from where the tree was made for ([`NEAR`]).
+const WORN: usize = 50;
 /// An object this near to where its place's last one stood has not moved far, in the title's units (metres).
 const NEAR: f32 = 8.0;
 /// Two positions of one object that stands still differ by less.
@@ -44,6 +48,8 @@ pub(super) struct Item {
 struct Place {
     bottom: u64,
     at: Point,
+    /// Where it stood when the tree was made.
+    home: Point,
 }
 
 /// What a top level's places held at its last build.
@@ -62,6 +68,8 @@ pub(super) struct Plan {
     pub(super) at: Vec<Point>,
     /// The tree of the last build serves.
     pub(super) refit: bool,
+    /// Objects that stand far from where the tree was made for.
+    pub(super) worn: usize,
 }
 
 fn apart(a: Point, b: Point) -> f32 {
@@ -104,29 +112,40 @@ impl Places {
         })
     }
 
-    /// Places for `items` (finite positions). `standing`: the tree of the last build is there to be refitted.
-    pub(super) fn plan(&mut self, items: &[Item], standing: bool) -> Plan {
+    /// Places for `items` (finite positions). `standing`: the tree of the last build is there to be refitted. `fresh`:
+    /// it is made anew once it is worn.
+    pub(super) fn plan(&mut self, items: &[Item], standing: bool, fresh: bool) -> Plan {
         let may = standing && self.refits < REFITS && items.len() <= self.places.len();
-        let kept = if may { self.keep(items) } else { None };
+        let mut worn = 0;
+        let kept = if may { self.keep(items) } else { None }.filter(|taken| {
+            let far = |(i, &p): (&Item, &u32)| apart(self.places[p as usize].home, i.at) > NEAR * NEAR;
+            worn = items.iter().zip(taken).filter(|&pair| far(pair)).count();
+            !fresh || worn * WORN <= items.len()
+        });
+        if kept.is_none() {
+            worn = 0;
+        }
         let refit = kept.is_some();
         let taken = kept.unwrap_or_else(|| self.anew(items));
         let mut instances = vec![FREE; self.places.len()];
         for (item, place) in items.iter().zip(taken) {
             instances[place as usize] = item.index;
-            self.places[place as usize] = Place { bottom: item.bottom, at: item.at };
+            let place = &mut self.places[place as usize];
+            (place.bottom, place.at) = (item.bottom, item.at);
         }
         // A free place names nothing the next build could look for.
         for (place, _) in self.places.iter_mut().zip(&instances).filter(|(_, i)| **i == FREE) {
             place.bottom = 0;
         }
-        Plan { instances, at: self.places.iter().map(|p| p.at).collect(), refit }
+        Plan { instances, at: self.places.iter().map(|p| p.at).collect(), refit, worn }
     }
 
     /// Places in the list's order; the spare ones where instances stand. Returns each instance's place.
     fn anew(&mut self, items: &[Item]) -> Vec<u32> {
         let n = room(items.len());
         let spot = |k: usize| items.get(k * items.len() / n).map_or([0.0; 3], |i| i.at);
-        self.places = (0..n).map(|k| Place { bottom: 0, at: items.get(k).map_or_else(|| spot(k), |i| i.at) }).collect();
+        let place = |at| Place { bottom: 0, at, home: at };
+        self.places = (0..n).map(|k| place(items.get(k).map_or_else(|| spot(k), |i| i.at))).collect();
         self.refits = 0;
         (0..items.len() as u32).collect()
     }
@@ -136,6 +155,7 @@ impl Places {
         let step = self.step(items);
         for p in &mut self.places {
             p.at = std::array::from_fn(|k| p.at[k] + step[k]);
+            p.home = std::array::from_fn(|k| p.home[k] + step[k]);
         }
         let mut taken = vec![FREE; items.len()];
         let mut used = vec![false; self.places.len()];
@@ -276,12 +296,12 @@ mod tests {
     fn what_stands_still_keeps_its_place_in_any_order() {
         let first = town(1000, 60);
         let mut places = Places::default();
-        let a = places.plan(&first, false);
+        let a = places.plan(&first, false, false);
         assert!(!a.refit);
         whole(&a, &first);
         let step = [12.5, -3.25, 0.5];
         let second = later(&first, step);
-        let b = places.plan(&second, true);
+        let b = places.plan(&second, true, false);
         assert!(b.refit);
         whole(&b, &second);
         for (was, now) in a.at.iter().zip(&b.at) {
@@ -293,14 +313,14 @@ mod tests {
     fn some_that_come_go_and_drive_are_refitted_and_many_are_not() {
         let first = town(1000, 60);
         let mut places = Places::default();
-        places.plan(&first, false);
+        places.plan(&first, false, false);
         let mut second = first.clone();
         second.truncate(980);
         for i in second.iter_mut().step_by(30) {
             i.at[0] += 1.5;
         }
         second.push(Item { index: 5000, bottom: 9999, at: [1.0, 2.0, 3.0] });
-        let b = places.plan(&second, true);
+        let b = places.plan(&second, true, false);
         assert!(b.refit);
         whole(&b, &second);
         // Somewhere else, with other objects: a new tree.
@@ -308,7 +328,7 @@ mod tests {
         for i in &mut other {
             i.bottom += 100_000;
         }
-        let c = places.plan(&other, true);
+        let c = places.plan(&other, true, false);
         assert!(!c.refit);
         whole(&c, &other);
     }
@@ -317,35 +337,71 @@ mod tests {
     fn a_tree_that_does_not_stand_or_is_too_small_is_built() {
         let first = town(100, 10);
         let mut places = Places::default();
-        places.plan(&first, false);
-        assert!(!places.plan(&first, false).refit, "no tree stands");
-        assert!(places.plan(&first, true).refit);
+        places.plan(&first, false, false);
+        assert!(!places.plan(&first, false, false).refit, "no tree stands");
+        assert!(places.plan(&first, true, false).refit);
         let more = town(places.len() + 1, 10);
-        let b = places.plan(&more, true);
+        let b = places.plan(&more, true, false);
         assert!(!b.refit);
         whole(&b, &more);
         // And in time in any case.
-        assert!((0..=REFITS).any(|_| !places.plan(&more, true).refit));
+        assert!((0..=REFITS).any(|_| !places.plan(&more, true, false).refit));
+    }
+
+    #[test]
+    fn a_worn_tree_is_made_anew_and_one_that_only_moved_past_the_camera_is_not() {
+        // The camera drives on; each step three objects behind it go and three of other shapes come ahead.
+        let drive = |fresh: bool| {
+            let mut items = town(1000, 60);
+            let mut places = Places::default();
+            places.plan(&items, false, fresh);
+            (1..60u32)
+                .map(|n| {
+                    items = later(&items, [0.4, 0.0, 0.0]);
+                    items.sort_unstable_by(|a, b| a.at[0].total_cmp(&b.at[0]));
+                    items.drain(..3);
+                    items.extend((0..3).map(|k| Item { index: 0, bottom: 7000 + u64::from(n * 3 + k), at: [900.0, 100.0 * k as f32, 0.0] }));
+                    items.iter_mut().enumerate().for_each(|(k, i)| i.index = k as u32);
+                    let plan = places.plan(&items, true, fresh);
+                    whole(&plan, &items);
+                    (plan.refit, plan.worn)
+                })
+                .collect::<Vec<_>>()
+        };
+        let (kept, fresh) = (drive(false), drive(true));
+        assert!(kept.iter().all(|p| p.0), "few a build are never told by the build alone");
+        assert!(kept.last().unwrap().1 > 100, "{kept:?}");
+        assert!(fresh.iter().all(|p| p.1 <= 1000 / WORN));
+        assert!((3..15).contains(&fresh.iter().filter(|p| !p.0).count()), "{fresh:?}");
+        // Nothing comes or goes: the tree lasts.
+        let mut items = town(1000, 60);
+        let mut places = Places::default();
+        places.plan(&items, false, true);
+        for _ in 0..60 {
+            items = later(&items, [0.4, 0.0, 0.0]);
+            let plan = places.plan(&items, true, true);
+            assert_eq!((plan.refit, plan.worn), (true, 0));
+        }
     }
 
     #[test]
     fn none_and_one_have_places() {
         let mut places = Places::default();
-        whole(&places.plan(&[], false), &[]);
-        whole(&places.plan(&[], true), &[]);
+        whole(&places.plan(&[], false, false), &[]);
+        whole(&places.plan(&[], true, false), &[]);
         let one = town(1, 1);
-        whole(&places.plan(&one, true), &one);
+        whole(&places.plan(&one, true, false), &one);
     }
 
     #[test]
     fn a_big_town_is_quick() {
         let first = town(5000, 300);
         let mut places = Places::default();
-        places.plan(&first, false);
+        places.plan(&first, false, false);
         let second = later(&first, [0.6, 0.0, 0.0]);
         let from = std::time::Instant::now();
         for _ in 0..20 {
-            assert!(places.plan(&second, true).refit);
+            assert!(places.plan(&second, true, false).refit);
         }
         eprintln!("a plan of 5000: {:.3} ms", from.elapsed().as_secs_f64() * 50.0);
     }

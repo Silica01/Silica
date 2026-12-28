@@ -1,0 +1,35 @@
+[package]
+name = "silica-arm64-run"
+description = "The launcher of apps/silica-mac as ARM64 (docs/without-wine.md): a library the signed loader opens, which holds the title's x86-64 code through silica-cross. Built from the copy tools/macos/native-src.sh arm64-title makes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+silica-cross = { path = "../cross" }
+silica-os = { path = "../../crates/silica-os" }
+silica-pe = { path = "../../crates/silica-pe" }
+silica-loader = { path = "../../crates/silica-loader" }
+silica-game = { path = "../../crates/silica-game" }
+silica-hle = { path = "../../crates/silica-hle" }
+silica-gpu = { path = "../../crates/silica-gpu" }
+silica-core = { path = "../../crates/silica-core" }
+silica-shader = { path = "../../crates/silica-shader" }
+anyhow = "1"
+blake3 = "1"
+memchr = "2"
+# Rust's heap, as in apps/silica (the allocator under Wine); see src/heap.rs.
+mimalloc = { version = "0.1.52", default-features = false }
+tracing = "0.1"
+walkdir = "2"
+
+[build-dependencies]
+silica-arm64-convert = { path = "../convert" }
+
+[features]
+# Named by the hooks shared with apps/silica.
+diagnostics = []

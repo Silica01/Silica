@@ -7,6 +7,7 @@
 //! zero-copy via `MTLResidencySet` / shared `MTLHeap`s, and command lists
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
+mod spare_trial;
 pub(crate) mod bridge;
 pub(crate) mod format;
 pub(crate) mod governor;
@@ -23,9 +24,11 @@ pub(crate) mod rt;
 pub(crate) mod stream;
 mod texcompress;
 pub(crate) mod texture;
+pub(crate) mod two_addresses;
 mod upload_pool;
 // `SILICA_WIRE_OVERLAY`: overhead wires drawn again at output resolution after the upscale.
 pub(crate) mod wire_overlay;
+pub(crate) mod work_order;
 #[cfg(test)]
 mod tests;
 
@@ -722,6 +725,16 @@ const TRIES: u32 = 20;
 /// Every title frame's time (present to present), for the frame line.
 static FRAME_NS: AtomicU64 = AtomicU64::new(0);
 static HAS_LAYER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// mac: the native launcher's window (no Wine), which the bridge's macdrv
+/// functions answer for; presenting takes it instead of looking for the
+/// title's window, which there is none of.
+static NATIVE_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// mac: see [`NATIVE_WINDOW`].
+#[cfg(target_os = "macos")]
+pub fn set_native_window(hwnd: usize) {
+    NATIVE_WINDOW.store(hwnd, Ordering::Release);
+}
 
 impl Metal {
     /// mac: gives the bridge the layer's own panels that changed
@@ -882,12 +895,14 @@ impl Metal {
             crate::watch::holds::init();
             crate::watch::quiet::init();
             let guards = crate::watch::holds::take_frame();
+            let gpu = status().gpu_ns.load(Ordering::Relaxed);
+            p.gpu_all += if gpu >= p.gpu_seen { gpu - p.gpu_seen } else { gpu };
+            p.gpu_seen = gpu;
+            rt::fresh_frame(p.gpu_all);
+            spare_trial::frame(now, p.gpu_all);
             if limit != 0 {
                 let made = crate::pipeline::metal::made();
                 let wraps = memory::counts().1;
-                let gpu = status().gpu_ns.load(Ordering::Relaxed);
-                p.gpu_all += if gpu >= p.gpu_seen { gpu - p.gpu_seen } else { gpu };
-                p.gpu_seen = gpu;
                 let clocks = [
                     crate::watch::guard_waited_us() * 1000,
                     SUBMIT_ALL_NS.load(Ordering::Relaxed),
@@ -1084,6 +1099,11 @@ impl Metal {
             if let Some([buffers, bytes, left, read_only, ns]) = one_address::changed() {
                 tracing::info!(frame, buffers, mib = bytes >> 20, left, read_only, ms = ns / 1_000_000, "metal one address (SILICA_METAL_ONE_ADDRESS): the title's buffers given one of their own, their size, those left over several wraps, those the GPU does not write left so, and the time it took in all");
             }
+            if two_addresses::on() {
+                let [over_buffers, over_sections] = memory::spans_over();
+                memory::spans_told();
+                tracing::info!(frame, over_buffers, over_sections, "metal title memory wrapped a second time (count/MiB, the first four), over buffers of their own and over slices of sections");
+            }
             if hitch_ms() != 0 {
                 // Each wrap that is a buffer of its own is an allocation the
                 // residency set must take in before the next submission runs.
@@ -1132,7 +1152,9 @@ impl Metal {
             return false;
         }
         let (width, height) = size.unwrap_or((1280, 720));
-        let hwnd = match crate::host::title_window() {
+        let native = NATIVE_WINDOW.load(Ordering::Acquire);
+        let title = if native != 0 { Some(windows::Win32::Foundation::HWND(native as *mut std::ffi::c_void)) } else { crate::host::title_window() };
+        let hwnd = match title {
             Some(hwnd) => hwnd,
             None => match crate::host::window(width, height) {
                 Ok(hwnd) => hwnd,

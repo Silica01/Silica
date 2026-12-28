@@ -24,9 +24,15 @@ mod streamed;
 #[cfg(windows)]
 mod subrender;
 #[cfg(windows)]
+mod title_setup;
+#[cfg(windows)]
 mod translate;
 #[cfg(windows)]
+mod warm;
+#[cfg(windows)]
 mod wc_heap;
+
+pub(crate) use shader::default_paths;
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -225,7 +231,7 @@ fn main() -> Result<()> {
         } => {
             #[cfg(windows)]
             {
-                translate::warm(paths, jobs.map(NonZeroUsize::get), pipelines)
+                warm::warm(paths, jobs.map(NonZeroUsize::get), pipelines)
             }
             #[cfg(not(windows))]
             {
@@ -350,20 +356,6 @@ fn check_policy(cfg: &silica_core::Config) -> Result<()> {
         "{violations} configured path(s) violate the asset policy"
     );
     Ok(())
-}
-
-/// Paths given on the command line, or the configured game + test titles.
-pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    if !paths.is_empty() {
-        return Ok(paths);
-    }
-    let cfg = silica_core::Config::load()?;
-    let all: Vec<PathBuf> = cfg.game_dir.into_iter().chain(cfg.test_titles).collect();
-    anyhow::ensure!(
-        !all.is_empty(),
-        "no paths given and none configured (see silica.example.toml)"
-    );
-    Ok(all)
 }
 
 #[cfg(test)]

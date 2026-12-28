@@ -156,32 +156,8 @@ fi
 # Ask Cargo where it built the executable, including any configured target directory.
 metadata=$(cargo metadata --format-version 1 --no-deps)
 target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
-# SILICA_SET=<name> reads the switches in tools/macos/sets/<name>.txt (one
-# NAME=value a line, # comments), as a named set testers can compare runs by.
-# A variable already set in the environment wins over the set.
-if [ -n "${SILICA_SET:-}" ]; then
-    case "$SILICA_SET" in
-        *[!A-Za-z0-9_-]*) echo "SILICA_SET names a file in tools/macos/sets: $SILICA_SET" >&2; exit 1 ;;
-    esac
-    applied=
-    set_file="$ROOT/tools/macos/sets/$SILICA_SET.txt"
-    [ -f "$set_file" ] || { echo "no switch set $SILICA_SET: the sets are $(ls "$ROOT/tools/macos/sets" | sed 's/\.txt$//' | tr '\n' ' ')" >&2; exit 1; }
-    while IFS= read -r line || [ -n "$line" ]; do
-        case "$line" in
-            ''|'#'*) continue ;;
-        esac
-        name=${line%%=*}
-        case "$name" in
-            SILICA_*|WINE*) ;;
-            *) echo "$set_file: not a SILICA_ or WINE variable: $line" >&2; exit 1 ;;
-        esac
-        if ! printenv "$name" > /dev/null; then
-            export "$name=${line#*=}"
-        fi
-        applied="${applied:+$applied }$name=$(printenv "$name")"
-    done < "$set_file"
-    echo "switch set $SILICA_SET: $applied" >&2
-fi
+# SILICA_SET=<name>: a named set of switches.
+. "$ROOT/tools/macos/switch-set.sh"
 if [ "$WINE_IS_ARM64" = 1 ]; then
     if [ -z "${WINEPREFIX:-}" ]; then
         _translator="${SILICA_ARM64_TRANSLATOR:-auto}"
@@ -222,6 +198,11 @@ export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${W
 # while metal-bridge.sh converts Z:\... back to POSIX automatically.
 case "${SILICA_CACHE_DIR:-}" in
     /*) export SILICA_CACHE_DIR="Z:$(printf '%s' "$SILICA_CACHE_DIR" | tr '/' '\\')" ;;
+esac
+# The saves are the same with Wine and without, unless silica.toml names a folder.
+grep -qs '^ *data_dir' silica.toml || . "$ROOT/tools/macos/saves.sh"
+case "${SILICA_DATA_DIR:-}" in
+    /*) export SILICA_DATA_DIR="Z:$(printf '%s' "$SILICA_DATA_DIR" | tr '/' '\\')" ;;
 esac
 # Rosetta tells the game about AVX and AVX2, which it may check for (not under native ARM64 Wine: no Rosetta).
 if [ "$WINE_IS_ARM64" = 0 ]; then

@@ -211,12 +211,9 @@ impl std::fmt::Display for Refused {
 /// valid for as long as the image runs.
 #[cfg(windows)]
 pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> Result<usize, Refused> {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc,
-        VirtualProtect,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use silica_os::win::FlushInstructionCache;
+    use silica_os::win::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+    use silica_os::win::GetCurrentProcess;
     // Every window first: nothing is written unless all are as expected.
     for site in sites {
         if site.window.checked_add(site.bytes.len()).is_none_or(|end| end > size)
@@ -367,7 +364,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_hooked_site_stores_and_marks_its_slot() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        use silica_os::win::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
         // mov to, from (64 bits)
         let mov = |to: u8, from: u8| [0x48 | (from >> 3) << 2 | (to >> 3), 0x89, 0xc0 | (from & 7) << 3 | (to & 7)];
         for site in &SITES {
@@ -454,7 +451,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn other_bytes_leave_every_store_alone() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        use silica_os::win::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
         // SAFETY: fresh memory of our own.
         unsafe {
             let place = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;

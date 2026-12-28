@@ -149,7 +149,7 @@ fn end_process() {
     // SAFETY: ends this process, which is exiting anyway.
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(
-            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            silica_os::win::GetCurrentProcess(),
             1,
         )
     };
@@ -236,10 +236,17 @@ pub fn disable_thread_calls(base: usize) -> Option<bool> {
 /// `.CRT$XLZ`; `XLAV` sorts ahead of the usual `XLB`, so ours runs before
 /// any other callback linked into the exe.
 #[used]
-#[unsafe(link_section = ".CRT$XLAV")]
-static ON_THREAD: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = on_thread;
+#[cfg_attr(target_os = "windows", unsafe(link_section = ".CRT$XLAV"))]
+static ON_THREAD: unsafe extern "system" /* ours */ fn(*mut c_void, u32, *mut c_void) = on_thread;
 
-unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void) {
+/// mac: the callback Windows runs from `.CRT$XLAV`, for the native launcher
+/// to run as its threads start and end (macOS runs no TLS callbacks).
+#[cfg(not(target_os = "windows"))]
+pub fn thread_callback() -> unsafe extern "system" /* ours */ fn(*mut c_void, u32, *mut c_void) {
+    ON_THREAD
+}
+
+unsafe extern "system" /* ours */ fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void) {
     if reason != DLL_THREAD_ATTACH && reason != DLL_THREAD_DETACH {
         return;
     }
@@ -299,7 +306,10 @@ unsafe extern "C" {
 
 impl OwnTls {
     fn save() -> OwnTls {
+        #[cfg(not(target_arch = "aarch64"))]
         let array: *const *mut u8;
+        #[cfg(target_arch = "aarch64")]
+        let array = crate::tls_array() as *const *mut u8;
         // SAFETY: reads TEB.ThreadLocalStoragePointer; the directory is our
         // image's, and Windows set up its block on this thread before
         // calling TLS callbacks.

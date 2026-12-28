@@ -27,9 +27,34 @@ static int pc_on(void)
     });
     return pc_file != NULL;
 }
+// SILICA_METAL_WORK_ORDER (the recording side, metal/work_order.rs): bits 40-63 of a command's header number it, bits
+// 36-37 say how it is timed, in place of the clock. A line then ends in i<first number>-<last number in it>.
+static __thread int pc_asked;
+static int pc_numbered(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SILICA_METAL_WORK_ORDER"); on = e && *e; }
+    return on;
+}
+static void pc_look(const u64 *w, u64 words)
+{
+    if (!pc_numbered()) return;
+    pc_asked = 0;
+    for (u64 i = 0; i < words; i += w[i] >> 16 & 0xffff) {
+        if (w[i] >> 40) { pc_asked = (int)(w[i] >> 36 & 3); return; }
+        if (!(w[i] >> 16 & 0xffff)) return;
+    }
+}
+static inline void pc_number(struct gt_rec *r, u64 n)
+{
+    if (!r || !n) return;
+    if (!r->id0) r->id0 = (uint32_t)n;
+    r->id1 = (uint32_t)n;
+}
 // How this moment is timed: 0 not at all.
 static int pc_how(void)
 {
+    if (pc_numbered()) return pc_asked;
     static u64 every;
     if (!every) { const char *e = getenv("SILICA_METAL_PIECES_EVERY"); every = e && atoi(e) >= 200 ? (u64)atoi(e) : 5000; }
     const u64 ms = now_ns() / 1000000ull;
@@ -82,6 +107,7 @@ static void pc_write(const uint64_t *t, const struct gt_rec *rec, int n)
                     r->calls, r->w, r->h, r->tx, r->ty, r->tz, r->nrp);
         for (uint32_t k = 0; k < r->nrp && k < 8; k++) fprintf(pc_file, " %llx", r->rp[k]);
         if (r->head & 2 && pc_geometry) fprintf(pc_file, " v%llu", (u64)pc_geometry[i]);
+        if (r->id0) fprintf(pc_file, " i%u-%u", r->id0, r->id1);
         fputc('\n', pc_file);
     }
     static u64 flushed;

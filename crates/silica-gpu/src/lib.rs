@@ -16,6 +16,9 @@
 //! libraries recording into title lists. Planned:
 //! `present` (swap chain).
 
+// mac: build.rs sets `windows` for the x86_64 macOS build.
+#![allow(explicit_builtin_cfgs_in_flags)]
+
 // mac: `SILICA_AB`, one switch flipped while the game runs; plain std,
 // so its tests run everywhere.
 mod ab;
@@ -144,6 +147,8 @@ pub mod overlay;
 pub fn watch_hitches(dump: fn()) {
     metal::watch_hitches(dump);
 }
+#[cfg(target_os = "macos")]
+pub use metal::set_native_window;
 pub mod object;
 pub mod pipeline;
 /// Screen effects left out at the switches' request (the screen-effect rows).
@@ -195,6 +200,7 @@ pub mod streamed;
 /// (`SILICA_PAGER_ARENA`).
 #[cfg(windows)]
 pub mod pager;
+mod root_native;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
@@ -555,3 +561,7 @@ mod read_file_tests {
         assert!(super::read_file(&dir.path().join("missing")).is_err());
     }
 }
+
+/// mac: `std::os::windows`'s file items (silica-os has them for macOS).
+#[cfg(windows)]
+pub(crate) use silica_os::os_win;

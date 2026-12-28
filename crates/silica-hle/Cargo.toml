@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+silica-os.workspace = true
 silica-gpu.workspace = true
 silica-game.workspace = true
 silica-loader.workspace = true
@@ -18,7 +19,8 @@ silica-deflate.workspace = true
 silica-opus.workspace = true
 tracing.workspace = true
 
-[target.'cfg(windows)'.dependencies]
+# mac: also the x86_64 macOS build, which build.rs builds as the Windows one.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 windows-sys = { workspace = true, features = [
     # DualSense port: PlayStation pads read from HID (`gameinput::playstation`).
     "Win32_Devices_DeviceAndDriverInstallation",
@@ -43,16 +45,8 @@ windows-sys = { workspace = true, features = [
 ] }
 # The host's D3D12 objects handed to a host library (`modules::fidelityfx`);
 # diagnostics: recording our own audio (`modules::audio::capture`).
-windows = { workspace = true, features = [
-    "Win32_Graphics_Direct3D12",
-    "Win32_Graphics_Dxgi_Common",
-    "Win32_Media_Audio",
-    "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_System_Threading",
-    "Win32_System_Variant",
-    "Win32_UI_Shell_PropertiesSystem",
-] }
+# The windows crate on Windows, its items generated on macOS (silica-d3d).
+windows = { package = "silica-d3d", path = "../silica-d3d" }
 # `#[implement]` names it.
 windows-core.workspace = true
 # Opus decoding for the console's audio decoder (`modules::apu`).

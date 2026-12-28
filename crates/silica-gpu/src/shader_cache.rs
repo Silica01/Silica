@@ -73,7 +73,7 @@ fn build() -> &'static [u8; 32] {
 /// (made here if it is not yet: the cache belongs to the GPU it was filled
 /// on, as the pipeline library does); none without one.
 fn host_wave32() -> bool {
-    #[cfg(windows)]
+    #[cfg(all(windows, not(target_os = "macos")))]
     {
         crate::metal::on() || crate::host::host().is_some_and(crate::host::Host::wave32)
     }
@@ -318,7 +318,7 @@ pub(crate) fn halves_local_here() -> bool {
 }
 
 /// Whether this runs under Wine (on a Mac: D3DMetal's D3D12).
-#[cfg(windows)]
+#[cfg(all(windows, not(target_os = "macos")))]
 pub(crate) fn under_wine() -> bool {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     // SAFETY: ntdll is always loaded; both names end with a NUL.
@@ -947,6 +947,14 @@ pub(crate) fn host_shader_with(
     options.min_gather_samples = conservative_hiz(container);
     if options.min_gather_samples {
         tracing::info!("depth pyramid build: taps read as minimum gathers");
+    }
+    // The halves of one listed program apart, for measuring (mac): nothing that keeps them in step.
+    if options.halves_local && crate::mac_switches::halves_local_for(container) {
+        options.halves_exchange = false;
+        options.halves_walk = false;
+        options.halves_whole_wave = false;
+        options.halves_group_skip = false;
+        options.halves_fast_first = false;
     }
     // The whole-wave switch's LDS part, if a list leaves this program out.
     options.halves_whole_wave_no_lds =

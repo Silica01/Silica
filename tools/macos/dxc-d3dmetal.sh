@@ -3,12 +3,13 @@
 # that D3DMetal ships, for SILICA_HELPER_DXC (see docs/macos.md):
 #   tools/macos/dxc-d3dmetal.sh OUTPUT
 # The source is kept here because the repository's asset policy allows shell
-# scripts but not C++ files. The library is x86_64 only, so this builds for
-# x86_64 and the helper runs under Rosetta.
+# scripts but not C++ files. It is built for x86_64, as the library of older
+# toolkits is, and runs under Rosetta; SILICA_DXC_ARCH=arm64 is for the library
+# of Game Porting Toolkit 4.0, which holds both (tools/macos/nowine.sh).
 set -e
 out="$1"
 [ -n "$out" ] || { echo "usage: $0 OUTPUT" >&2; exit 2; }
-/usr/bin/clang++ -arch x86_64 -std=c++17 -O2 -x c++ -o "$out" - <<'CPP'
+/usr/bin/clang++ -arch "${SILICA_DXC_ARCH:-x86_64}" -std=c++17 -O2 -x c++ -o "$out" - <<'CPP'
 // A minimal DXC front end over the libdxcompiler.dylib that D3DMetal ships,
 // for `SILICA_HELPER_DXC`: `dxc-d3dmetal -T PROFILE -E ENTRY -Fo OUTPUT
 // INPUT [FLAGS]`, the form crates/silica-gpu/build.rs uses. The library is

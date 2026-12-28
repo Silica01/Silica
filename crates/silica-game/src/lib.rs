@@ -3,6 +3,9 @@
 //! offsets or byte-pattern signatures). What may and may not be stored here
 //! is defined in docs/asset-policy.md.
 
+// mac: the crate's build.rs sets `windows` for the x86_64 macOS build.
+#![allow(explicit_builtin_cfgs_in_flags)]
+
 pub mod cityhash;
 pub mod hooks;
 // The title functions of mip streaming that name memory (`SILICA_MIPS_ON_CARD`).

@@ -212,7 +212,7 @@ pub(crate) fn is_never_allocated(missed: Missed) -> bool {
 /// Whether `[at, at + span)` is free memory in the host's memory map, all
 /// of it.
 fn free_span(at: u64, span: u64) -> bool {
-    use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use silica_os::win::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
@@ -438,7 +438,7 @@ fn describe_once(missed: Missed) {
 /// The host's memory map at `at`: (state, type, protection, allocation
 /// base, region base, region size), as hex text.
 fn query(at: u64) -> String {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use silica_os::win::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
@@ -454,7 +454,7 @@ fn query(at: u64) -> String {
 
 /// The first address in `[start, end)` that is reserved or committed.
 fn first_allocated(start: u64, end: u64) -> Option<u64> {
-    use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use silica_os::win::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut p = start;
     while p < end {
         // SAFETY: plain data filled in by the query.
@@ -491,9 +491,7 @@ pub(crate) fn take_over() -> (u64, u64) {
 /// The first committed, readable address in `[start, end)`, by the
 /// host's memory map.
 fn first_committed(start: u64, end: u64) -> Option<u64> {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
-    };
+    use silica_os::win::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
     let mut p = start;
     while p < end {
         // SAFETY: plain data filled in by the query.

@@ -1,9 +1,9 @@
 //! Translate the known console cache-line clearing loops before the title starts.
 //! A CLZERO clears the 64-byte line containing RAX, even if RAX is unaligned.
 use silica_pe::{ImageInfo, layout::section_flags::MEM_EXECUTE};
-use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-use windows_sys::Win32::System::Memory::{MEM_RELEASE, PAGE_EXECUTE_READ, VirtualFree, VirtualProtect};
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use silica_os::win::FlushInstructionCache;
+use silica_os::win::{MEM_RELEASE, PAGE_EXECUTE_READ, VirtualFree, VirtualProtect};
+use silica_os::win::GetCurrentProcess;
 
 const LOOP_BYTES: usize = 12;
 const CODE_PER_LOOP: usize = 8192;
@@ -87,7 +87,7 @@ unsafe fn install(base: usize, image_size: usize, sites: &[u32]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    use silica_os::win::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
 
     #[test]
     fn only_complete_console_clear_loops_are_translated() {

@@ -554,7 +554,7 @@ pub unsafe fn matches(base: usize, size: usize, site: &Site) -> Patched {
 ///
 /// # Safety
 /// The image stays mapped and no thread runs its code yet.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patched {
     // SAFETY: the caller's promise.
     unsafe { write_together(base, size, &[(site, code)]) }
@@ -566,11 +566,11 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 ///
 /// # Safety
 /// The image stays mapped and no thread runs its code yet.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub unsafe fn write_together(base: usize, size: usize, parts: &[(&Site, &[u8])]) -> Patched {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use silica_os::win::FlushInstructionCache;
+    use silica_os::win::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use silica_os::win::GetCurrentProcess;
     for (site, code) in parts {
         if code.len() > site.bytes.len() {
             return Patched::Failed("replacement longer than the bytes compared");
@@ -612,7 +612,7 @@ pub unsafe fn write_together(base: usize, size: usize, parts: &[(&Site, &[u8])])
 }
 
 /// Sites written together, each with its replacement.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 type Group = Vec<(&'static Site, Vec<u8>)>;
 
 /// Applies what the switches ask for; a line each in the log and on
@@ -621,7 +621,7 @@ type Group = Vec<(&'static Site, Vec<u8>)>;
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub unsafe fn apply_asked(base: usize, size: usize) {
     // Sites that only make sense together go in one group, written all or
     // none: a smaller output with the pool check left in stops the title,
@@ -922,9 +922,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_site_is_written_only_over_its_bytes() {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, VirtualAlloc, VirtualFree,
-        };
+        use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, VirtualAlloc, VirtualFree};
         // SAFETY: fresh memory of our own, read-only to code as the image's is.
         unsafe {
             let place =
@@ -937,7 +935,7 @@ mod tests {
             };
             std::ptr::copy_nonoverlapping(site.bytes.as_ptr(), place.add(0x100), site.bytes.len());
             let mut old = 0;
-            windows_sys::Win32::System::Memory::VirtualProtect(
+            silica_os::win::VirtualProtect(
                 place.cast(),
                 0x1000,
                 PAGE_EXECUTE_READ,
@@ -982,7 +980,7 @@ mod tests {
                 bytes: POOL_CHECK.bytes,
             };
             let mut old = 0;
-            windows_sys::Win32::System::Memory::VirtualProtect(
+            silica_os::win::VirtualProtect(
                 place.cast(),
                 0x1000,
                 0x40,
@@ -994,7 +992,7 @@ mod tests {
                 first.bytes.len(),
             );
             std::ptr::write_bytes(place.add(0x300), 0x90, second.bytes.len());
-            windows_sys::Win32::System::Memory::VirtualProtect(
+            silica_os::win::VirtualProtect(
                 place.cast(),
                 0x1000,
                 PAGE_EXECUTE_READ,
@@ -1015,7 +1013,7 @@ mod tests {
                 first.bytes
             );
             // With both as expected, both are written.
-            windows_sys::Win32::System::Memory::VirtualProtect(
+            silica_os::win::VirtualProtect(
                 place.cast(),
                 0x1000,
                 0x40,
@@ -1026,7 +1024,7 @@ mod tests {
                 place.add(0x300),
                 second.bytes.len(),
             );
-            windows_sys::Win32::System::Memory::VirtualProtect(
+            silica_os::win::VirtualProtect(
                 place.cast(),
                 0x1000,
                 PAGE_EXECUTE_READ,
@@ -1061,7 +1059,7 @@ mod tests {
                 what: "test",
                 bytes: OWN_SCALE_MAX.bytes,
             };
-            windows_sys::Win32::System::Memory::VirtualProtect(
+            silica_os::win::VirtualProtect(
                 place.cast(),
                 0x1000,
                 0x40,
@@ -1077,7 +1075,7 @@ mod tests {
                 place.add(max_at.at),
                 OWN_SCALE_MAX.bytes.len(),
             );
-            windows_sys::Win32::System::Memory::VirtualProtect(
+            silica_os::win::VirtualProtect(
                 place.cast(),
                 0x1000,
                 PAGE_EXECUTE_READ,
@@ -1107,16 +1105,13 @@ mod tests {
     /// Windows refuses to make the second site writable (a read-only view
     /// of a section): `write_together` reports it, and both sites keep
     /// their bytes and protection. This makes the refusal
-    /// happen under Wine.
-    #[cfg(windows)]
+    /// happen under Wine. Not natively: silica-os maps every view writable.
+    #[cfg(all(windows, not(target_os = "macos")))]
     #[test]
     fn a_refused_site_leaves_the_group_as_it_was() {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE,
-            MEM_RESERVE, MEMORY_BASIC_INFORMATION, MapViewOfFile, PAGE_READONLY, PAGE_READWRITE,
-            UnmapViewOfFile, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
-        };
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+        use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery};
         let protection = |at: usize| {
             // SAFETY: plain data.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };

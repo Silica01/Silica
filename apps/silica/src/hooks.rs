@@ -365,7 +365,7 @@ fn pop_density_hook_addrs() -> [usize; 5] {
     const PAGE_READWRITE: u32 = 0x04;
     const PAGE_EXECUTE_READ: u32 = 0x20;
     #[link(name = "kernel32")]
-    unsafe extern "system" {
+    unsafe extern "system" /* host */ {
         fn VirtualAlloc(addr: *const core::ffi::c_void, size: usize, ty: u32, prot: u32) -> *mut core::ffi::c_void;
         fn VirtualProtect(addr: *const core::ffi::c_void, size: usize, prot: u32, old: *mut u32) -> i32;
     }

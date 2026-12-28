@@ -68,9 +68,9 @@ fn scaled(k: u32) -> [u8; 30] {
 /// Before any title thread runs. Says why if it does not.
 #[cfg(windows)]
 pub fn patch(base: u64, k: u32) -> Result<(), &'static str> {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use silica_os::win::FlushInstructionCache;
+    use silica_os::win::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use silica_os::win::GetCurrentProcess;
     let site = (base + u64::from(SITE)) as *mut u8;
     // SAFETY: the image is mapped and the site is inside its code.
     if unsafe { std::slice::from_raw_parts(site, SITE_BYTES.len()) } != SITE_BYTES {

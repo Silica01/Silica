@@ -15,7 +15,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
-use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCache};
+use silica_os::x64::CONTEXT;
+use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect, VirtualQuery,
 };

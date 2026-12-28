@@ -195,10 +195,10 @@ type Unknown = *mut c_void;
 #[repr(C)]
 struct Methods {
     query_interface:
-        extern "system" fn(*mut Resolver, *const [u8; 16], *mut *mut c_void) -> HRESULT,
-    add_ref: extern "system" fn(*mut Resolver) -> u32,
-    release: extern "system" fn(*mut Resolver) -> u32,
-    create_from_url: extern "system" fn(
+        extern "system" /* ours */ fn(*mut Resolver, *const [u8; 16], *mut *mut c_void) -> HRESULT,
+    add_ref: extern "system" /* ours */ fn(*mut Resolver) -> u32,
+    release: extern "system" /* ours */ fn(*mut Resolver) -> u32,
+    create_from_url: extern "system" /* ours */ fn(
         *mut Resolver,
         *const u16,
         u32,
@@ -206,7 +206,7 @@ struct Methods {
         *mut u32,
         *mut Unknown,
     ) -> HRESULT,
-    create_from_stream: extern "system" fn(
+    create_from_stream: extern "system" /* ours */ fn(
         *mut Resolver,
         Unknown,
         *const u16,
@@ -215,7 +215,7 @@ struct Methods {
         *mut u32,
         *mut Unknown,
     ) -> HRESULT,
-    begin_from_url: extern "system" fn(
+    begin_from_url: extern "system" /* ours */ fn(
         *mut Resolver,
         *const u16,
         u32,
@@ -224,8 +224,8 @@ struct Methods {
         Unknown,
         Unknown,
     ) -> HRESULT,
-    end_from_url: extern "system" fn(*mut Resolver, Unknown, *mut u32, *mut Unknown) -> HRESULT,
-    begin_from_stream: extern "system" fn(
+    end_from_url: extern "system" /* ours */ fn(*mut Resolver, Unknown, *mut u32, *mut Unknown) -> HRESULT,
+    begin_from_stream: extern "system" /* ours */ fn(
         *mut Resolver,
         Unknown,
         *const u16,
@@ -235,8 +235,8 @@ struct Methods {
         Unknown,
         Unknown,
     ) -> HRESULT,
-    end_from_stream: extern "system" fn(*mut Resolver, Unknown, *mut u32, *mut Unknown) -> HRESULT,
-    cancel: extern "system" fn(*mut Resolver, Unknown) -> HRESULT,
+    end_from_stream: extern "system" /* ours */ fn(*mut Resolver, Unknown, *mut u32, *mut Unknown) -> HRESULT,
+    cancel: extern "system" /* ours */ fn(*mut Resolver, Unknown) -> HRESULT,
 }
 
 static METHODS: Methods = Methods {

@@ -544,7 +544,7 @@ const LIGHTBAR_DEFAULT: [u8; 3] = [0, 0, 0x40];
 #[cfg(windows)]
 pub(super) fn install_hook() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    use silica_os::win::{PAGE_READWRITE, VirtualProtect};
 
     static INSTALLED: AtomicBool = AtomicBool::new(false);
     if INSTALLED.swap(true, Ordering::AcqRel) {

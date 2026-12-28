@@ -25,7 +25,7 @@ use silica_gpu::pipeline::{self, Prebuild};
 use silica_shader::{Container, FourCC, HwStage, native_programs};
 
 use crate::shader::{MAX_FILE, Source, sources};
-use crate::translate::lock;
+use crate::warm::lock;
 
 /// Where a native program's container is: file, source, and its stage.
 type Found = (usize, usize, HwStage);
@@ -244,7 +244,7 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
             })
             .collect();
         let (n, what) = (todo.len(), "pipelines to make");
-        crate::translate::report(pack_path, n, what, &next, started, &workers, || {
+        crate::warm::report(pack_path, n, what, &next, started, &workers, || {
             let (made, loaded) = counts();
             format!("; {made} made, {loaded} found in the library")
         });

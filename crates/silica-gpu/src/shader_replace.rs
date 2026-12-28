@@ -158,6 +158,10 @@ const STAGES: [(&str, ShaderKind); 4] = [
     ("mesh", ShaderKind::Mesh),
 ];
 
+/// The name, in place of `compute`, of a replacement's form without the dark screen edges: taken when they are left out
+/// (`SILICA_DARK_EDGES=0`, `crate::postfx`), as the translation then is.
+const NO_DARK_EDGES: (&str, ShaderKind) = ("compute-no-dark-edges", ShaderKind::Compute);
+
 /// A resource bound by register, as `PSV0` lists it.
 #[derive(Debug, Clone, Copy)]
 struct Binding {
@@ -348,7 +352,9 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     if !chosen().contains(&hash) {
         return None;
     }
-    files()?.get(&(hash, stage))
+    let files = files()?;
+    let plain = (stage == "compute" && crate::postfx::asked().gradient).then(|| files.get(&(hash, NO_DARK_EDGES.0)));
+    plain.flatten().or_else(|| files.get(&(hash, stage)))
 }
 
 /// Whether a `SILICA_SHADER_REPLACE` value is an off value: `0`, `off` or
@@ -561,7 +567,7 @@ fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
     name.strip_suffix(suffix)
         .and_then(|stem| stem.split_once('.'))
         .filter(|(hash, _)| ReplacementHash::parse(hash).is_some())
-        .and_then(|(hash, stage)| STAGES.iter().find(|s| s.0 == stage).map(|s| (hash.to_owned(), s.0, s.1)))
+        .and_then(|(hash, stage)| STAGES.iter().chain([&NO_DARK_EDGES]).find(|s| s.0 == stage).map(|s| (hash.to_owned(), s.0, s.1)))
 }
 
 /// The structure views a `.views` file declares: one per line, `<k> <root
@@ -1160,7 +1166,7 @@ pub(crate) fn standalone_for_test(path: &Path) -> Result<(HostShader, &'static s
     };
     let mut host = HostShader {
         stage: match stage {
-            "compute" => HwStage::Cs,
+            "compute" | "compute-no-dark-edges" => HwStage::Cs,
             "pixel" => HwStage::Ps,
             "vertex" => HwStage::Vs,
             _ => HwStage::Ms,

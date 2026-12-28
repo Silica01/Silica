@@ -1,0 +1,7 @@
+[package]
+name = "silica-arm64-convert"
+description = "Writes the crossing into a copy of the sources: an adapter for each function the title calls, and a type of their own for the title's functions (docs/without-wine.md)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true

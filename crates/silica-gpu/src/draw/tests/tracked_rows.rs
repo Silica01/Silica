@@ -1,8 +1,6 @@
 use super::*;
 use crate::watch::PAGE;
-use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-};
+use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
 /// Two adjacent live allocations, ordinary committed memory followed by a
 /// write-watched pool.

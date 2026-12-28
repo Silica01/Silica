@@ -10,13 +10,15 @@ publish.workspace = true
 [dependencies]
 silica-core.workspace = true
 silica-pe.workspace = true
+silica-os.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 blake3.workspace = true
 iced-x86.workspace = true
 
-[target.'cfg(windows)'.dependencies]
+# mac: also the x86_64 macOS build, which build.rs builds as the Windows one.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 windows-sys = { workspace = true, features = [
     "Wdk_System_SystemServices",
     "Wdk_System_Threading",

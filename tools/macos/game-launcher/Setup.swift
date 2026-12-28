@@ -1,5 +1,6 @@
 // The launcher's setup page: what this Mac still needs, a button for each thing the user has to do, and one that runs
-// tools/macos/setup-arm64.sh, which builds Wine, the Metal bridge and Silica and skips what is done already.
+// tools/macos/setup-native.sh, which gathers and builds what is missing. With the switch "Without Wine" off it is
+// setup-arm64.sh, which builds Wine too.
 
 import AppKit
 import SwiftUI
@@ -8,6 +9,8 @@ import SwiftUI
 
 /// What the setup needs and what it has made, as found on this Mac.
 struct SetupState {
+    /// The launcher's switch (LauncherSettings.withoutWine): each way needs its own parts.
+    var withoutWine = true
     var system = 27
     var commandLineTools = false
     var homebrew = false
@@ -18,14 +21,16 @@ struct SetupState {
     var freeGB = 0
     var wine = false
     var silica = false
+    /// The runtime of our own has been built (tools/macos/arm64-lib.sh).
+    var native = false
 
-    static let neededGB = 20
+    var neededGB: Int { withoutWine ? 12 : 20 }
 
     /// Everything the game's start needs has been built.
-    var ready: Bool { wine && silica }
-    var enoughSpace: Bool { wine || freeGB >= Self.neededGB }
+    var ready: Bool { withoutWine ? native : wine && silica }
+    var enoughSpace: Bool { (withoutWine ? native : wine) || freeGB >= neededGB }
     /// The setup script can run through.
-    var canRun: Bool { system >= 27 && commandLineTools && homebrew && shaderConverter && enoughSpace }
+    var canRun: Bool { system >= 27 && commandLineTools && homebrew && (withoutWine ? translator : shaderConverter) && enoughSpace }
 
     static func look() -> SetupState {
         let files = FileManager.default
@@ -37,6 +42,7 @@ struct SetupState {
             .map { $0 + "/CrossOver Preview.app/Contents/SharedSupport/CrossOver/lib/apple_gptk/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib" }
 
         var s = SetupState()
+        s.withoutWine = UserDefaults.standard.object(forKey: "withoutWine") == nil || UserDefaults.standard.bool(forKey: "withoutWine")
         s.system = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
         s.commandLineTools = there("/Library/Developer/CommandLineTools/usr/bin/clang") || there("/Applications/Xcode.app")
         s.homebrew = there("/opt/homebrew/bin/brew")
@@ -45,13 +51,15 @@ struct SetupState {
             let n = $0.lowercased()
             return n.contains("shader") && n.contains("converter") && (n.hasSuffix(".pkg") || n.hasSuffix(".dmg"))
         }.map(downloads.appendingPathComponent)
-        s.translator = built("wine-arm64/lib/external/CrossArchitecture.framework")
+        let staged = ["native-parts", "wine-arm64"].contains { built($0 + "/lib/external/CrossArchitecture.framework") }
+        s.translator = staged
             || names.contains { $0.hasPrefix("Game_Porting_Toolkit") && $0.hasSuffix(".dmg") }
         let space = try? repoRoot.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
         s.freeGB = (space ?? 0) / 1_073_741_824
         s.wine = built("wine-arm64/bin/wine")
         s.silica = built("arm64ec-pc-windows-msvc/release/silica.exe") && built("metal-arm64/aarch64-unix/silica_metal.so")
             && (built("wineprefix-arm64-play-crossarch") || built("wineprefix-arm64-play"))
+        s.native = staged && built("arm64-test/lib/ntdll.so")
         return s
     }
 }
@@ -111,7 +119,14 @@ final class SetupRunner: ObservableObject {
     private var awake: NSObjectProtocol?
 
     /// The script's own "==>" lines, by what they begin with, and what they mean.
-    static let steps: [(marks: [String], name: Phrase)] = [
+    var steps: [(marks: [String], name: Phrase)] { state.withoutWine ? Self.nativeSteps : Self.wineSteps }
+    private static let nativeSteps: [(marks: [String], name: Phrase)] = [
+        (["installing", "setting up Rust"], Phrase("Rust einrichten", "Setting up Rust", "Installation de Rust")),
+        (["downloading llvm-mingw", "extracting llvm-mingw", "llvm-mingw already", "fetching a signed", "checking ", "staging "],
+         Phrase("Bausteine laden", "Downloading parts", "Téléchargement des composants")),
+        (["building Silica"], Phrase("Silica bauen", "Building Silica", "Construction de Silica")),
+    ]
+    private static let wineSteps: [(marks: [String], name: Phrase)] = [
         (["installing"], Phrase("Werkzeuge installieren", "Installing tools", "Installation des outils")),
         (["setting up Rust"], Phrase("Rust einrichten", "Setting up Rust", "Installation de Rust")),
         (["downloading llvm-mingw", "extracting llvm-mingw", "llvm-mingw already", "checking Microsoft", "Metal Shader Converter", "fetching a signed", "using "],
@@ -123,7 +138,7 @@ final class SetupRunner: ObservableObject {
     ]
 
     /// The step a line of the log opens, if it opens one.
-    static func step(of line: String) -> Int? {
+    func step(of line: String) -> Int? {
         guard line.hasPrefix("==> ") else { return nil }
         let text = line.dropFirst(4)
         return steps.firstIndex { $0.marks.contains { text.hasPrefix($0) } }
@@ -136,7 +151,7 @@ final class SetupRunner: ObservableObject {
         guard !running, state.canRun else { return }
         (step, line, outcome) = (0, "", nil)
         do {
-            process = try runScript(repoRoot.appendingPathComponent("tools/macos/setup-arm64.sh"), shell: "/bin/zsh", log: Self.log) { [weak self] ok in
+            process = try runScript(repoRoot.appendingPathComponent(state.withoutWine ? "tools/macos/setup-native.sh" : "tools/macos/setup-arm64.sh"), shell: "/bin/zsh", log: Self.log) { [weak self] ok in
                 Task { @MainActor in self?.finish(ok) }
             }
         } catch { outcome = .failed; line = error.localizedDescription; return }
@@ -157,7 +172,7 @@ final class SetupRunner: ObservableObject {
     private func read() {
         let lines = logLines(Self.log)
         // Steps only go forward: a skipped one says so in passing.
-        step = max(step, lines.compactMap(Self.step(of:)).max() ?? 0)
+        step = max(step, lines.compactMap(step(of:)).max() ?? 0)
         // What went wrong is the script's own "error:" line, not whatever came last.
         let problem = running ? nil : lines.last { $0.hasPrefix("error:") }
         line = problem ?? lines.last ?? ""
@@ -256,18 +271,24 @@ struct SetupPage: View {
             NeedRow(met: s.homebrew, title: "Homebrew",
                     detail: tr("Lade die .pkg-Datei und öffne sie.", "Download the .pkg file and open it.", "Téléchargez le fichier .pkg et ouvrez-le."),
                     action: (load, { open("https://github.com/Homebrew/brew/releases/latest") }))
-            NeedRow(met: s.shaderConverter, title: "Metal Shader Converter",
-                    detail: s.shaderConverterPackage == nil
-                        ? tr("Von Apple, mit kostenlosem Apple-Konto. Laden und öffnen.", "From Apple, with a free Apple account. Download and open it.", "D’Apple, avec un compte Apple gratuit. À télécharger et à ouvrir.")
-                        : tr("Liegt schon in deinen Downloads.", "Already in your Downloads.", "Déjà dans vos téléchargements."),
-                    action: s.shaderConverterPackage.map { url in (tr("Öffnen", "Open", "Ouvrir"), { NSWorkspace.shared.open(url) }) }
-                        ?? (load, { open("https://developer.apple.com/metal/shader-converter/") }))
-            NeedRow(met: s.translator, optional: true, title: "Game Porting Toolkit 4.0",
-                    detail: tr("Empfohlen, macht das Spiel schneller. Beta 4 oder neuer laden und die .dmg in den Downloads lassen.",
-                               "Recommended, makes the game faster. Download beta 4 or newer and leave the .dmg in Downloads.",
-                               "Recommandé, accélère le jeu. Téléchargez la bêta 4 ou plus récente et laissez le .dmg dans Téléchargements."),
+            if !s.withoutWine {
+                NeedRow(met: s.shaderConverter, title: "Metal Shader Converter",
+                        detail: s.shaderConverterPackage == nil
+                            ? tr("Von Apple, mit kostenlosem Apple-Konto. Laden und öffnen.", "From Apple, with a free Apple account. Download and open it.", "D’Apple, avec un compte Apple gratuit. À télécharger et à ouvrir.")
+                            : tr("Liegt schon in deinen Downloads.", "Already in your Downloads.", "Déjà dans vos téléchargements."),
+                        action: s.shaderConverterPackage.map { url in (tr("Öffnen", "Open", "Ouvrir"), { NSWorkspace.shared.open(url) }) }
+                            ?? (load, { open("https://developer.apple.com/metal/shader-converter/") }))
+            }
+            NeedRow(met: s.translator, optional: !s.withoutWine, title: "Game Porting Toolkit 4.0",
+                    detail: s.withoutWine
+                        ? tr("Von Apple, mit kostenlosem Apple-Konto. Beta 4 oder neuer laden und die .dmg in den Downloads lassen.",
+                             "From Apple, with a free Apple account. Download beta 4 or newer and leave the .dmg in Downloads.",
+                             "D’Apple, avec un compte Apple gratuit. Téléchargez la bêta 4 ou plus récente et laissez le .dmg dans Téléchargements.")
+                        : tr("Empfohlen, macht das Spiel schneller. Beta 4 oder neuer laden und die .dmg in den Downloads lassen.",
+                             "Recommended, makes the game faster. Download beta 4 or newer and leave the .dmg in Downloads.",
+                             "Recommandé, accélère le jeu. Téléchargez la bêta 4 ou plus récente et laissez le .dmg dans Téléchargements."),
                     action: (load, { open("https://developer.apple.com/download/all/?q=game%20porting%20toolkit") }))
-            NeedRow(met: s.enoughSpace, title: tr("\(SetupState.neededGB) GB freier Platz", "\(SetupState.neededGB) GB of free space", "\(SetupState.neededGB) Go d’espace libre"),
+            NeedRow(met: s.enoughSpace, title: tr("\(s.neededGB) GB freier Platz", "\(s.neededGB) GB of free space", "\(s.neededGB) Go d’espace libre"),
                     detail: tr("Gerade sind \(s.freeGB) GB frei.", "\(s.freeGB) GB are free right now.", "\(s.freeGB) Go sont libres en ce moment."))
             NeedRow(met: !settings.gameFolder.isEmpty, title: tr("Dein Spielordner", "Your game folder", "Le dossier de votre jeu"),
                     detail: settings.folderProblem?.text ?? tr("Deine eigene Kopie des Spiels.", "Your own copy of the game.", "Votre propre copie du jeu."),
@@ -278,11 +299,11 @@ struct SetupPage: View {
 
     @ViewBuilder private var progress: some View {
         if setup.running {
-            Text(tr("Schritt \(setup.step + 1) von \(SetupRunner.steps.count)", "Step \(setup.step + 1) of \(SetupRunner.steps.count)", "Étape \(setup.step + 1) sur \(SetupRunner.steps.count)"))
+            Text(tr("Schritt \(setup.step + 1) von \(setup.steps.count)", "Step \(setup.step + 1) of \(setup.steps.count)", "Étape \(setup.step + 1) sur \(setup.steps.count)"))
                 .font(Theme.poster(28)).monospacedDigit().foregroundStyle(Theme.paper)
-            Text(SetupRunner.steps[setup.step].name.text).font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.paper)
+            Text(setup.steps[setup.step].name.text).font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.paper)
             HStack(spacing: 4) {
-                ForEach(0..<SetupRunner.steps.count, id: \.self) { i in
+                ForEach(0..<setup.steps.count, id: \.self) { i in
                     RoundedRectangle(cornerRadius: 2).fill(i < setup.step ? Theme.sun : i == setup.step ? Theme.pink : Theme.raised).frame(height: 6)
                 }
             }
@@ -320,7 +341,7 @@ struct SetupPage: View {
                     "Vous pouvez jouer. Le premier démarrage traduit encore les shaders, l’image est donc incomplète pendant un moment."))
         } else if setup.state.canRun {
             title(tr("Bereit zum Einrichten", "Ready to set up", "Prêt pour l’installation"))
-            note(tr("Silica baut jetzt alles auf deinem Mac. Das dauert eine Weile, allein Wine etwa 20 Minuten oder mehr.",
+            note(setup.state.withoutWine ? nativeNote : tr("Silica baut jetzt alles auf deinem Mac. Das dauert eine Weile, allein Wine etwa 20 Minuten oder mehr.",
                     "Silica now builds everything on your Mac. That takes a while, Wine alone about 20 minutes or more.",
                     "Silica construit maintenant tout sur votre Mac. Cela prend un moment, environ 20 minutes ou plus rien que pour Wine."))
         } else {
@@ -329,6 +350,12 @@ struct SetupPage: View {
                     "Do what is still open on the left. Silica notices by itself when something is there.",
                     "Terminez ce qui reste à gauche. Silica remarque tout seul ce qui est installé."))
         }
+    }
+
+    private var nativeNote: String {
+        tr("Silica baut jetzt alles auf deinem Mac. Das dauert ein paar Minuten.",
+           "Silica now builds everything on your Mac. That takes a few minutes.",
+           "Silica construit maintenant tout sur votre Mac. Cela prend quelques minutes.")
     }
 
     private func title(_ text: String) -> some View { Text(text).font(Theme.poster(28)).foregroundStyle(Theme.paper) }

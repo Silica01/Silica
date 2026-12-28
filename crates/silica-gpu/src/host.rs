@@ -454,7 +454,7 @@ fn create() -> windows::core::Result<Host> {
 #[cfg(feature = "diagnostics")]
 fn process_memory() -> (u64, u64) {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use silica_os::win::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS {
         cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
         ..Default::default()
@@ -1130,7 +1130,7 @@ pub(crate) mod tests {
 
     #[test]
     fn parallel_batch_flush_updates_multiple_shadows_identically() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         if super::host().is_none() {
             return;
         }
@@ -5989,7 +5989,7 @@ fn move_mapped(dst: *mut u8, src: *const u8, len: usize) {
 
 /// The end and readability of the region containing `at`.
 pub(crate) fn source_region(at: usize) -> (usize, bool) {
-    use windows_sys::Win32::System::Memory::{
+    use silica_os::win::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };
     let page_end = (at | 0xfff).saturating_add(1);
@@ -6019,7 +6019,7 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// before that page may have been copied).
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use silica_os::win::GetCurrentProcess;
     let mut done = 0;
     // SAFETY: the destination is `len` bytes the caller may write, host
     // memory or title memory; the kernel checks both ranges, and a page it
@@ -6064,10 +6064,7 @@ fn for_pieces(start: usize, len: usize, step: usize, mut f: impl FnMut(usize, us
 #[cfg(test)]
 mod title_copies {
     use super::{copy_mapped, write_mapped};
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
-        VirtualAlloc, VirtualFree, VirtualProtect,
-    };
+    use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect};
 
     const BLOCK: usize = 64 << 10;
 
@@ -7001,7 +6998,7 @@ impl Host {
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
 pub(crate) fn title_window() -> Option<HWND> {
-    extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
+    extern "system" /* host */ fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
         unsafe {
@@ -7383,7 +7380,7 @@ pub(crate) fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     Ok(HWND(hwnd as *mut _))
 }
 
-extern "system" fn window_proc(
+extern "system" /* host */ fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
@@ -7520,9 +7517,7 @@ mod batch {
     /// runtime's: untracked, copied whole whatever was asked for. None
     /// without a host GPU.
     fn plain(pages: usize) -> Option<(usize, Arc<Shadow>)> {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
-        };
+        use silica_os::win::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         // SAFETY: a fresh allocation, freed by `done`.
         let p = unsafe {
             VirtualAlloc(
@@ -7875,9 +7870,7 @@ mod withholding {
         use crate::compute::Param;
         use crate::watch::PAGE;
         use windows::core::s;
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-        };
+        use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         if crate::mac_switches::withheld_copies() != crate::mac_switches::WithheldCopies::Evidence
             || !crate::alias::enabled()
         {

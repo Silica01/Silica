@@ -57,13 +57,39 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done (see the presentation items in
-// `TODO.md`); report enabled, with the host display's luminance, once the
-// swap chain can present HDR.
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
-    tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
-    2
+/// The least and the most light in nits, and the most over the whole
+/// picture, as the public API hands them out.
+type HdrInfo = [f32; 3];
+
+/// What the title is told of the display with `SILICA_HDR=1` (off unless
+/// set; the Metal bridge's `hdr-out.h` shows such a picture): the public
+/// API's own figures, or `SILICA_HDR_NITS` as the most.
+fn hdr_info() -> Option<HdrInfo> {
+    static INFO: std::sync::OnceLock<Option<HdrInfo>> = std::sync::OnceLock::new();
+    *INFO.get_or_init(|| {
+        let most = std::env::var("SILICA_HDR_NITS").ok().and_then(|v| v.trim().parse().ok());
+        hdr_info_of(std::env::var("SILICA_HDR").ok().as_deref(), most)
+    })
+}
+
+fn hdr_info_of(switch: Option<&str>, most: Option<f32>) -> Option<HdrInfo> {
+    let most = most.filter(|n| (200.0..=10000.0).contains(n)).unwrap_or(1000.0);
+    switch.is_some_and(|v| !matches!(v.trim(), "" | "0")).then_some([0.01, most, most])
+}
+
+/// 1: enabled, with the display's light in `info`; 2: disabled, the title
+/// must render SDR.
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    let Some(light) = hdr_info() else {
+        tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
+        return 2;
+    };
+    if !info.is_null() {
+        // SAFETY: the title's structure of three floats.
+        unsafe { info.cast::<HdrInfo>().write_unaligned(light) };
+    }
+    tracing::info!(preference, ?light, told = !info.is_null(), "HDR mode: enabled (SILICA_HDR)");
+    1
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app
@@ -169,6 +195,21 @@ static CAPTURE_VTABLE: Methods<6> = Methods([
     missing::<4> as *const (),    // 0x20 diagnostic clip
     take_screenshot as *const (), // 0x28
 ]);
+
+#[cfg(test)]
+mod hdr_tests {
+    use super::hdr_info_of;
+
+    #[test]
+    fn hdr_only_when_asked_for() {
+        assert_eq!(hdr_info_of(None, Some(1600.0)), None);
+        assert_eq!(hdr_info_of(Some("0"), None), None);
+        assert_eq!(hdr_info_of(Some(""), None), None);
+        assert_eq!(hdr_info_of(Some("1"), None), Some([0.01, 1000.0, 1000.0]));
+        assert_eq!(hdr_info_of(Some("1"), Some(1600.0)), Some([0.01, 1600.0, 1600.0]));
+        assert_eq!(hdr_info_of(Some("1"), Some(5.0)), Some([0.01, 1000.0, 1000.0]));
+    }
+}
 
 #[cfg(all(test, windows))]
 mod tests {

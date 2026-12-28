@@ -183,7 +183,7 @@ static TRACK: [Shard<usize, &'static TrackCells>; SHARDS] = [const { Shard::EMPT
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
-extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const AtomicU64 {
+extern "C" /* title */ fn track_cell(entry: usize, slot: usize, kind: usize) -> *const AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
     let cells = TRACK_CACHE.with(|cache| {
         let cached = &cache[cache_slot((entry >> 4) as u64, TRACK_CACHE_LEN)];
@@ -225,7 +225,7 @@ static SHADOW_VIEWS: [Shard<ViewKey, usize>; SHARDS] = [const { Shard::EMPTY }; 
 /// (they have one descriptor), and a use begins and ends within one call
 /// on one thread: an added thread's is a copy of the first thread's, taken
 /// again at every use so that it follows the title's making the views anew.
-extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
+extern "C" /* title */ fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     let key = (row, scaled >> 4, index);
     let view = VIEW_CACHE.with(|cache| {
         let mut hash = RecordHasher::default();
@@ -249,7 +249,7 @@ extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     view
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 unsafe extern "C" {
     fn silica_shadow_view_r12();
     fn silica_shadow_view_r15();
@@ -263,13 +263,13 @@ unsafe extern "C" {
 
 /// Where the routines of the six instructions (`track_slots`) and the two
 /// shadow views are.
-#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec", target_os = "macos"))]
 struct Routines {
     track: [usize; 6],
     views: [usize; 2],
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 fn routines() -> Result<Routines, String> {
     Ok(Routines {
         track: [
@@ -286,7 +286,7 @@ fn routines() -> Result<Routines, String> {
 
 /// arm64ec (native ARM64 Wine): the same routines as x86-64 bytes
 /// (x86/subrender.s), placed once.
-#[cfg(target_arch = "arm64ec")]
+#[cfg(any(target_arch = "arm64ec", target_os = "macos"))]
 fn routines() -> Result<Routines, String> {
     #[allow(dead_code)]
     mod blob {
@@ -308,7 +308,7 @@ fn routines() -> Result<Routines, String> {
     })
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 // One routine for each of the six instructions (`track_slots`), called in
 // its place: the instruction itself for a slot below five, else the same
 // on the cell `track_cell` gives. `silica_track_cell` takes the record,
@@ -542,7 +542,7 @@ silica_track_clear_first:
 /// `frame_run_render_phases` as it was.
 static RUN_PHASES: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec", target_os = "macos"))]
 /// In place of `frame_run_render_phases(list)`, whose first call makes the
 /// recording threads: before that call, the added threads' elements of the
 /// arrays marked so become copies of the build's last one (which no thread
@@ -776,7 +776,7 @@ fn asked(most: usize) -> Option<usize> {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec", target_os = "macos"))]
 /// Gives the title in the image at `base` the recording threads
 /// [`asked`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
@@ -831,12 +831,12 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
 
 /// Without x86-64 routines the title keeps the five recording threads it
 /// was built for.
-#[cfg(not(any(target_arch = "x86_64", target_arch = "arm64ec")))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "arm64ec", target_os = "macos")))]
 pub fn recording_threads(_blake3_hex: &str, _base: usize) {
     tracing::info!("recording threads: the title's {BUILT} (the extra ones need x86-64 routines)");
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm64ec", target_os = "macos"))]
 /// Steps 3 to 5, the count last: with any of them missing the title keeps
 /// its five threads.
 fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<usize, String> {

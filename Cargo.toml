@@ -5,7 +5,7 @@ members = ["crates/*", "apps/*", "xtask"]
 exclude = ["tests/fixtures"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -24,6 +24,8 @@ silica-pipeline = { path = "crates/silica-pipeline" }
 silica-game = { path = "crates/silica-game" }
 silica-deflate = { path = "crates/silica-deflate" }
 silica-opus = { path = "crates/silica-opus" }
+silica-os = { path = "crates/silica-os" }
+silica-d3d = { path = "crates/silica-d3d" }
 
 # External crates
 anyhow = "1.0.104"

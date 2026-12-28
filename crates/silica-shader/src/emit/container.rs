@@ -313,7 +313,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// The container: parts in order, hashed.
-pub(crate) fn build(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+pub fn build(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
     let table = 0x20 + 4 * parts.len();
     let total = table + parts.iter().map(|(_, d)| 8 + d.len()).sum::<usize>();
     let mut out = Vec::with_capacity(total);

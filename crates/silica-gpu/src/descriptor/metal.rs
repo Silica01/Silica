@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
 use super::{VIEW_TAG, View, view_at};
 
@@ -39,7 +39,7 @@ mod batches;
 mod misses;
 mod rewrites;
 use crate::metal::pages::{self, Ours, Table};
-use crate::metal::{Handle, SamplerArgs};
+use crate::metal::{Handle, SamplerArgs, two_addresses};
 use crate::object::This;
 
 /// One entry, as the converter's runtime lays it out.
@@ -112,6 +112,8 @@ struct SlotMeta {
     wrap_handle: u64,
     named: (u64, u64),
     no_cache: bool,
+    /// mac (diagnostics): the slot's wrap went before, or its memory was waited for.
+    again: bool,
 }
 
 /// `SILICA_METAL_VIEW_CACHE=1`: the entries made
@@ -1357,7 +1359,7 @@ impl MetalHeap {
         let had_tex = (self.tex_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0;
         let mut old_tex = None;
         let mut old_depth = None;
-        let mut meta = SlotMeta::default();
+        let mut meta = SlotMeta { again: self.keys[idx_u].load(Ordering::Relaxed) == FORGOTTEN_KEY, ..SlotMeta::default() };
         let before = rewrites::looks_at(key).then(|| self.shown(stripe, index));
         let followed = if cache && !self.sampler && buffer_cache_on() { misses::follow(key) } else { None };
         let epoch_before = crate::metal::memory::wrap_epoch();
@@ -1639,6 +1641,7 @@ impl MetalHeap {
         let mut wrap_noted = None;
         if let Some(w) = hit.wrap {
             crate::metal::memory::pin(w.handle);
+            crate::pager::viewed(w.named.0, w.named.1, self.keys[idx_u].load(Ordering::Relaxed) == FORGOTTEN_KEY);
             pages::name_holding(w.named.0, w.named.1);
             let chunk = index >> WRAP_CHUNK_SHIFT;
             wrap_noted = (!self.chunk_has_wrap(chunk, w.wrap_id)).then_some((w.wrap_id, chunk));
@@ -2235,6 +2238,7 @@ pub(crate) fn buffer_range(desc: &[u32; 10], unordered: bool, len: u64) -> (u64,
 fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
     match view {
         View::Constant(address, size) => {
+            crate::pager::viewed(*address, u64::from(*size), meta.again);
             pages::name_holding(*address, u64::from(*size));
             buffer(*address, u64::from(*size), meta)
         }
@@ -2719,6 +2723,7 @@ fn texture_entry_of(
 fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, meta: &mut SlotMeta) -> Entry {
     let (offset, size) = desc.map_or((0, len), |d| buffer_range(d, unordered, len));
     // Shaders may reach it at computed addresses too (`crate::metal::pages`).
+    crate::pager::viewed(at + offset, size, meta.again);
     pages::name_holding(at + offset, size);
     // A typed view (a format, neither raw nor structured): a texture buffer
     // in its format, starting where the view does.
@@ -2729,6 +2734,8 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
     let place = crate::metal::memory::translate(at + offset, size);
     let entry = match place {
         Some(p) => {
+            let how = if unordered { two_addresses::Use::UnorderedView } else { two_addresses::Use::ResourceView };
+            two_addresses::given(how, at + offset, size.min(p.left as u64), p.gpu);
             meta.wrap_id = p.wrap_id;
             meta.wrap_handle = p.handle;
             meta.named = (at + offset, size);
@@ -3758,6 +3765,7 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
     let view = stand_in(0).unwrap_or(0);
     match crate::metal::memory::translate(address, size) {
         Some(p) => {
+            two_addresses::given(two_addresses::Use::ConstantView, address, size.min(p.left as u64), p.gpu);
             meta.wrap_id = p.wrap_id;
             meta.wrap_handle = p.handle;
             meta.named = (address, size);

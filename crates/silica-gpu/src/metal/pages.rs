@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use silica_formats::pagetable::{BLOCK, CAPACITY, LEVEL1};
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
 use super::Handle;
 use crate::descriptor::metal::Entry;
@@ -194,6 +194,12 @@ impl Named {
             super::memory::resident_now(handle, 1);
         }
     }
+
+    /// For `SILICA_METAL_TWO_ADDRESSES`: shaders reach page `page` under this wrap's address.
+    fn given(&self, page: u64) {
+        let va = page << PAGE_SHIFT;
+        super::two_addresses::given(super::two_addresses::Use::PageTable, va, 1, self.gpu.wrapping_add(va.wrapping_sub(self.va)));
+    }
 }
 
 /// One block's pages past the null block: who holds each, and how many
@@ -331,18 +337,29 @@ impl Owners {
         self.ids[id as usize].map(|n| (id, n.va))
     }
 
-    fn own(&mut self, entry: usize, owner: Option<(u32, u32)>) {
-        let word = owner.map_or(0, |(id, bytes)| u64::from(id + 1) | u64::from(bytes) << 32);
-        self.blocks[entry / BLOCK - 1].owner[entry % BLOCK] = word;
+    /// Entry `entry`'s page.
+    fn page(entry: usize) -> u64 {
+        u64::from(BLOCK_REGION[entry / BLOCK].load(Ordering::Relaxed)) << 12 | (entry % BLOCK) as u64
+    }
+
+    /// Every table names what holds entry `entry`'s page now, if anything covers it.
+    fn show(&mut self, entry: usize) {
         let named = self.named(entry);
         if let Some((id, _)) = named
             && let Some(Some(n)) = self.ids.get_mut(id as usize)
         {
             n.expose();
+            n.given(Self::page(entry));
         }
         for t in self.live() {
             t.name(entry, named);
         }
+    }
+
+    fn own(&mut self, entry: usize, owner: Option<(u32, u32)>) {
+        let word = owner.map_or(0, |(id, bytes)| u64::from(id + 1) | u64::from(bytes) << 32);
+        self.blocks[entry / BLOCK - 1].owner[entry % BLOCK] = word;
+        self.show(entry);
     }
 
     /// Adds `delta` to the cover of the pages `[start, start + len)` touches,
@@ -363,23 +380,62 @@ impl Owners {
                 } else {
                     bits[p >> 6].fetch_and(!mask, Ordering::Release);
                 }
-                let named = self.named(entry);
-                if let Some((id, _)) = named
-                    && let Some(Some(n)) = self.ids.get_mut(id as usize)
-                {
-                    n.expose();
-                }
-                for t in self.live() {
-                    t.name(entry, named);
-                }
+                self.show(entry);
             }
         }
     }
 }
 
+/// For `SILICA_ARENA_COUNT=1`: the pages something asked to have named since memory was last put there ([`fresh`]), one bit
+/// each as in [`COVERED`]. A window or a buffer stays named when the memory under it goes, so new memory there is in the
+/// GPU's memory at once, whether anything still asks for it or not.
+static ASKED: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+
+fn asked_bits() -> &'static [AtomicU64] {
+    ASKED.get_or_init(|| (0..COVERED_WORDS).map(|_| AtomicU64::new(0)).collect())
+}
+
+fn asked_page(page: u64) -> bool {
+    asked_bits()[(page >> 6) as usize].load(Ordering::Relaxed) >> (page & 63) & 1 != 0
+}
+
+/// What is asked for at `address` is named, or was: its pages, as [`name_holding`] names them the first time.
+fn note_asked(address: u64, len: u64, buffer: Option<(u64, u64)>) {
+    if !crate::pager::counts() || address >= TOP || asked_page(address >> PAGE_SHIFT) {
+        return;
+    }
+    let (start, len) = buffer
+        .or_else(|| crate::shadow::buffer_holding(address, len))
+        .unwrap_or((address & !(WINDOW - 1), WINDOW));
+    for (page, _) in pages(start, len) {
+        asked_bits()[(page >> 6) as usize].fetch_or(1 << (page & 63), Ordering::Relaxed);
+    }
+}
+
+/// New memory lies at `[at, at + len)`: nothing has asked for it yet.
+pub(crate) fn fresh(at: usize, len: usize) {
+    for (page, _) in pages(at as u64, len as u64) {
+        asked_bits()[(page >> 6) as usize].fetch_and(!(1 << (page & 63)), Ordering::Relaxed);
+    }
+}
+
+/// Whether something asked for a page of `[at, at + len)` since.
+pub(crate) fn asked(at: usize, len: usize) -> bool {
+    pages(at as u64, len as u64).any(|(page, _)| asked_page(page))
+}
+
+/// Whether the tables name memory for the page of `address`.
+#[cfg(test)]
+pub(crate) fn shown(address: usize) -> bool {
+    let mut o = owners();
+    let entry = o.entry(address as u64 >> PAGE_SHIFT, false);
+    entry.is_some_and(|entry| o.named(entry).is_some())
+}
+
 /// A title buffer of `len` bytes at `start` is used: its pages are named
 /// (once).
 pub(crate) fn name_buffer(start: u64, len: u64) {
+    note_asked(start, len, Some((start, len)));
     let mut o = owners();
     if o.named.insert((start, len)) {
         o.cover(start, len, 1);
@@ -402,6 +458,7 @@ pub(crate) fn name_holding(address: u64, len: u64) {
     if address < 0x10000 || address >= TOP {
         return;
     }
+    note_asked(address, len, None);
     if is_page_covered(address) {
         return;
     }
@@ -454,6 +511,7 @@ pub(crate) fn unmap(id: u32, va: u64, len: u64, best: impl Fn(u64, u64) -> Optio
     let Some(was) = o.ids.get(id as usize).copied().flatten() else {
         return (false, false);
     };
+    super::two_addresses::gone(va, len);
     for (page, _) in pages(va, len) {
         let Some(entry) = o.entry(page, false) else { continue };
         if o.owner(entry) & 0xffff_ffff == u64::from(id + 1) {
@@ -474,6 +532,7 @@ pub(crate) fn unmap(id: u32, va: u64, len: u64, best: impl Fn(u64, u64) -> Optio
 /// ([`unmap_pair`]) once that is done.
 pub(crate) fn moved(id: u32, va: u64, len: u64, to: impl Fn(u64, u64) -> Option<(u32, u32)>) {
     let mut o = owners();
+    super::two_addresses::gone(va, len);
     for (page, _) in pages(va, len) {
         let Some(entry) = o.entry(page, false) else { continue };
         if o.owner(entry) & 0xffff_ffff == u64::from(id + 1) {

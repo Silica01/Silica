@@ -812,7 +812,7 @@ mod helper {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputEnable};
 
-    pub(super) type GetState = unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32;
+    pub(super) type GetState = unsafe extern "system" /* host */ fn(u32, *mut XINPUT_STATE) -> u32;
 
     /// Modules with an XInput of their own in Wine (`PARENTSRC` of
     /// `xinput1_3`); ours is `xinput1_4.dll`.
@@ -1049,6 +1049,27 @@ pub(super) fn latch_for_tests(hold: u64) -> Mac {
         latch: Some(hold),
         ..Mac::default()
     }
+}
+
+/// Native macOS launcher (no Wine): the keys held, as (Windows virtual key,
+/// scan code) pairs, from the launcher's window. Set once, before the title
+/// first asks for input; without it no keys are read.
+static NATIVE_KEYS: std::sync::OnceLock<fn(&mut Vec<(u8, u32)>)> = std::sync::OnceLock::new();
+
+/// Hands the launcher's key reader to the input module; false if one was
+/// already given.
+pub fn set_native_keys(read: fn(&mut Vec<(u8, u32)>)) -> bool {
+    NATIVE_KEYS.set(read).is_ok()
+}
+
+/// The keys held now, from the native launcher's reader.
+#[cfg_attr(windows, allow(dead_code))]
+pub(super) fn native_keys() -> Vec<(u8, u32)> {
+    let mut keys = Vec::new();
+    if let Some(read) = NATIVE_KEYS.get() {
+        read(&mut keys);
+    }
+    keys
 }
 
 #[cfg(test)]

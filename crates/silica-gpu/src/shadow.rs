@@ -3989,9 +3989,7 @@ pub(crate) mod tests {
     /// the copy, and copy-back still tells the shader's write from it.
     #[test]
     fn untracked_title_writes_under_a_busy_range_are_copied() {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
-        };
+        use silica_os::win::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let len = 2 * PAGE;
         // Private memory without write watching is not the runtime's.
         // SAFETY: a fresh allocation, freed by the test.
@@ -4034,10 +4032,7 @@ pub(crate) mod tests {
     #[test]
     fn bytes_off_the_runtimes_memory_are_copied_at_each_use() {
         use crate::watch::tests::{MEM_WRITE_WATCH, free};
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE,
-            VirtualAlloc, VirtualFree, VirtualQuery,
-        };
+        use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualQuery};
         // A pool page and a plain one right after it, in two pages found free
         // (other tests allocate meanwhile: tried again if taken).
         let (pool, plain) = (0..8)
@@ -4096,9 +4091,7 @@ pub(crate) mod tests {
     #[test]
     fn untracked_title_writes_under_a_mixed_busy_range_are_copied() {
         use crate::watch::tests::{MEM_WRITE_WATCH, free};
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-        };
+        use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         // A pool page and a plain one right after it, in two pages found free
         // (other tests allocate meanwhile: tried again if taken).
         let (pool, plain) = (0..8)
@@ -4289,7 +4282,7 @@ pub(crate) mod tests {
     /// and a title write after the refresh is not undone.
     #[test]
     fn spans_take_a_refresh_across_fragments_as_their_baseline() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        use silica_os::win::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let _spans = crate::mac_switches::tests::SpansHere::new();
         let len = 2 * PAGE;
         // SAFETY: a fresh allocation, freed by the test.
@@ -5545,7 +5538,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// apart, as any two copies of the same bytes are.)
     #[test]
     fn overlapping_windows_agree_through_title_memory() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         let Some(h) = host() else {
             return;
         };
@@ -5594,7 +5587,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     #[test]
     fn loose_memory_must_be_committed() {
-        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        use silica_os::win::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         // The null page and its guard area.
         assert!(loose(0, 16).is_none());
         assert!(loose(0x1000, 0x1010).is_none());
@@ -5621,7 +5614,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     #[test]
     fn lookup_cache_hits_and_invalidates_on_register_and_unregister() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         let len = 0x20000usize;
         // SAFETY: fresh committed range, freed below.
         let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;

@@ -580,13 +580,10 @@ fn translate(
     container: &[u8],
     options: Option<silica_shader::emit::Options>,
 ) -> (Result<Translated, String>, bool) {
-    let mut options = options.unwrap_or_else(crate::shader_cache::runtime_options);
-    // Here and not in `shader_cache.rs`: that file's text is part of every translation's key, so a change to it makes
-    // every player's shaders be translated again.
-    if options.halves_local && crate::mac_switches::halves_local_for(container) {
-        options = crate::mac_switches::halves_apart(options);
-    }
-    let (host, cached) = crate::shader_cache::host_shader_with(container, options);
+    let (host, cached) = match options {
+        Some(options) => crate::shader_cache::host_shader_with(container, options),
+        None => crate::shader_cache::host_shader(container),
+    };
     (host.and_then(|host| with_resources(container, host)), cached)
 }
 

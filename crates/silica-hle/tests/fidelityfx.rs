@@ -2,6 +2,9 @@
 //! title calls the console's: the title's descriptions, console objects,
 //! one upscaling of a flat colour, the output read back. Needs the PC build
 //! (`SILICA_FIDELITYFX_DIR`) and a host GPU; skipped without them.
+
+// mac: the crate's build.rs sets `windows` for the x86_64 macOS build.
+#![allow(explicit_builtin_cfgs_in_flags)]
 #![cfg(windows)]
 
 use std::ffi::c_void;

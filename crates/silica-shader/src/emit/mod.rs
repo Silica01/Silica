@@ -322,7 +322,7 @@ mod mask_flag_tests;
 mod mask_join_tests;
 mod deltas;
 mod rect;
-pub use container::sign as sign_container;
+pub use container::{build as build_container, sign as sign_container};
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
 pub use rect::{rectangle_gs, right_angle};
 #[cfg(all(test, windows))]

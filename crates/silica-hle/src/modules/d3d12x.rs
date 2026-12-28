@@ -18,7 +18,7 @@ extern "system" fn create_device(
     out: *mut *const Object,
 ) -> HRESULT {
     #[cfg(windows)]
-    silica_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
+    silica_gpu::resource::use_allocator(super::xmem::XMemAlloc /* ours */, super::xmem::XMemFree /* ours */);
     #[cfg(windows)]
     silica_gpu::resource::use_page_mapper(super::xmem::map_alias);
     #[cfg(windows)]
@@ -30,7 +30,8 @@ extern "system" fn create_device(
 /// then the process ends as the console ends a title.
 #[cfg(windows)]
 fn host_gpu_failed(what: &str) -> ! {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    use windows_sys::Win32::System::Threading::TerminateProcess;
+    use silica_os::win::GetCurrentProcess;
     super::gameinput::shutdown();
     silica_loader::log_crash(&format!("Silica: host GPU failure: {what}"));
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;

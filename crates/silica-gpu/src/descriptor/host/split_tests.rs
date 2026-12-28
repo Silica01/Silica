@@ -75,7 +75,7 @@ impl Title {
                 _mm_storeu_si128(to, _mm_loadu_si128(from));
             }
         }
-        #[cfg(target_arch = "arm64ec")]
+        #[cfg(any(target_arch = "arm64ec", target_arch = "aarch64"))]
         {
             use std::arch::aarch64::{vld1q_u32, vst1q_u32};
             let from = src.as_ptr();

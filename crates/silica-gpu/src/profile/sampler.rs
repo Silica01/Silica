@@ -25,23 +25,18 @@ use windows_sys::Wdk::System::Threading::{
     NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+use silica_os::x64::{CONTEXT, GetThreadContext, RtlLookupFunctionEntry};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64, GetThreadContext, ReadProcessMemory,
-    RtlLookupFunctionEntry,
+    CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64, ReadProcessMemory,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
     TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-};
-use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetExitCodeThread,
-    GetThreadDescription, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT,
-    THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
-};
+use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId, GetExitCodeThread, GetThreadDescription, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME};
+use silica_os::win::GetCurrentProcess;
 
 use super::report::EXPOSURE_US;
 use super::report::{
@@ -124,10 +119,10 @@ static DETACHED: [std::sync::atomic::AtomicU32; PLACES] =
 
 /// The loader calls the image's TLS callbacks when a thread ends the
 /// normal way; Wine ends a thread after a nested exception without that.
-#[unsafe(link_section = ".CRT$XLAW")]
-static ON_THREAD: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = on_thread;
+#[cfg_attr(target_os = "windows", unsafe(link_section = ".CRT$XLAW"))]
+static ON_THREAD: unsafe extern "system" /* ours */ fn(*mut c_void, u32, *mut c_void) = on_thread;
 
-unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void) {
+unsafe extern "system" /* ours */ fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void) {
     const DLL_THREAD_DETACH: u32 = 3;
     if reason == DLL_THREAD_DETACH && ON.load(std::sync::atomic::Ordering::Relaxed) {
         // SAFETY: a plain query.
@@ -298,7 +293,7 @@ pub(super) fn start(config: Config, title: Vec<(String, u64, u64)>) -> Result<()
     // tracking marks its own faults, ahead of it).
     unsafe {
         atexit(at_exit);
-        windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(
+        silica_os::x64::AddVectoredExceptionHandler(
             1,
             Some(on_exception),
         );
@@ -307,8 +302,8 @@ pub(super) fn start(config: Config, title: Vec<(String, u64, u64)>) -> Result<()
 }
 
 /// Marks every exception dispatched to the vectored handlers that reaches it.
-unsafe extern "system" fn on_exception(
-    _: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+unsafe extern "system" /* host */ fn on_exception(
+    _: *mut silica_os::x64::EXCEPTION_POINTERS,
 ) -> i32 {
     super::excepted();
     // EXCEPTION_CONTINUE_SEARCH: the next handler decides.
@@ -1357,7 +1352,7 @@ mod tests {
 
     impl GuardedPage {
         fn new() -> Self {
-            use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+            use silica_os::x64::AddVectoredExceptionHandler;
             // SAFETY: our handler, removed in Drop.
             let handler = unsafe { AddVectoredExceptionHandler(1, Some(on_fault)) };
             assert!(!handler.is_null());
@@ -1446,7 +1441,7 @@ mod tests {
             unsafe {
                 std::arch::asm!("2:", "dec {0}", "jnz 2b", inout(reg) left, options(nomem, nostack))
             };
-            #[cfg(target_arch = "arm64ec")]
+            #[cfg(any(target_arch = "arm64ec", target_arch = "aarch64"))]
             unsafe {
                 std::arch::asm!("2:", "subs {0}, {0}, #1", "b.ne 2b", inout(reg) left, options(nomem, nostack))
             };
@@ -1684,7 +1679,7 @@ mod tests {
     }
 
     #[link(name = "kernel32")]
-    unsafe extern "system" {
+    unsafe extern "system" /* host */ {
         fn CreatePipe(read: *mut HANDLE, write: *mut HANDLE, attributes: *const c_void, size: u32) -> i32;
         fn ReadFile(file: HANDLE, buffer: *mut u8, len: u32, read: *mut u32, overlapped: *mut c_void) -> i32;
         fn WriteFile(file: HANDLE, buffer: *const u8, len: u32, written: *mut u32, overlapped: *mut c_void) -> i32;
@@ -1785,11 +1780,11 @@ mod tests {
 
     /// Gives our guarded page its write access back, as the runtime's
     /// change tracking does (`crate::watch`).
-    unsafe extern "system" fn on_fault(
-        info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+    unsafe extern "system" /* host */ fn on_fault(
+        info: *mut silica_os::x64::EXCEPTION_POINTERS,
     ) -> i32 {
         use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
-        use windows_sys::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, VirtualProtect};
+        use silica_os::win::{PAGE_PROTECTION_FLAGS, VirtualProtect};
         // SAFETY: the system passes valid exception pointers.
         let record = unsafe { &*(*info).ExceptionRecord };
         let page = GUARDED.load(Acquire);
@@ -1815,10 +1810,8 @@ mod tests {
     /// the system all the time, and that spin, all go on and end normally.
     fn survive(kinds: &[u32], time: Duration) {
         let _test = SamplerTestGuard::enter();
-        use windows_sys::Win32::System::Memory::{
-            MEMORY_BASIC_INFORMATION, PAGE_PROTECTION_FLAGS, PAGE_READONLY, ResetWriteWatch,
-            VirtualProtect, VirtualQuery,
-        };
+        use windows_sys::Win32::System::Memory::ResetWriteWatch;
+        use silica_os::win::{MEMORY_BASIC_INFORMATION, PAGE_PROTECTION_FLAGS, PAGE_READONLY, VirtualProtect, VirtualQuery};
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         use windows_sys::Win32::System::Threading::SwitchToThread;
         let guarded_page = GuardedPage::new();
@@ -1961,7 +1954,7 @@ mod tests {
     #[test]
     fn a_thread_running_beside_waiting_reading_and_faulting_ones_is_alone() {
         let _test = SamplerTestGuard::enter();
-        use windows_sys::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READONLY, VirtualProtect};
+        use silica_os::win::{PAGE_PROTECTION_FLAGS, PAGE_READONLY, VirtualProtect};
         let guarded_page = GuardedPage::new();
         let guarded = guarded_page.page;
         let (mut read_end, mut write_end): (HANDLE, HANDLE) = (null_mut(), null_mut());
@@ -2102,8 +2095,8 @@ mod tests {
 
     static TRAPS: AtomicU64 = AtomicU64::new(0);
 
-    unsafe extern "system" fn on_trap(
-        info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+    unsafe extern "system" /* host */ fn on_trap(
+        info: *mut silica_os::x64::EXCEPTION_POINTERS,
     ) -> i32 {
         use windows_sys::Win32::Foundation::{EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION};
         // SAFETY: the system passes valid exception pointers.
@@ -2140,7 +2133,7 @@ mod tests {
             } else {
                 std::arch::asm!("ud2");
             }
-            #[cfg(target_arch = "arm64ec")]
+            #[cfg(any(target_arch = "arm64ec", target_arch = "aarch64"))]
             if how == 0 {
                 std::arch::asm!("brk #0xf000");
             } else {
@@ -2158,12 +2151,10 @@ mod tests {
     #[ignore = "an experiment; run by hand"]
     fn fault_hazard() {
         let _test = SamplerTestGuard::enter();
-        use windows_sys::Win32::System::Diagnostics::Debug::{
-            AddVectoredExceptionHandler, RemoveVectoredExceptionHandler,
-        };
-        use windows_sys::Win32::System::Memory::{
-            PAGE_PROTECTION_FLAGS, PAGE_READONLY, ResetWriteWatch, VirtualProtect,
-        };
+        use silica_os::x64::AddVectoredExceptionHandler;
+        use windows_sys::Win32::System::Diagnostics::Debug::RemoveVectoredExceptionHandler;
+        use windows_sys::Win32::System::Memory::ResetWriteWatch;
+        use silica_os::win::{PAGE_PROTECTION_FLAGS, PAGE_READONLY, VirtualProtect};
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         let env = |name: &str, default: f64| {
             std::env::var(name)
@@ -2218,7 +2209,7 @@ mod tests {
                     unsafe {
                         std::arch::asm!("2:", "dec {0}", "jnz 2b", inout(reg) left, options(nomem, nostack))
                     };
-                    #[cfg(target_arch = "arm64ec")]
+                    #[cfg(any(target_arch = "arm64ec", target_arch = "aarch64"))]
                     unsafe {
                         std::arch::asm!("2:", "subs {0}, {0}, #1", "b.ne 2b", inout(reg) left, options(nomem, nostack))
                     };

@@ -26,9 +26,8 @@ impl GuestMemory {
 
     fn mirrored() -> Self {
         use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE,
-        };
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        use silica_os::win::PAGE_READWRITE;
         // SAFETY: one unnamed pagefile allocation, viewed twice for this fixture.
         let (base, mirror) = unsafe {
             let section = CreateFileMappingW(

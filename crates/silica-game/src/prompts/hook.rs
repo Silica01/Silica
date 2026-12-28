@@ -195,9 +195,8 @@ pub unsafe fn install(
     };
     TITLE.set(title).map_err(|_| Refused::AlreadyPlaced)?;
     STYLE.set(style).map_err(|_| Refused::AlreadyPlaced)?;
-    let hook: BuildAddress = movie_address;
     // SAFETY: no title thread runs, per the caller.
-    unsafe { image.write_pointer(slot, hook as usize) }?;
+    unsafe { image.write_pointer(slot, movie_address as *const () as usize) }?;
     Ok(())
 }
 

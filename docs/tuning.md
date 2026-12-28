@@ -19,7 +19,8 @@ RAYS=0 SILICA_UPSCALER_MODE=performance tools/macos/repro-native.sh "/path/to/<t
 
 | Launcher | Use it for |
 |---|---|
-| `tools/macos/repro-native.sh <exe>` | **Recommended.** Native Metal backend, Series S profile, 1280x720 output (rays on only with replacement shaders in place) |
+| Silica Launcher, or `SILICA_GAME_EXE=<exe> tools/macos/start-game.zsh` | **Recommended on macOS 27.** Without Wine ([without-wine.md](without-wine.md)), 1920x1080 output, with the launcher's defaults. `SILICA_RUNTIME=wine` in front, or the launcher's switch, goes through Wine |
+| `tools/macos/repro-native.sh <exe>` | **Recommended on macOS 15 and 26.** Native Metal backend, Series S profile, 1280x720 output (rays on only with replacement shaders in place) |
 | `SILICA_GAME_EXE=<exe> tools/macos/play-logged.sh <name>` | The same, with a 1920x1080 output and the session's log kept in `bench-logs/<name>.log` (frames over 100 ms are noted) |
 | `tools/macos/play-main-mac.sh <exe>` | Apple's D3DMetal path. No Metal ray tracing |
 
@@ -175,7 +176,7 @@ If memory is tight or textures turn to coloured noise:
 | `SILICA_DSTORAGE_MEMCACHE=1` | A cache of decoded textures (`SILICA_DSTORAGE_MEMCACHE_MB`, 256 unless set). Start script: off but with the `32gb` set; on a 16 GB Mac it held 250 MiB and saved some 2 MiB of decoding a second |
 | `SILICA_ARENA_KEEP=<MB>` | Empty steps of the streaming memory kept for the next use. The launcher sets 128, but 256 with the `32gb` set |
 | `SILICA_METAL_BUF_HEAP_MB=<MB>` | The size of the heaps small pieces of the title's physical memory share, 16 to 1024. Default 64 (256 until 0.1.2) |
-| `SILICA_METAL_TEX_COMPRESS=1` | Colour targets keep the GPU's lossless compression (M5: also those shaders write). Learns first: a target goes without pixel-format views once runs with the switch saw it for 5 minutes and the game never viewed it in another format (`texture-casts.txt` beside the pipeline cache; delete it to learn again). Picture unchanged; gain in the game not measured yet. Default 0 |
+| `SILICA_METAL_TEX_COMPRESS=0` | On in the start script and the launcher (off unless set elsewhere). Colour targets keep the GPU's lossless compression (M5: also those shaders write). Learns first: a target goes without pixel-format views once runs with the switch saw it for 5 minutes and the game never viewed it in another format (`texture-casts.txt` beside the pipeline cache; delete it to learn again). Picture unchanged; gain in the game not measured yet. `0`: off |
 | `SILICA_METAL_TEX_HEAP_MB=<MB>` | The size of the heaps streamed textures lie in, 4 to 64. The launcher sets 8; 16 unless set |
 | `SILICA_METAL_ALIAS_LAZY=1` | The title's 297 MB pool for passing images in pieces of 1 MB that get memory only when something uses them, about 0.1 GB less. Off, as unless set: with it the GPU reads old data where a range reaches over two pieces, and it hung in the first scene of a new story |
 | `SILICA_METAL_GOVERNOR=1` | Frees unused textures when the device nears its working set, and refuses a settings change that resets the frame with less than 1.5 GiB of room. The `16gb` set turns it on (`0` turns it off). Its line once a minute says how much of the use is outside the residency set: that part is counted, and no pass can free it |
@@ -204,6 +205,9 @@ If memory is tight or textures turn to coloured noise:
 | `SILICA_WIND_STEPS` | `4` | How often a frame the wind's pressure is smoothed; the title does it 10 times. An even number, `0`: as the title does it. The wind is a little less exact. 1.2 to 0.4 ms GPU a frame on an M5, standing |
 | `SILICA_HALVES_LOCAL_FOR` | 27 programs | Compute programs, by hash, whose two halves of a 64-lane wave run as waves of their own, without the hand-overs that keep them in step: less exact. 3.4 to 2.0 ms GPU a frame on an M5, standing. If shadows, hair or trees flicker, start with it empty (`SILICA_HALVES_LOCAL_FOR=`) and please report it |
 | `SILICA_HALVES_LDS_ORDER` | 4 programs | Compute programs, by hash, that get waits for the other half of a 64-lane wave where they share group memory. Without them the brightness grid had wrong values at random. No GPU time. Empty: none |
+| `SILICA_METALFX_SHARPNESS` | `0.5` (start script) | Sharpens the upscaled picture, `0` to `1`. `0`: as the title asks for |
+| `SILICA_VIGNETTE`, `SILICA_DARK_EDGES` | `0` (start script) | The title darkens the picture's corners and edges. `0`: without; `1`: as the title does it |
+| `SILICA_HDR` | `0` | A test, tried without Wine on one M5 only. `1`: the title makes its picture for an HDR display and macOS shows it so. About 0.3 ms of GPU time a frame. `SILICA_HDR_PAPER` (`203`) is the brightness of the title's shown as ordinary white: lower is brighter |
 | `SILICA_METAL4_CMD` | `1` with macOS 27 or newer, else `0` | `1`: the Metal 4 command path. It is built to go on with a new queue when macOS ignores the old one after GPU hangs; with Metal 3 the picture then stays away. `0`: Metal 3, as on every Mac before macOS 26. The launcher has a switch for it |
 | `SILICA_MTL4_EARLY_GEO` | `0` | Metal 4 path only. `1`: the geometry of a render pass starts while earlier passes still run, unless a barrier is about something its vertex and mesh programs read. About 0.2 ms a frame on an M5. `ab` changes between both every 10 s (`SILICA_MTL4_EARLY_GEO_SECS`) and logs the time a frame took each way |
 | `SILICA_MTL4_RT_LANE` | `2` (start script) | Metal 4 path only. `1`: the ray tracing structures are built and updated beside the drawing that follows them, and only the programs that trace rays wait for them. `2`: the passes that prepare them and the title's transforms of distant stand-ins go beside the drawing too, and more of the frame gets past them. `ab` (`0` and `1`) and `ab2` (`1` and `2`) change between two ways every 2 s (`SILICA_MTL4_RT_LANE_MS`) and log the time a frame took each way. On an M5 `1` won 0.31 ms a frame (two drives), `2` another 0.36 ms (one drive) |
@@ -229,7 +233,13 @@ Compiled pipelines are kept in one archive per kind (`pipelines-compute.metallib
 
 ## 7. `settings.ini`
 
-The F10 menu writes `settings.ini` beside the saves:
+The F10 menu writes `settings.ini` beside the saves. On macOS 27, with the launcher:
+
+```
+~/Library/Application Support/Silica/data/<title id>/settings.ini
+```
+
+Under the Wine of `./setup.sh`:
 
 ```
 <Wine prefix>/drive_c/users/crossover/AppData/Local/silica/data/<title id>/settings.ini

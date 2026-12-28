@@ -3906,7 +3906,7 @@ void main() {
     /// ones: the cut needs no host copy.
     #[test]
     fn a_copy_into_aliased_memory_keeps_its_order_when_the_piece_is_split() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };

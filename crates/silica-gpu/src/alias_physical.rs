@@ -1671,9 +1671,7 @@ fn start_check_placed() -> Result<(), String> {
 mod tests {
     use super::*;
     use windows::core::s;
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-    };
+    use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
     use crate::compute::Param;
     use std::sync::Arc;
@@ -2133,7 +2131,7 @@ void main(uint3 id : SV_DispatchThreadID)
         if !pieces_on() {
             return;
         }
-        use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
+        use silica_os::win::PAGE_NOACCESS;
         let len = crate::tile_plan::PIECE + 4 * PAGE;
         // SAFETY: address space for the test, two pages at the line committed.
         let at =

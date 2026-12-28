@@ -1,6 +1,8 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
 mod policy;
+#[path = "../../apps/silica/replacements.rs"]
+mod replacements;
 mod wide_stores;
 
 use std::path::{Path, PathBuf};
@@ -33,6 +35,8 @@ enum Cmd {
         /// The mapped title image in Silica's cache (`images/silica-image-<hash>.dll`).
         image: PathBuf,
     },
+    /// Compile the replacement shaders into target/shader-replace, as the build of the program for Wine does.
+    Replacements,
 }
 
 fn main() -> Result<()> {
@@ -40,6 +44,10 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Cmd::Policy { staged } => policy::run(&root, staged),
         Cmd::WideStores { image } => wide_stores::run(&image),
+        Cmd::Replacements => {
+            replacements::compile_all(&root);
+            Ok(())
+        }
         Cmd::InstallHooks => {
             let status = Command::new("git")
                 .args(["config", "core.hooksPath", ".githooks"])

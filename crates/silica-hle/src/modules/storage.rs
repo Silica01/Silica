@@ -104,7 +104,7 @@ pub(crate) fn used_bytes(dir: &Path) -> u64 {
 pub(crate) fn disk_free(dir: &Path) -> u64 {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
+        use silica_os::os_win::OsStrExt;
         let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
         let mut free = 0;
         let null = std::ptr::null_mut();

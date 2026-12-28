@@ -1465,12 +1465,7 @@ static NO_IMAGE: AtomicU64 = AtomicU64::new(0);
 /// (`silica_loader::title_tls_index`), so code of ours that does what a
 /// title function does takes the block from that index.
 fn title_tls_block() -> usize {
-    let array: usize;
-    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
-    #[cfg(target_arch = "x86_64")]
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
-    #[cfg(target_arch = "arm64ec")]
-    unsafe { std::arch::asm!("ldr {}, [x18, #0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    let array = silica_loader::tls_array();
     let index = silica_loader::title_tls_index().unwrap_or(0) as usize;
     // SAFETY: the array has a slot for every TLS index of the process.
     unsafe { ((array + index * 8) as *const usize).read() }
@@ -1479,12 +1474,7 @@ fn title_tls_block() -> usize {
 /// The calling thread's static TLS block exists: as the title tests it
 /// (byte +8 of the block) before it uses a readback item, and makes it.
 fn tls_ready(t: &At) {
-    let array: usize;
-    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
-    #[cfg(target_arch = "x86_64")]
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
-    #[cfg(target_arch = "arm64ec")]
-    unsafe { std::arch::asm!("ldr {}, [x18, #0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    let array = silica_loader::tls_array();
     // SAFETY: the thread's TLS array and the title's slot in it; the title's
     // `TlsIndex`.
     unsafe {
@@ -1950,21 +1940,21 @@ impl PlainLayout {
 #[repr(C)]
 struct LayoutVtable {
     /// +0 (object, delete) -> object.
-    destroy: extern "system" fn(*mut PlainLayout, u32) -> *mut PlainLayout,
+    destroy: extern "system" /* ours */ fn(*mut PlainLayout, u32) -> *mut PlainLayout,
     /// +8 -> +48.
-    bytes_per_element: extern "system" fn(*const PlainLayout) -> u32,
+    bytes_per_element: extern "system" /* ours */ fn(*const PlainLayout) -> u32,
     /// +16 (object, x, y, z, sample) -> the element's offset.
-    texel_offset: extern "system" fn(*const PlainLayout, u32, u32, u32, u32) -> u64,
+    texel_offset: extern "system" /* ours */ fn(*const PlainLayout, u32, u32, u32, u32) -> u64,
     /// +24 (object, x, y, z) -> +48 * x + +32 * y + +36 * z.
-    linear_offset: extern "system" fn(*const PlainLayout, u32, u32, u32) -> u32,
+    linear_offset: extern "system" /* ours */ fn(*const PlainLayout, u32, u32, u32) -> u32,
     /// +32 (object, to the image, from a plain image) -> bool: rows in.
-    tile_copy: extern "system" fn(*const PlainLayout, *mut u8, *const u8) -> u8,
+    tile_copy: extern "system" /* ours */ fn(*const PlainLayout, *mut u8, *const u8) -> u8,
     /// +40 (object, to a plain image, from the image) -> bool: rows out.
-    detile_copy: extern "system" fn(*const PlainLayout, *mut u8, *const u8) -> u8,
+    detile_copy: extern "system" /* ours */ fn(*const PlainLayout, *mut u8, *const u8) -> u8,
     /// +48 -> +64.
-    slice_size: extern "system" fn(*const PlainLayout) -> u64,
+    slice_size: extern "system" /* ours */ fn(*const PlainLayout) -> u64,
     /// +56 -> +36 * +44: the plain image's bytes.
-    plain_size: extern "system" fn(*const PlainLayout) -> u32,
+    plain_size: extern "system" /* ours */ fn(*const PlainLayout) -> u32,
 }
 
 static LAYOUT_VTABLE: LayoutVtable = LayoutVtable {
@@ -2462,7 +2452,7 @@ extern "system" fn fill7() -> u64 {
 }
 
 /// The fills in the table's order, and the title's names for them.
-const FILLS: [(&str, extern "system" fn() -> u64); 8] = [
+const FILLS: [(&str, extern "system" /* ours */ fn() -> u64); 8] = [
     ("tex_cpu_view_fill_rgba8_256x128_q", fill0),
     ("tex_cpu_view_fill_heightmap_bc7_q", fill1),
     ("tex_cpu_view_fill_watersystemheightmap_q", fill2),

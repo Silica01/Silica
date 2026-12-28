@@ -1,0 +1,30 @@
+[package]
+name = "silica-mac"
+description = "The native macOS launcher of path B (docs/without-wine.md): maps Windows x86-64 images into an x86_64 macOS process under Rosetta and runs them without Wine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+silica-os.workspace = true
+silica-pe.workspace = true
+silica-loader.workspace = true
+silica-game.workspace = true
+silica-hle.workspace = true
+silica-gpu.workspace = true
+silica-core.workspace = true
+silica-shader.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+tracing.workspace = true
+walkdir.workspace = true
+
+[features]
+# Named by the hooks shared with apps/silica.
+diagnostics = []
+
+[lints]
+workspace = true

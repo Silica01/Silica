@@ -4,11 +4,13 @@
 
 Silica builds on the GPL-3.0-or-later projects WinMac and Victory; [NOTICE](NOTICE) names their authors.
 
-![Silica: a program window above the layers Silica, Wine with D3DMetal, Metal and Apple Silicon](docs/images/banner.svg)
+![Silica: a program window above the layers Silica, CrossArchitecture, Metal and Apple Silicon](docs/images/banner.svg)
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-**Silica** is a compatibility layer that runs an Xbox Series title on Apple Silicon Macs, from files you supply. The layer is a Windows program that runs under CrossOver Wine (x86-64 code through Rosetta 2). GPU work goes through Silica's own **native Metal backend** (with Metal hardware ray tracing for replacement shaders you supply), or through Apple's D3DMetal.
+**Silica** is a compatibility layer that runs an Xbox Series title on Apple Silicon Macs, from files you supply. Since version 0.3 it does so **without Wine and without Rosetta**: on macOS 27 Silica is a native ARM64 program that loads and starts the title itself, answers its Windows and console calls with code of its own, and runs the title's x86-64 code through Apple's CrossArchitecture. GPU work goes through Silica's own **native Metal backend** (with Metal hardware ray tracing for replacement shaders you supply).
+
+On macOS 15 and 26 Silica runs through Wine, as before, and on macOS 27 the launcher can still switch to it.
 
 **This repository contains no game files, code or assets.** You need your own copy of the title. Silica is not affiliated with or endorsed by any developer, publisher or platform holder. See [NOTICE](NOTICE).
 
@@ -20,7 +22,8 @@ Silica builds on the GPL-3.0-or-later projects WinMac and Victory; [NOTICE](NOTI
 |---|---|
 | **[Tuning guide](docs/tuning.md)** | Every setting worth changing before and during play: the F10 menu, `settings.ini`, rays, memory presets, trackpad pressure, the frame-rate counter |
 | **[Mac reference](docs/macos.md)** | Controls, game controllers, Wine patches, Metal and Rosetta problems and the switches that fix them |
-| **[Native ARM64 (optional)](docs/macos-arm64.md)** | Guided setup (`tools/macos/setup-arm64.sh`) for running natively on ARM64 Wine 12 + ARM64EC (CrossArchitecture.framework or FEX) on macOS 27+ |
+| **[Without Wine](docs/without-wine.md)** | The default on macOS 27: what it needs, where the saves are, how to go back to Wine, what to do when it does not start |
+| **[ARM64 Wine (optional)](docs/macos-arm64.md)** | Guided setup (`tools/macos/setup-arm64.sh`) for the way through a native ARM64 Wine 12 on macOS 27+ |
 | **[Architecture](docs/architecture.md)** | How the loader, runtime, GPU layer and shader translator fit together |
 | **[Asset policy](docs/asset-policy.md)** | What may and may not be committed |
 | **[Developing](DEVELOPING.md) / [Contributing](CONTRIBUTING.md)** | Building, tests, the rules for a change |
@@ -35,9 +38,18 @@ Open the Terminal, paste this line and press Return:
 curl -fsSL https://raw.githubusercontent.com/Silica01/Silica/main/install.sh | zsh
 ```
 
-It downloads Silica to `~/Silica`, builds the launcher into `~/Applications` and opens it. The launcher's setup page shows what is still missing (two free downloads from Apple need your own sign-in), builds everything with one click and lets you choose your game folder. It needs about 20 GB of free space, and building takes a while. When there is a newer version, the launcher shows an update button; the same line works for that too.
+It downloads Silica to `~/Silica`, builds the launcher into `~/Applications` and opens it. The launcher's setup page shows what is still missing, builds everything with one click and lets you choose your game folder. You need:
 
-On macOS 15 or 26, or without the launcher, use the steps below.
+- [Homebrew](https://brew.sh) and Apple's command line tools
+- Apple's **Game Porting Toolkit 4.0 beta 4 or newer**: one free download that needs your own Apple sign-in. Leave the `.dmg` unopened in `~/Downloads`
+- About 12 GB of free space
+- Your own copy of the title, in its original folder layout
+
+Building takes a few minutes. The first start then translates the title's shaders and builds their pipelines before the game opens, about 6 minutes on an M5; later starts only add what is missing. When there is a newer version, the launcher shows an update button; the same line works for that too.
+
+**Coming from 0.2?** Press the update button. The launcher then asks for the new setup once. Your saves and settings are copied to a folder of their own at the first start and stay where they were as well.
+
+On macOS 15 or 26 use the steps below.
 
 **Tried it?** [Tell us how it runs or what went wrong](https://github.com/Silica01/Silica/issues/new/choose). The forms ask for your Mac, the settings and the log.
 
@@ -45,7 +57,9 @@ On macOS 15 or 26, or without the launcher, use the steps below.
 
 ---
 
-## Requirements
+## macOS 15 and 26: through Wine
+
+### Requirements
 
 - Apple Silicon Mac (M1 or newer), macOS 15 or newer. Measured mostly on a Mac mini M5 Pro with 24 GB.
 - Rosetta 2 (`softwareupdate --install-rosetta`), the Xcode command line tools and [Homebrew](https://brew.sh).
@@ -54,7 +68,7 @@ On macOS 15 or 26, or without the launcher, use the steps below.
 - An `x86_64-w64-mingw32` C compiler for the Windows side of the Metal bridge (`brew install mingw-w64`, or llvm-mingw).
 - Your own copy of the title, in its original folder layout.
 
-## Quick start
+### Quick start
 
 1. **Get Apple's Game Porting Toolkit** `.dmg` from [developer.apple.com](https://developer.apple.com/games/game-porting-toolkit/) (any Apple account) into `~/Downloads`.
 2. **Build everything**: Wine, D3DMetal, Silica and the Metal bridge. About an hour the first time; finished steps are skipped when you run it again.
@@ -80,8 +94,10 @@ Using an AI agent? Point it at [AGENTS.md](AGENTS.md): it has the setup, the run
 
 ## New in Silica
 
+- Runs without Wine and without Rosetta on macOS 27, with a runtime of its own. In our test drives it was about as fast as through Wine; what goes away is the 20 minutes of building Wine and one of the two Apple downloads.
 - A launcher app for macOS in English, German and French, where you pick your own game folder and the main settings. It sets Silica up by itself (macOS 27) and has an update button; FSR 4 can be added from its Upscaler list (needs Xcode, mainly worth it on an M5); its defaults were measured on an M5 with 16 GB.
-- The running game shows Silica's icon in the Dock (native ARM64 setup).
+- The running game shows Silica's name and icon in the Dock (macOS 27).
+- A sharper picture without the title's dark corners, at next to no cost; each can be [put back](docs/tuning.md).
 - The settings menu over the game (F10) in the launcher's look: every option explained, with all the values it takes and whether a change waits for the next start. The frame-rate counter has the same look.
 - PlayStation pads over HID with the title's PS5 trigger effects and PlayStation button prompts (the native Bluetooth path for the DualSense comes from WinMac).
 - Fewer hitches: priorities for the submit, upload and audio threads, and faster streaming.
@@ -136,7 +152,7 @@ A `SILICA_*` variable you set before a launcher wins over the launcher's default
 | I J K L | Camera from the keyboard |
 | F10 | Settings menu |
 
-`SILICA_KEYMAP=legacy` brings back the older keyboard layout. Xbox and PlayStation pads work through SDL in Wine: see [docs/macos.md](docs/macos.md).
+`SILICA_KEYMAP=legacy` brings back the older keyboard layout. Xbox and PlayStation pads work through Apple's GameController without Wine and through SDL in Wine: see [docs/macos.md](docs/macos.md).
 
 ---
 
@@ -144,7 +160,9 @@ A `SILICA_*` variable you set before a launcher wins over the launcher's default
 
 | Path | What it is |
 |---|---|
-| `apps/silica` | The `silica.exe` program: commands and the run loop |
+| `apps/silica-mac`, `arm64` | The program without Wine: maps and starts the title, the Windows functions it calls, window, input and sound; `arm64` is its ARM64 form with the calls to and from x86-64 code |
+| `crates/silica-os` | The Windows functions Silica's own crates use, for macOS |
+| `apps/silica` | The `silica.exe` program for the way through Wine: commands and the run loop |
 | `crates/silica-loader` | Maps and patches the title's image and starts it |
 | `crates/silica-hle` | The console runtime: system library stand-ins, input, memory, the settings file |
 | `crates/silica-gpu` | D3D12.X to PC D3D12, and the native Metal backend in `src/metal/` |

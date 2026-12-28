@@ -21,10 +21,11 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::WriteFile;
 
-use windows_sys::Win32::System::Diagnostics::Debug::{
+use silica_os::x64::{
     AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
-    RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
+    RtlVirtualUnwind, SetUnhandledExceptionFilter,
 };
+use windows_sys::Win32::System::Diagnostics::Debug::UNW_FLAG_NHANDLER;
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW,
@@ -32,6 +33,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+
 /// Frames listed per report.
 pub(crate) const MAX_FRAMES: usize = 40;
 
@@ -158,7 +160,7 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
             .append(true)
             .open(&file)
         {
-            use std::os::windows::io::AsRawHandle;
+            use silica_os::os_win::AsRawHandle;
             let raw = opened.as_raw_handle() as isize;
             if SEH_LOG_FILE.set(opened).is_ok() {
                 SEH_LOG.store(raw, Ordering::Release);
@@ -300,7 +302,7 @@ fn cpu_name() -> String {
 
 #[cfg(not(target_arch = "x86_64"))]
 fn cpu_name() -> String {
-    "ARM64EC".into()
+    if cfg!(target_arch = "arm64ec") { "ARM64EC".into() } else { "ARM64".into() }
 }
 
 /// The running Windows as `major.minor.build`. `RtlGetVersion` gives the
@@ -460,7 +462,7 @@ pub fn report_crashes() {
             .map(|o| (o, std::sync::atomic::AtomicU64::new(0)))
             .collect()
     });
-    unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
+    unsafe extern "system" /* host */ fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
         unsafe { report_unhandled(info) };
         EXCEPTION_CONTINUE_SEARCH
@@ -591,15 +593,13 @@ pub(crate) fn read_counter(context: &mut CONTEXT) {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: rdtsc is on every x86-64 CPU.
         unsafe { std::arch::x86_64::_rdtsc() }
-        #[cfg(target_arch = "arm64ec")]
+        #[cfg(any(target_arch = "arm64ec", target_arch = "aarch64"))]
         // SAFETY: cntvct_el0 is the user-readable ARMv8 virtual counter.
         unsafe {
             let v: u64;
             std::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack));
             v
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "arm64ec")))]
-        0
     } else {
         0
     };
@@ -772,6 +772,15 @@ pub fn nop_clwb_loops(base: u64, info: &silica_pe::ImageInfo) -> usize {
     // SAFETY: flushes the whole instruction cache of our process.
     unsafe { FlushInstructionCache(GetCurrentProcess(), std::ptr::null(), 0) };
     patched
+}
+
+/// mac: [`emulate_amd_only`] as a vectored handler for the native
+/// launcher's dispatcher, which calls them as Windows does (win64, with
+/// `EXCEPTION_POINTERS`): -1 continues at the next instruction.
+#[cfg(not(target_os = "windows"))]
+pub unsafe extern "system" fn amd_only_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // SAFETY: the dispatcher's exception pointers.
+    if unsafe { emulate_amd_only(info) } { -1 } else { 0 }
 }
 
 /// `clzero` at `context.Rip`. An exception costs about a microsecond and
@@ -950,7 +959,7 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
-unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+unsafe extern "system" /* host */ fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // A trap of the title's that `SILICA_STEP_OVER` lets it go on behind.
     // SAFETY: the system passes valid exception pointers.
     if unsafe { step_over(info) } {
@@ -1260,7 +1269,7 @@ fn user_address(address: u64) -> bool {
 fn frame_register_inside(
     context: &CONTEXT,
     image: u64,
-    entry: *const windows_sys::Win32::System::Diagnostics::Debug::IMAGE_RUNTIME_FUNCTION_ENTRY,
+    entry: *const silica_os::x64::IMAGE_RUNTIME_FUNCTION_ENTRY,
     low: usize,
     high: usize,
 ) -> bool {
@@ -1333,11 +1342,8 @@ fn module_of(address: usize) -> Option<String> {
 /// cause: a wild pointer, an allocation whose commit failed, a stack
 /// overrun, a write to code or constants.
 fn memory_at(address: usize) -> String {
-    use windows_sys::Win32::System::Memory::{
-        MEM_FREE, MEM_IMAGE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE,
-        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
-        PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
-    };
+    use windows_sys::Win32::System::Memory::{MEM_IMAGE, PAGE_EXECUTE_WRITECOPY, PAGE_WRITECOPY};
+    use silica_os::win::{MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualQuery};
     // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: reads the address space's bookkeeping, not `address` itself.
@@ -1373,9 +1379,7 @@ fn memory_at(address: usize) -> String {
 /// will not fault inside this handler).
 #[cfg(feature = "diagnostics")]
 fn page_readable(address: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
-    };
+    use silica_os::win::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
     // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: reads the address space's bookkeeping, not `address` itself.
@@ -1510,8 +1514,9 @@ mod tests {
         assert_eq!(skip_list("1dac734, 0x2d5f3e2,zz,"), vec![0x1dac734, 0x2d5f3e2]);
         assert!(skip_list("").is_empty());
     }
+    use silica_os::x64::EXCEPTION_RECORD;
     use windows_sys::Win32::System::Diagnostics::Debug::{
-        EXCEPTION_RECORD, RtlCaptureContext, RtlCaptureStackBackTrace,
+        RtlCaptureContext, RtlCaptureStackBackTrace,
     };
 
     #[test]
@@ -1583,7 +1588,7 @@ mod tests {
 
     #[test]
     fn an_off_stack_frame_register_ends_the_walk() {
-        use windows_sys::Win32::System::Diagnostics::Debug::IMAGE_RUNTIME_FUNCTION_ENTRY;
+        use silica_os::x64::IMAGE_RUNTIME_FUNCTION_ENTRY;
         // Unwind info at offset 0 of a fake image: version 1, no prologue or
         // codes, frame register 5 (rbp).
         let image = [1u8, 0, 0, 5];
@@ -1653,7 +1658,7 @@ mod tests {
         // ours; `RtlCaptureContext` wants the context 16-byte aligned too.
         unsafe {
             let mut context = Aligned16(std::mem::zeroed());
-            RtlCaptureContext(&mut context.0);
+            RtlCaptureContext((&raw mut context.0).cast());
             let mut walked = [null_mut(); 8];
             let n = RtlCaptureStackBackTrace(0, 8, walked.as_mut_ptr(), null_mut());
             let frames = unwind(context.0);
@@ -1693,10 +1698,7 @@ mod tests {
 
     #[test]
     fn memory_at_names_what_an_access_hit() {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
-            PAGE_READWRITE, VirtualAlloc, VirtualFree,
-        };
+        use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         // SAFETY: reserves four pages of ours and commits three of them;
         // nothing reads or writes them.
         let base = unsafe {
@@ -1851,10 +1853,7 @@ mod tests {
         assert_eq!(clwb_len(&[]), None);
 
         // Emulation at the last 4 and 5 bytes of a page with an unreadable page after it.
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
-            VirtualFree, VirtualProtect,
-        };
+        use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect};
         // SAFETY: two pages of ours, the second unreadable so reading past the first faults.
         unsafe {
             let page = VirtualAlloc(
@@ -2389,10 +2388,7 @@ mod tests {
 
     #[test]
     fn instruction_bytes_stop_at_the_end_of_their_page() {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
-            VirtualFree, VirtualProtect,
-        };
+        use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect};
         // rdpru, then the next instruction (mov rcx, rax) and padding.
         let mut code = [0x90_u8; 16];
         code[..6].copy_from_slice(&[0x0f, 0x01, 0xfd, 0x48, 0x89, 0xc1]);

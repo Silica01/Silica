@@ -95,7 +95,7 @@ extern "system" fn single(this: *const u8, arg: usize, sink: usize) {
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
 #[cfg(windows)]
 pub unsafe fn install(base: usize, size: usize, active: bool) {
-    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    use silica_os::win::{PAGE_READWRITE, VirtualProtect};
     if SLOT + 8 > size {
         return;
     }

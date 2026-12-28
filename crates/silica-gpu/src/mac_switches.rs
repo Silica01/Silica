@@ -530,8 +530,8 @@ pub(crate) fn halves_order_for(container: &[u8]) -> bool {
 
 /// Whether the wave64 program in `container` runs with each 32-lane half as a wave of its own
 /// (`SILICA_HALVES_LOCAL_FOR=<16-hex hash>[,<hash>...]`, `1` for every program), without the
-/// hand-overs that keep the halves in step. Less exact: a read across the halves sees only its own
-/// half then, which is not what the console computes. Off unless set; the start script names 27.
+/// hand-overs that keep the halves in step. For measuring: a read across the halves sees only
+/// its own half then, which is not what the console computes. Off by default.
 pub(crate) fn halves_local_for(container: &[u8]) -> bool {
     static RULE: OnceLock<(bool, Vec<String>)> = OnceLock::new();
     let (all, only) = RULE.get_or_init(|| {
@@ -547,18 +547,6 @@ pub(crate) fn halves_local_for(container: &[u8]) -> bool {
         rule
     });
     *all || (!only.is_empty() && only.contains(&blake3::hash(container).to_hex()[..16].to_owned()))
-}
-
-/// `options` with nothing that keeps the halves of a wave64 program in step ([`halves_local_for`]).
-pub(crate) fn halves_apart(options: silica_shader::emit::Options) -> silica_shader::emit::Options {
-    silica_shader::emit::Options {
-        halves_exchange: false,
-        halves_walk: false,
-        halves_whole_wave: false,
-        halves_group_skip: false,
-        halves_fast_first: false,
-        ..options
-    }
 }
 
 fn order_rule(name: &'static str) -> (bool, Vec<String>) {
@@ -1035,6 +1023,18 @@ pub(crate) fn metal_rt_compact() -> bool {
 pub(crate) fn metal_rt_ordered() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     metal_rt_and(&ON, "SILICA_METAL_RT_ORDERED", "a top level's contributions and instance array are written on the list beside its build")
+}
+
+/// mac, `SILICA_METAL_RT_TOP_FRESH` (`0` unless set; `rays.sh` sets `1`; with [`metal_rt_top_places`]): 1: a top level's
+/// tree is made anew as soon as two in a hundred of its objects stand far from where it was made for. 0: when many come at
+/// once, and after 120 refits. 2 (`ab`): changes over every 6 s and logs the time a frame took each way.
+pub(crate) fn metal_rt_top_fresh() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("SILICA_METAL_RT_TOP_FRESH").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("ab") => 2,
+        _ => 0,
+    })
 }
 
 /// mac, `SILICA_METAL_RT_TOP_PLACES=1` (off unless set; needs [`metal_rt`]; `rays.sh` sets it): a top level's instances
@@ -2303,24 +2303,6 @@ pub(crate) mod tests {
         heap_sync_threads, key, overlapping_rule, quick, setting, spans_rule, texture_workers,
         uav_size, whole_wave_lds, writers,
     };
-
-    /// A program with its halves apart has a translation of its own; the others keep theirs.
-    #[test]
-    fn halves_apart_have_a_key_of_their_own() {
-        let on = silica_shader::emit::Options {
-            halves_local: true,
-            halves_exchange: true,
-            halves_walk: true,
-            halves_whole_wave: true,
-            halves_group_skip: true,
-            halves_fast_first: true,
-            ..Default::default()
-        };
-        let apart = super::halves_apart(on);
-        assert!(apart.halves_local && !apart.halves_exchange && !apart.halves_walk && !apart.halves_whole_wave);
-        assert_ne!(crate::shader_cache::translation_build(on), crate::shader_cache::translation_build(apart));
-        assert_eq!(uav_size(Some("0a5d4f9047b3dce4,0c028454b58543f0")).1.len(), 2);
-    }
 
     #[test]
     fn alias_physical_counts_only_when_set() {

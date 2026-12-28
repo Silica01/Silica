@@ -248,7 +248,7 @@ mod dialog {
         entry.typed
     }
 
-    extern "system" fn procedure(
+    extern "system" /* host */ fn procedure(
         dialog: HWND,
         message: u32,
         wparam: WPARAM,

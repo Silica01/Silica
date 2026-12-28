@@ -17,12 +17,21 @@ SILICA="${0:A:h:h:h}"   # this checkout, wherever it is
 # 43.4 at 35.8, 7-8 ms of Rosetta overhead), upload 3.9 -> 0.7 ms, worst stall 58 ms. Its own prefix
 # (target/wineprefix-arm64-play-crossarch) and pipeline cache. No extra recording threads there (x86-64 only), so
 # texture ultra + hair high + RT shadows together run out of a title pool at start. SILICA_WINE_ARM64=0 is Rosetta.
+# 0.3.0: without Wine (tools/macos/nowine.sh, docs/without-wine.md) by default, about as fast as with it.
+# SILICA_RUNTIME=wine is the way through Wine, as is the launcher's switch.
+ROOT=$SILICA
+. "$SILICA/tools/macos/runtime.sh"
+[ "$SILICA_RUNTIME" = nowine ] && export SILICA_WINE_ARM64=0
 export SILICA_WINE_ARM64=${SILICA_WINE_ARM64:-1}
 if [ "$SILICA_WINE_ARM64" = 1 ]; then
     export SILICA_ARM64_TRANSLATOR=${SILICA_ARM64_TRANSLATOR:-crossarch}
     metal_cache_default="$SILICA/target/metal-cache-arm64"
 else
     metal_cache_default="$SILICA/target/metal-cache"
+fi
+if [ "$SILICA_RUNTIME" = nowine ]; then
+    . "$SILICA/tools/macos/native-parts.sh"
+    metal_cache_default="$SILICA/target/metal-cache-native"
 fi
 
 # GPU memory limit 13312 MiB on a 16 GB Mac (lost at every reboot). Other sizes keep what macOS gives: nothing was
@@ -310,6 +319,16 @@ export SILICA_SHADER_REPLACE=${SILICA_SHADER_REPLACE-117143a278e9a631,488b12f581
 # The console's 16-bit float math as native half operations where it rounds to nearest even (after VIctory Bogdy
 # PR #154). 12 Dec: GPU 47.6 -> 45.4 ms, 19.6 -> 21.5 fps in free play, picture checked by eye. 0 turns it off.
 export SILICA_NATIVE_F16=${SILICA_NATIVE_F16:-1}
+# 0.3.0, picture options that cost next to nothing: the upscaled picture sharpened (0 to 1; the title asks for 0, the pass
+# runs either way), and the title's dark corners and dark screen edges left out. SILICA_METALFX_SHARPNESS=0,
+# SILICA_VIGNETTE=1 and SILICA_DARK_EDGES=1 go back.
+export SILICA_METALFX_SHARPNESS=${SILICA_METALFX_SHARPNESS:-0.5}
+export SILICA_VIGNETTE=${SILICA_VIGNETTE:-0}
+export SILICA_DARK_EDGES=${SILICA_DARK_EDGES:-0}
+# HDR, a test (tools/metal/bridge/hdr-out.h): the title makes its picture for an HDR display and macOS shows it so.
+# SILICA_HDR_PAPER: the nits of the title's shown as ordinary white (203; lower is brighter); SILICA_HDR_NITS: the
+# brightest it is told of (1000). About 0.3 ms of GPU a frame. 1 turns it on.
+export SILICA_HDR=${SILICA_HDR:-0}
 # macOS full screen with the drawable at the game's 1920x1080 output: the window server hands the layer straight to
 # the display (its own GPU work 54 -> 1 ms/s) and the present pass no longer scales. 12 Dec, 60 Hz: 22.6 fps,
 # GPU 42.8 ms. 0 turns full screen off; SILICA_METAL_DRAWABLE= (empty) brings back the window-sized drawable.
@@ -339,8 +358,8 @@ export SILICA_METAL_BUFFER_CACHE=${SILICA_METAL_BUFFER_CACHE:-1}
 [ "$SILICA_SET" = 32gb ] || export SILICA_KEPT_MIPS_MB=${SILICA_KEPT_MIPS_MB:-160}   # the 32gb set has its own
 # 22 Dec: colour targets without pixel-format views, so the M5 compresses them losslessly (picture unchanged). It learns
 # which targets the title views in another format: the first run of 5 minutes or more only watches, later ones save.
-# In-game gain not measured yet, so off; the launcher app has a switch for it. 1 turns it on.
-export SILICA_METAL_TEX_COMPRESS=${SILICA_METAL_TEX_COMPRESS:-0}
+# On since 0.3.0; how much it gains in the game is not measured. The launcher app has a switch for it; 0 turns it off.
+export SILICA_METAL_TEX_COMPRESS=${SILICA_METAL_TEX_COMPRESS:-1}
 # Below 32 GB, world detail starts at 0.7 of the title's distance (far things appear later); from 32 GB on it is the
 # title's own. "Object detail distance" in the F10 menu changes it on every Mac. SILICA_DRAW_SCALE=<0.2 to 1.5> fixes it
 # for one run, and the menu then cannot.
@@ -435,6 +454,7 @@ fi
 cd "$SILICA" || exit 1
 tag="play-$(date +%Y-%m-%d-%H%M)"
 if [ "$SILICA_WINE_ARM64" = 1 ]; then host="ARM64 + CrossArchitecture"; else host="Rosetta"; fi
+[ "$SILICA_RUNTIME" = nowine ] && { [ "$SILICA_NATIVE_ARCH" = arm64 ] && host="nativ, ohne Wine" || host="ohne Wine, Rosetta"; }
 echo "Silica startet ($host, Ausgabe $SILICA_OUTPUT, Upscaler $SILICA_UPSCALER_MODE, Speicherprofil $SILICA_SET, FSR 4 ${SILICA_FSR4}, Frame Generation ${SILICA_METALFX_FG}, Metal 4 ${SILICA_METAL4_CMD}). Log: $SILICA/bench-logs/$tag.log"
 # Read by the Silica Launcher app (tools/macos/game-launcher) to offer the run's log.
 echo "LOG: $SILICA/bench-logs/$tag.log"

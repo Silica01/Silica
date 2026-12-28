@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use rayon::prelude::*;
 
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+use silica_os::win::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
 use super::format::{self, mtl};
 use super::{Handle, Object, Stream, TextureArgs, ViewArgs, upload_pool};
@@ -3077,12 +3077,12 @@ fn verify_page_hash(bytes: &[u8], previous: u64, fast: bool, hits: &mut u64) -> 
 }
 
 /// Fast content hash of a subresource's tiled bytes: `1` if every byte is 0,
-/// else `(hash | 4)` (never 0, 1 or 2). On arm64ec (native ARM64 Wine) with
+/// else `(hash | 4)` (never 0, 1 or 2). On arm64ec (native ARM64 Wine) and ARM64 macOS with
 /// the ARMv8 crypto instructions, an AES-round hash (from the original project
 /// ab50fd9); else the scalar one. One process uses one of them throughout:
 /// the hashes are compared within a run only.
 fn hash_bytes(bytes: &[u8]) -> u64 {
-    #[cfg(target_arch = "arm64ec")]
+    #[cfg(any(target_arch = "arm64ec", target_arch = "aarch64"))]
     {
         if has_arm64_aes() {
             // SAFETY: `has_arm64_aes()` verified runtime ARMv8 AES crypto support.
@@ -3090,6 +3090,11 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
         }
     }
     hash_bytes_scalar(bytes)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn has_arm64_aes() -> bool {
+    std::arch::is_aarch64_feature_detected!("aes")
 }
 
 #[cfg(target_arch = "arm64ec")]
@@ -3112,7 +3117,7 @@ fn has_arm64_aes() -> bool {
     }
 }
 
-#[cfg(target_arch = "arm64ec")]
+#[cfg(any(target_arch = "arm64ec", target_arch = "aarch64"))]
 #[inline]
 fn splitmix64(mut x: u64) -> u64 {
     x ^= x >> 30;
@@ -3122,7 +3127,7 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-#[cfg(target_arch = "arm64ec")]
+#[cfg(any(target_arch = "arm64ec", target_arch = "aarch64"))]
 #[target_feature(enable = "aes")]
 unsafe fn hash_bytes_arm64_aes(bytes: &[u8]) -> u64 {
     use std::arch::aarch64::*;
@@ -3387,6 +3392,7 @@ impl MetalTexture {
             ..Default::default()
         })?;
         views.insert(key, v);
+        super::work_order::view_made(v.handle, self.handle, level, slice);
         Some(v)
     }
 
@@ -4304,7 +4310,7 @@ mod tests {
 
     /// The zero-page comparison gives what the full
     /// hash gives, for zero and changed pages of every length up to a page.
-    #[cfg(target_arch = "arm64ec")]
+    #[cfg(any(target_arch = "arm64ec", target_arch = "aarch64"))]
     #[test]
     fn hash_bytes_arm64_aes_sentinels_and_avalanche() {
         let check_fn = |f: fn(&[u8]) -> u64| {

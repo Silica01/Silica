@@ -4,12 +4,43 @@ use std::{env, path::PathBuf, process::Command};
 // so the DXC path is not built or tested there: it is checked by hand with the
 // ignored test `hardware_uses_precompiled_clamp` (see docs/macos.md).
 fn main() {
+    // mac: the macOS build (the native launcher, no Wine) is built as
+    // the Windows one is: its Windows-only code (the D3D12 host the Metal
+    // backend shares modules with, Win32 calls) compiles against
+    // silica-d3d's generated D3D12 items and windows-sys's declarations,
+    // which the launcher's silica-os answers. Keeps the sources as upstream's.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+        && matches!(env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("x86_64" | "aarch64"))
+    {
+        println!("cargo:rustc-cfg=windows");
+        // `#[link(name = "kernel32")]` and `"ntdll"` blocks name libraries
+        // macOS lacks: empty ones stand in, silica-os defines the functions.
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+        let obj = out.join("empty.o");
+        let arch = if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") { "arm64" } else { "x86_64" };
+        let made = Command::new("clang")
+            .args(["-arch", arch, "-c", "-x", "c", "/dev/null", "-o"])
+            .arg(&obj)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(made, "clang made no empty object");
+        for lib in ["kernel32", "ntdll"] {
+            let a = out.join(format!("lib{lib}.a"));
+            let _ = std::fs::remove_file(&a);
+            let made = Command::new("ar").arg("rcs").arg(&a).arg(&obj).status().is_ok_and(|s| s.success());
+            assert!(made, "ar made no lib{lib}.a");
+        }
+        println!("cargo:rustc-link-search=native={}", out.display());
+    }
     println!("cargo:rustc-check-cfg=cfg(silica_dxc_clamp)");
     println!("cargo:rustc-check-cfg=cfg(silica_dxc_metal)");
     println!("cargo:rerun-if-env-changed=SILICA_HELPER_DXC");
     println!("cargo:rerun-if-env-changed=DXC_EXE");
     println!("cargo:rerun-if-changed=src/indirect-clamp.hlsl");
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    // mac: the macOS build runs the Metal tests too.
+    let mac = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+        && matches!(env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("x86_64" | "aarch64"));
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") && !mac {
         return;
     }
     let Some(compiler) = env::var_os("SILICA_HELPER_DXC") else {

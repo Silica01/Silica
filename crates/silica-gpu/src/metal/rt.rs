@@ -44,6 +44,7 @@
 //! shares its source's structure (`crate::rt`).
 
 pub(crate) mod kept_indices;
+pub(crate) mod lane_check;
 mod pieces;
 mod places;
 
@@ -1090,7 +1091,10 @@ fn place(
         return Ok(([zeros.handle, 0, 12, FLOAT3, 0, 0, 0, 0, opaque, 0, 0, 0, 0], Vec::new()));
     }
     let held = |at: u64, len: u64| -> Result<super::memory::Place, Refusal> {
-        super::memory::translate(at, len).filter(|p| p.left as u64 >= len).ok_or(Refusal::NoCopy)
+        let place = super::memory::translate(at, len).filter(|p| p.left as u64 >= len).ok_or(Refusal::NoCopy)?;
+        super::two_addresses::given(super::two_addresses::Use::Other, at, len, place.gpu);
+        super::work_order::reads(at, len);
+        Ok(place)
     };
     let mut fixes = Vec::new();
     // (buffer, offset, stride, format, the bytes the build reads)
@@ -1454,13 +1458,15 @@ pub(crate) fn title_copy(dst: u64, src: u64, len: u64) -> (bool, bool) {
     let beside = from && len <= 256 && lanes();
     if beside {
         written_beside(dst, len);
-        LANE_CALLS[2].fetch_add(1, Ordering::Relaxed);
+        if LANE_CALLS[2].fetch_add(1, Ordering::Relaxed) < 4 {
+            let holding = |at: u64| crate::shadow::buffer_holding(at, 1);
+            tracing::info!("metal rt: the title copies a compacted size: {len} bytes from {src:#x} (a buffer {:x?}) to {dst:#x} (a buffer {:x?})", holding(src), holding(dst));
+        }
     } else if from || to {
         LANE_CALLS[3].fetch_add(1, Ordering::Relaxed);
     }
     (beside, !beside && (from || to))
 }
-
 /// A draw was given a structure. It cannot wait inside its pass, so from then on nothing is built beside the list.
 static DRAWS_TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1514,7 +1520,60 @@ fn places_for(job: &Job) -> places::Plan {
     }
     let places = all.entry(job.dest).or_default();
     let standing = structure(job.dest).is_some_and(|s| s.top && s.usage & 1 != 0 && s.members == places.len() as u64);
-    places.plan(&items, standing)
+    let fresh = match crate::mac_switches::metal_rt_top_fresh() {
+        2 => FRESH_NOW.load(Ordering::Relaxed),
+        mode => mode == 1,
+    };
+    let plan = places.plan(&items, standing, fresh);
+    for (sum, n) in WORN_TOPS.iter().zip([u64::from(plan.refit), u64::from(!plan.refit), plan.worn as u64, items.len() as u64]) {
+        sum.fetch_add(n, Ordering::Relaxed);
+    }
+    plan
+}
+
+/// The way trees are kept now (`SILICA_METAL_RT_TOP_FRESH=ab`).
+static FRESH_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Since the last line of [`fresh_frame`]: top levels refitted, made anew, their objects far from where the tree was made
+/// for, all their objects.
+static WORN_TOPS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Once a frame, for the comparison (`SILICA_METAL_RT_TOP_FRESH=ab`): the time the frames took each way. `busy_ns`: the
+/// GPU's since the start.
+pub(crate) fn fresh_frame(busy_ns: u64) {
+    struct Block {
+        from: std::time::Instant,
+        last: std::time::Instant,
+        busy: u64,
+        number: u32,
+        frames: Vec<f64>,
+    }
+    static BLOCK: Mutex<Option<Block>> = Mutex::new(None);
+    if crate::mac_switches::metal_rt_top_fresh() != 2 {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let mut block = BLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let b = block.get_or_insert_with(|| Block { from: now, last: now, busy: busy_ns, number: 0, frames: Vec::new() });
+    b.frames.push((now - b.last).as_secs_f64() * 1e3);
+    b.last = now;
+    let whole = (now - b.from).as_secs_f64();
+    if whole < 6.0 {
+        return;
+    }
+    let n = b.frames.len();
+    let median = *b.frames.select_nth_unstable_by(n / 2, f64::total_cmp).1;
+    let [refitted, anew, worn, objects] = [0, 1, 2, 3].map(|k: usize| WORN_TOPS[k].swap(0, Ordering::Relaxed));
+    let fresh = FRESH_NOW.fetch_xor(true, Ordering::Relaxed);
+    tracing::info!(
+        "metal rt: tree block {} {}: {n} frames, {:.3} ms a frame, median {median:.3}, gpu busy {:.3} ms; {refitted} trees refitted, {anew} made anew, {:.2} % of the objects far from where the tree was made for",
+        b.number,
+        if fresh { "fresh" } else { "worn" },
+        whole * 1e3 / n as f64,
+        busy_ns.saturating_sub(b.busy) as f64 / 1e6 / n as f64,
+        100.0 * worn as f64 / objects.max(1) as f64,
+    );
+    (b.from, b.busy, b.number) = (now, busy_ns, b.number + 1);
+    b.frames.clear();
 }
 
 /// The title's number of an instance, which a hit's place is not: its low byte goes above the 24 bits of the
@@ -2485,6 +2544,7 @@ pub(crate) fn tick() {
     if crate::mac_switches::metal_rt_lane() {
         let [beside, inline, copies, waits] = [0, 1, 2, 3].map(|k: usize| LANE_CALLS[k].swap(0, Ordering::Relaxed));
         tracing::info!("metal rt: marked to run beside the list: {beside} structure calls, {copies} title copies of a compacted size; in its order: {inline} calls that read title memory, {waits} other copies that wait (SILICA_MTL4_RT_LANE)");
+        lane_check::tell();
     }
     kept_indices::tell();
 }

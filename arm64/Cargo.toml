@@ -1,0 +1,14 @@
+# Stage 2 (docs/without-wine.md): the ARM64 side, a workspace of its own. Its lock file is apart from the root's on
+# purpose: the root's Cargo.lock is part of the shader cache's key, and a change there makes every shader again.
+[workspace]
+resolver = "3"
+members = ["convert", "cross", "run"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[profile.release]
+debug = "line-tables-only"

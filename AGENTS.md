@@ -1,7 +1,8 @@
 # Notes for AI agents
 
 You are helping someone set up and run Silica, a compatibility layer that runs an Xbox Series title they own on
-an Apple Silicon Mac (CrossOver Wine + Rosetta + a native Metal backend). This file is what you need to do that
+an Apple Silicon Mac: without Wine on macOS 27 ([docs/without-wine.md](docs/without-wine.md)), through CrossOver Wine and
+Rosetta on macOS 15 and 26, on a native Metal backend either way. This file is what you need to do that
 well. The README and `docs/tuning.md` have the details.
 
 ## What the user must provide (you cannot)
@@ -11,13 +12,16 @@ well. The README and `docs/tuning.md` have the details.
 - **Apple's Game Porting Toolkit `.dmg`**: from https://developer.apple.com/games/game-porting-toolkit/ with their
   Apple account (a free one works), saved in `~/Downloads`. They sign in themselves; you do not handle their Apple
   ID. `setup.sh` finds the `.dmg` there (or `GPTK_DMG=<path>`).
-- Their go-ahead for Homebrew installs, about 15 GB of disk, and an hour of building.
+- Their go-ahead for Homebrew installs, about 15 GB of disk, and an hour of building (macOS 27 without Wine: about 12 GB
+  and a few minutes).
 
 Requirements: Apple Silicon Mac, macOS 15 or newer (frame generation needs macOS 26), Rosetta
 (`softwareupdate --install-rosetta`), the Xcode command line tools (`xcode-select --install`), Homebrew, 16 GB of
 memory or more (24 GB is the measured size).
 
 ## Setup
+
+On macOS 27 use the launcher app or `tools/macos/setup-native.sh` (see "The launcher app" below). On macOS 15 and 26:
 
 ```bash
 ./setup.sh
@@ -54,16 +58,17 @@ The launchers press Enter on the first screens by themselves (20, 30 and 40 s af
 
 ## The launcher app (macOS 27 or newer)
 
-Silica Launcher is a window with the main settings and a button to choose the game folder. It starts the **native
-ARM64** setup, not the one `./setup.sh` makes, so it needs its own setup (about 20 GB free):
+Silica Launcher is a window with the main settings and a button to choose the game folder. It starts the title **without
+Wine**, not with what `./setup.sh` makes, so it needs its own setup (about 12 GB free):
 
 1. `./install.sh` (or the `curl` line in the README, which also downloads the repository to `~/Silica`) builds the app
    into `~/Applications` and opens it.
-2. Its setup page lists what is missing. The user downloads Apple's Metal Shader Converter and installs it, and leaves
-   the Game Porting Toolkit 4.0 beta 4 (or newer) `.dmg` in `~/Downloads`; both need their Apple sign-in
-   ([docs/macos-arm64.md](docs/macos-arm64.md)).
-3. "Set up" in the app runs `tools/macos/setup-arm64.sh`, which you can also run yourself: safe to run again, and it
-   stops with instructions when something is missing. The app's log of it is `target/setup.log`.
+2. Its setup page lists what is missing. The user downloads the Game Porting Toolkit 4.0 beta 4 (or newer) `.dmg` with
+   their Apple sign-in and leaves it in `~/Downloads`.
+3. "Set up" in the app runs `tools/macos/setup-native.sh`, which you can also run yourself: safe to run again, and it
+   stops with instructions when something is missing. The app's log of it is `target/setup.log`. With the switch
+   "Without Wine" off (Advanced page) it is `tools/macos/setup-arm64.sh`, which builds an ARM64 Wine and also needs Apple's
+   Metal Shader Converter ([docs/macos-arm64.md](docs/macos-arm64.md)).
 4. **Updates:** when `main` on GitHub is newer than the commit the app was built from, an update button appears at the top
    right ("Check for updates" on the Advanced page looks at once). It runs `git pull --ff-only`, builds the app again and
    reopens it; the next start of the game builds Silica and the Metal bridge again, so that start takes longer. An
@@ -89,7 +94,10 @@ The first start translates every one of the game's shaders for Metal. **Say this
 - The cache is rebuilt after an update that changes the shader translation code, so the first run after such an
   update is slow again. Say so when you update the checkout for them.
 
-To quit: the game's own menu, or close the window. If it hangs:
+The launcher app builds them before the game opens instead (about 6 minutes on an M5 the first time), so none of this
+shows there.
+
+To quit: the game's own menu, or close the window. If it hangs under Wine:
 `WINEPREFIX="$PWD/target/wineprefix-play" target/wine-cx/bin/wineserver -k`
 
 ## What the game runs at if the user sets nothing

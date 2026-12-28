@@ -74,6 +74,7 @@ static inline void commit_timed(id<MTLCommandBuffer> cb) { [cb commit]; }
 // --- GPU timestamps on the Metal 4 queue (SILICA_METAL_GPU_TIMES=1..4, as on Metal 3) ---
 
 #include "pieces.h"
+#include "stand-watch.h"
 static inline int gt_env_level(void)
 {
     if (pc_on()) return pc_how() ? 1 : 0;
@@ -83,6 +84,7 @@ static inline int gt_env_level(void)
         level = e ? atoi(e) : 0;
         if (level < 0) level = 0;
     }
+    if (!level && sw_ms()) return 1; // for stand-watch.h alone: no summary
     return level;
 }
 // The counter heap's resolved entries, two per encoder, are ticks of the device's timestamp clock
@@ -92,6 +94,7 @@ static inline int gt_env_level(void)
 static inline void gt_account_timestamps(const uint64_t *t, const struct gt_rec *rec, int n, int raw_ticks)
 {
     if (pc_on()) { pc_write(t, rec, n); return; }
+    if (sw_ms()) { const char *e = getenv("SILICA_METAL_GPU_TIMES"); if (!e || atoi(e) <= 0) return; }
     static double tick_ns = -1;
     if (tick_ns < 0) {
         uint64_t hz = 0;

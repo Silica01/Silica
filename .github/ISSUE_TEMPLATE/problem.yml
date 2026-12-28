@@ -47,12 +47,12 @@ body:
     id: settings
     attributes:
       label: Settings in the launcher
-      placeholder: MetalFX, Quality, 1080p, Frame Generation off, Metal 4 off
+      placeholder: Without Wine on, MetalFX, Quality, 1080p, Frame Generation off, Metal 4 off
   - type: dropdown
     id: first
     attributes:
       label: Was it the first start?
-      description: The first start builds all shaders. It takes 10 minutes or more at a very low frame rate, which is expected.
+      description: The first start builds all shaders before the game opens. That takes 6 minutes or more, which is expected.
       options:
         - "No"
         - "Yes"

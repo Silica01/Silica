@@ -487,7 +487,7 @@ pub(crate) fn jump(site: u64, len: usize, to: u64) -> Option<Vec<u8>> {
 
 /// The bytes of the executable section that holds `rva`, in the image
 /// file, and where `rva` is in them.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn code_at<'a>(info: &ImageInfo, file: &'a [u8], rva: u32) -> Option<(&'a [u8], usize)> {
     let s = info.sections.iter().find(|s| {
         s.characteristics & section_flags::MEM_EXECUTE != 0
@@ -502,14 +502,11 @@ fn code_at<'a>(info: &ImageInfo, file: &'a [u8], rva: u32) -> Option<(&'a [u8], 
 /// Patches the stores of the image mapped at `base` that `wanted` picks
 /// to jump to trampolines of plain stores, and returns how many it
 /// patched. Before any title thread runs.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn patch(base: u64, info: &ImageInfo, file: &[u8], wanted: &Wanted) -> usize {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
-        VirtualAlloc, VirtualProtect,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use silica_os::win::FlushInstructionCache;
+    use silica_os::win::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+    use silica_os::win::GetCurrentProcess;
     let mut stores: Vec<(u32, Store)> = masked_stores(info, file)
         .into_iter()
         .filter(|m| wanted.picks(m.rva))
@@ -756,7 +753,7 @@ mod patch_tests {
 
     /// Real code with a masked store, run as written and then patched:
     /// both write the same lanes. Needs a CPU (or Rosetta) with AVX2.
-    #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "arm64ec")))]
+    #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "arm64ec", target_arch = "aarch64")))]
     #[test]
     fn a_patched_store_writes_what_the_store_did() {
         use windows_sys::Win32::System::Memory::*;
@@ -831,14 +828,14 @@ mod patch_tests {
     /// faults on a plain store, a handler makes the page writable, and the
     /// store resumes. The original masked store would hang Rosetta here,
     /// so it is never run this way.
-    #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "arm64ec")))]
+    #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "arm64ec", target_arch = "aarch64")))]
     #[test]
     fn a_patched_store_resumes_after_a_write_fault() {
         use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
         use windows_sys::Win32::System::Diagnostics::Debug::*;
         use windows_sys::Win32::System::Memory::*;
         static PAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        unsafe extern "system" fn unguard(info: *mut EXCEPTION_POINTERS) -> i32 {
+        unsafe extern "system" /* host */ fn unguard(info: *mut EXCEPTION_POINTERS) -> i32 {
             // SAFETY: the system passes valid pointers.
             unsafe {
                 let r = &*(*info).ExceptionRecord;
@@ -899,14 +896,14 @@ mod patch_tests {
     /// instead, a handler makes the page writable, and the store resumes
     /// with every byte written. One of the `mov`s itself crosses the page
     /// boundary.
-    #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "arm64ec")))]
+    #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "arm64ec", target_arch = "aarch64")))]
     #[test]
     fn a_patched_wide_store_resumes_across_a_page() {
         use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
         use windows_sys::Win32::System::Diagnostics::Debug::*;
         use windows_sys::Win32::System::Memory::*;
         static PAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        unsafe extern "system" fn unguard(info: *mut EXCEPTION_POINTERS) -> i32 {
+        unsafe extern "system" /* host */ fn unguard(info: *mut EXCEPTION_POINTERS) -> i32 {
             // SAFETY: the system passes valid pointers.
             unsafe {
                 let r = &*(*info).ExceptionRecord;
@@ -977,7 +974,7 @@ mod patch_tests {
 /// Patched stores against the stores themselves, in every form the patch
 /// takes (a store the patch redid wrongly would lose or misplace a
 /// write of the title's).
-#[cfg(all(test, windows, any(target_arch = "x86_64", target_arch = "arm64ec")))]
+#[cfg(all(test, windows, any(target_arch = "x86_64", target_arch = "arm64ec", target_arch = "aarch64")))]
 mod equivalence_tests {
     use super::*;
     use std::mem::offset_of;

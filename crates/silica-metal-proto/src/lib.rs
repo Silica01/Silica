@@ -19,6 +19,9 @@
 //! range in a `newBufferWithBytesNoCopy` buffer (M0 showed this is coherent
 //! over Wine's private memory and section views).
 
+// mac: the crate's build.rs sets `windows` for the x86_64 macOS build.
+#![allow(explicit_builtin_cfgs_in_flags)]
+
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub mod native;

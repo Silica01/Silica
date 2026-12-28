@@ -126,7 +126,7 @@ fn jitter_offset(index: i32, phases: i32, m: UpscaleMode) -> (f32, f32) {
     (halton(sample, 2) - 0.5, halton(sample, 3) - 0.5)
 }
 
-extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, memory: *const c_void) -> u32 {
+extern "C" /* title */ fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, memory: *const c_void) -> u32 {
     if context.is_null() || desc.is_null() || !memory.is_null() { return PARAMETER; }
     // SAFETY: The caller supplies a writable context slot and a typed descriptor.
     unsafe {
@@ -151,7 +151,7 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
     OK
 }
 
-extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+extern "C" /* title */ fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
     if context.is_null() || !memory.is_null() { return PARAMETER; }
     // SAFETY: The caller owns this context, created by ffxCreateContext.
     unsafe {
@@ -162,9 +162,9 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
     OK
 }
 
-extern "C" fn ffxConfigure(_: *mut *mut c_void, _: *mut Header) -> u32 { UNKNOWN_TYPE }
+extern "C" /* title */ fn ffxConfigure(_: *mut *mut c_void, _: *mut Header) -> u32 { UNKNOWN_TYPE }
 
-extern "C" fn ffxQuery(_: *mut *mut c_void, desc: *mut Header) -> u32 {
+extern "C" /* title */ fn ffxQuery(_: *mut *mut c_void, desc: *mut Header) -> u32 {
     if desc.is_null() { return PARAMETER; }
     // SAFETY: Each descriptor type defines its layout and writable output slots.
     unsafe {
@@ -256,7 +256,7 @@ fn normalize_camera(
     (near, far, fov_deg, dt_s)
 }
 
-extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+extern "C" /* title */ fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     if context.is_null() || desc.is_null() { return PARAMETER; }
     // SAFETY: The application passes an active context and a dispatch descriptor.
     unsafe {

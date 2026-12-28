@@ -304,6 +304,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -578,6 +584,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
+]
+
+[[package]]
 name = "serde_spanned"
 version = "1.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -603,7 +622,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "silica"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -623,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "silica-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -635,8 +654,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "silica-d3d"
+version = "0.3.0"
+dependencies = [
+ "windows",
+ "windows-bindgen",
+ "windows-core",
+ "windows-link",
+]
+
+[[package]]
 name = "silica-deflate"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cc",
  "miniz_oxide",
@@ -644,11 +673,11 @@ dependencies = [
 
 [[package]]
 name = "silica-formats"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "silica-game"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "memchr",
  "miniz_oxide",
@@ -662,52 +691,55 @@ dependencies = [
 
 [[package]]
 name = "silica-gpu"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blake3",
  "miniz_oxide",
  "rayon",
+ "silica-d3d",
  "silica-formats",
  "silica-gpu",
  "silica-metal-proto",
+ "silica-os",
  "silica-pipeline",
  "silica-shader",
  "tempfile",
  "tracing",
  "tracing-subscriber",
- "windows",
  "windows-sys",
 ]
 
 [[package]]
 name = "silica-hle"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "miniz_oxide",
  "opus-pure",
+ "silica-d3d",
  "silica-deflate",
  "silica-formats",
  "silica-game",
  "silica-gpu",
  "silica-loader",
  "silica-opus",
+ "silica-os",
  "silica-pe",
  "tempfile",
  "tracing",
- "windows",
  "windows-core",
  "windows-sys",
 ]
 
 [[package]]
 name = "silica-loader"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blake3",
  "iced-x86",
  "silica-core",
+ "silica-os",
  "silica-pe",
  "tempfile",
  "thiserror",
@@ -716,8 +748,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "silica-mac"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "memchr",
+ "silica-core",
+ "silica-game",
+ "silica-gpu",
+ "silica-hle",
+ "silica-loader",
+ "silica-os",
+ "silica-pe",
+ "silica-shader",
+ "tracing",
+ "walkdir",
+]
+
+[[package]]
 name = "silica-metal-host"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "block2",
@@ -730,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "silica-metal-proto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "windows",
  "windows-sys",
@@ -738,15 +789,23 @@ dependencies = [
 
 [[package]]
 name = "silica-opus"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cc",
  "opus-pure",
 ]
 
 [[package]]
+name = "silica-os"
+version = "0.3.0"
+dependencies = [
+ "tracing",
+ "windows-sys",
+]
+
+[[package]]
 name = "silica-pe"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "object",
  "thiserror",
@@ -754,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "silica-pipeline"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -765,13 +824,13 @@ dependencies = [
 
 [[package]]
 name = "silica-shader"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "miniz_oxide",
+ "silica-d3d",
  "silica-metal-host",
  "silica-metal-proto",
  "thiserror",
- "windows",
  "windows-sys",
 ]
 
@@ -1001,6 +1060,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-bindgen"
+version = "0.64.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dccf77071e0b253f8918f49f8aed05827e0b3f03813d663da0df24ee979e725c"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows-threading",
+]
+
+[[package]]
 name = "windows-collections"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1115,9 +1185,15 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
  "walkdir",
 ]
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

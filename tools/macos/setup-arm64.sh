@@ -131,39 +131,7 @@ rustup show active-toolchain > /dev/null 2>&1 || rustup toolchain install "$(sed
 rustup target add arm64ec-pc-windows-msvc > /dev/null
 
 # 3. llvm-mingw (arm64ec-w64-mingw32-clang), downloaded and checksum-verified automatically.
-LLVM_MINGW_VER="20261202"
-LLVM_MINGW_TAR="llvm-mingw-${LLVM_MINGW_VER}-ucrt-macos-universal.tar.xz"
-LLVM_MINGW_URL="https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VER}/${LLVM_MINGW_TAR}"
-LLVM_MINGW_SHA="cbf33e0d169989c45f250c01e22f6db85471def1c53474a9b408419de2f2e4fa"
-
-LLVM_MINGW="${SILICA_LLVM_MINGW:-}"
-if [[ -z $LLVM_MINGW ]]; then
-  for cand in "$ROOT/target/llvm-mingw" "$ALIAS/target/llvm-mingw"; do
-    [[ -x $cand/bin/arm64ec-w64-mingw32-clang ]] && { LLVM_MINGW="$cand"; break; }
-  done
-fi
-if [[ -z $LLVM_MINGW || ! -x $LLVM_MINGW/bin/arm64ec-w64-mingw32-clang ]]; then
-  LLVM_MINGW="$ROOT/target/llvm-mingw"
-  tar_path="$ROOT/target/$LLVM_MINGW_TAR"
-  say "downloading llvm-mingw ${LLVM_MINGW_VER} (~120 MB)"
-  if [[ ! -f $tar_path ]] || [[ "$(shasum -a 256 "$tar_path" | awk '{print $1}')" != "$LLVM_MINGW_SHA" ]]; then
-    curl -fL --retry 3 -o "$tar_path.part" "$LLVM_MINGW_URL" \
-      || die "could not download $LLVM_MINGW_URL. Check your internet connection and run tools/macos/setup-arm64.sh again"
-    got_sha="$(shasum -a 256 "$tar_path.part" | awk '{print $1}')"
-    [[ "$got_sha" == "$LLVM_MINGW_SHA" ]] \
-      || { rm -f "$tar_path.part"; die "llvm-mingw download checksum mismatch (got $got_sha)"; }
-    mv -f "$tar_path.part" "$tar_path"
-  fi
-  say "extracting llvm-mingw into target/llvm-mingw"
-  rm -rf "$LLVM_MINGW.tmp"
-  mkdir -p "$LLVM_MINGW.tmp"
-  tar -xf "$tar_path" --strip-components=1 -C "$LLVM_MINGW.tmp" \
-    || die "failed to extract $tar_path"
-  rm -rf "$LLVM_MINGW"
-  mv "$LLVM_MINGW.tmp" "$LLVM_MINGW"
-else
-  say "llvm-mingw already installed at $LLVM_MINGW"
-fi
+LLVM_MINGW="$("$ROOT/tools/macos/fetch-llvm-mingw.sh")" || die "llvm-mingw is missing. Fix the error above and run tools/macos/setup-arm64.sh again"
 export LLVM_MINGW SILICA_LLVM_MINGW="$LLVM_MINGW"
 
 # 4. Microsoft ARM64EC CRT + Windows 11 SDK import libraries.

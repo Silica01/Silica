@@ -2,7 +2,7 @@
 # usage: ab-run.sh warm VAR=val ...: starts the desktop launcher unattended, waits until pipelines_waiting < 5,
 # measures 150 s more, closes the game, prints "<vars> -> <log>". Alternate on/off runs; median gpu_ms of the
 # last 24 frame summaries with no pipelines waiting.
-cd ~/Developer/Silica
+cd "${0:A:h:h:h}"
 secs=$1; shift
 until ! pgrep -q -f 'silica.exe run|wineserver|play-logged'; do sleep 2; done; sleep 58
 (env "$@" SILICA_KEYS=menu:Enter zsh ~/Desktop/"Silica starten.command" < /dev/null > /dev/null 2>&1 &)

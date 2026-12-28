@@ -392,9 +392,7 @@ impl Reader {
     }
 
     fn readable(&mut self, address: usize) -> bool {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
-        };
+        use silica_os::win::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
         if self.runs.iter().any(|&(start, end)| (start..end).contains(&address)) {
             return true;
         }

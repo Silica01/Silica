@@ -167,7 +167,7 @@ mod imp {
         /// Runs as title TLS callbacks do: under the loader lock, as a new
         /// thread starts.
         #[used]
-        #[unsafe(link_section = ".CRT$XLY")]
+        #[cfg_attr(target_os = "windows", unsafe(link_section = ".CRT$XLY"))]
         static ON_THREAD: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = attach;
 
         unsafe extern "system" fn attach(_: *mut c_void, reason: u32, _: *mut c_void) {
@@ -181,7 +181,7 @@ mod imp {
             }
         }
 
-        unsafe extern "system" fn idle(_: *mut c_void) -> u32 {
+        unsafe extern "system" /* host */ fn idle(_: *mut c_void) -> u32 {
             0
         }
 

@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+# The windows crate on Windows, its D3D12/DXGI items generated on macOS.
+windows = { package = "silica-d3d", path = "../silica-d3d", optional = true }
 miniz_oxide.workspace = true
 
 [features]
@@ -21,24 +23,12 @@ diagnostics = []
 name = "guard_runs"
 harness = false
 
-[target.'cfg(windows)'.dependencies]
+# mac: also the x86_64 macOS build, which build.rs builds as the Windows one.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
-windows = { workspace = true, optional = true, features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D12",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-] }
 
 [target.'cfg(windows)'.dev-dependencies]
-windows = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D12",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-] }
+windows = { package = "silica-d3d", path = "../silica-d3d" }
 
 # The emitter's DXIL through Metal Shader Converter (`emit::msc_tests`), where
 # it is installed.

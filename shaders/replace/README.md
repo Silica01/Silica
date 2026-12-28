@@ -20,8 +20,11 @@ of a frame in place of 1.63 ms; the frame as a whole is no shorter by more than 
 - `8cb27ccf2d50c606`: the console multiplies by infinity to get a hard limit; Metal's fast math drops that, so in the
   translation old light is never held back. The replacement compares.
 
+`fd46520032208bed.compute-no-dark-edges.hlsl` is the last of them without the dark screen edges, taken with
+`SILICA_DARK_EDGES=0`: the last pass's translation leaves them out then, and the two have to agree.
+
 They are built with the DXC that comes with the FSR 4 extra (or one `SILICA_HELPER_DXC` names) when Silica itself is
-built. Without one the translations run. The start script names all five; `SILICA_SHADER_REPLACE=` (empty) leaves them out.
+built; without Wine the one of Apple's Game Porting Toolkit serves too. Without one the translations run. The start script names all five; `SILICA_SHADER_REPLACE=` (empty) leaves them out.
 
 ## Other replacements
 

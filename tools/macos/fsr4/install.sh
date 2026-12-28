@@ -62,7 +62,7 @@ if [ ! -x "$cc" ] && [ ! -x "$arm64_cc" ]; then
     echo "fsr4: no Windows compiler at $cc: run ./setup.sh or tools/macos/setup-arm64.sh first (or set WINDOWS_CC)" >&2
     exit 1
 fi
-if pgrep -f 'silica[.]exe run' >/dev/null; then echo "fsr4: quit the game first" >&2; exit 1; fi
+if pgrep -f 'silica[.]exe run|Contents/MacOS/[w]ine .* run ' >/dev/null; then echo "fsr4: quit the game first" >&2; exit 1; fi
 
 case "$root" in /*) ;; *) echo "fsr4: SILICA_FSR4_ROOT must be an absolute path" >&2; exit 1;; esac
 if [ -d "$root/src" ]; then

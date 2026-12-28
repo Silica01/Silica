@@ -143,9 +143,9 @@ fn line(done: &Result<(), String>) -> String {
 /// `base` if both hold the expected bytes: both or neither.
 #[cfg(windows)]
 fn patch(base: u64, size: u32) -> Result<(), String> {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use silica_os::win::FlushInstructionCache;
+    use silica_os::win::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use silica_os::win::GetCurrentProcess;
     let at = |rva: u32| (base + u64::from(rva)) as *mut Bytes;
     // SAFETY: `check` asks only for places inside the mapped image.
     check(size, |rva| unsafe { at(rva).read_unaligned() })?;

@@ -14,7 +14,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows_sys::Win32::System::Threading::TerminateProcess;
+use silica_os::win::GetCurrentProcess;
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
 
@@ -371,7 +372,7 @@ fn secondary_work_area() -> Option<RECT> {
     use windows_sys::Win32::Graphics::Gdi::{
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
     };
-    unsafe extern "system" fn collect(
+    unsafe extern "system" /* host */ fn collect(
         monitor: HMONITOR,
         _: HDC,
         _: *mut RECT,
@@ -456,7 +457,7 @@ fn make_stand_in(
 /// Destroys a stand-in (posted when the title's window goes).
 const DESTROY_STAND_IN: u32 = wm::WM_APP + 0x7649;
 
-extern "system" fn stand_in_proc(
+extern "system" /* host */ fn stand_in_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,

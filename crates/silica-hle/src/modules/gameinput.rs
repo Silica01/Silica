@@ -1,7 +1,7 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
-//! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
+//! (host slots 0-3); while none is connected, the keyboard and the mouse drive
+//! one stand-in gamepad (`FALLBACK_BUTTONS`), else the first gamepad beside its
+//! own buttons. The keyboard is a device of its own too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
@@ -29,6 +29,7 @@ mod mac;
 #[cfg(any(windows, test))]
 #[path = "gameinput_controls.rs"]
 pub(crate) mod controls;
+pub use mac::set_native_keys;
 // macOS port: `SILICA_KEYS=menu:<key>`, presses at the start screens by state.
 #[cfg(any(windows, test))]
 #[path = "gameinput_menu.rs"]
@@ -123,10 +124,10 @@ pub fn stop_playstation_rumble() -> bool {
 fn install_console_ctrl_handler() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    unsafe extern "system" /* host */ {
+        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" /* host */ fn(u32) -> i32>, add: i32) -> i32;
     }
-    unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
+    unsafe extern "system" /* host */ fn on_ctrl(ctrl_type: u32) -> i32 {
         // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
         if ctrl_type <= 2 {
             shutdown();
@@ -961,18 +962,23 @@ impl State {
         merge_scripted(&mut pads, scripted);
         #[cfg(not(any(test, feature = "diagnostics")))]
         let _ = (&mut pads, scripted);
-        let any_pad = pads.iter().any(Option::is_some);
+        // The keyboard and the mouse play on beside a gamepad: the title listens to one pad only.
+        let host = merge_pad(self.keyboard_pad(&keys, script_keys, now), mouse);
+        let first = pads.iter_mut().flatten().next();
+        let any_pad = first.is_some();
+        if let Some(pad) = first {
+            *pad = mac::merged(*pad, host);
+        }
         for (slot, pad) in pads.into_iter().enumerate() {
             let pad = self.mac.latch(slot, pad, now);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         let fallback = (!any_pad).then(|| {
-            let base = merge_pad(self.keyboard_pad(&keys, script_keys, now), mouse);
             #[cfg(any(test, feature = "diagnostics"))]
             if !scripted.is_empty() {
-                return merge_pad(base, fallback(scripted));
+                return merge_pad(host, fallback(scripted));
             }
-            base
+            host
         });
         let fallback = self.mac.latch(FALLBACK, fallback, now);
         self.update(
@@ -1125,7 +1131,11 @@ fn host() -> Box<dyn Source> {
             None
         }
         fn keys(&mut self) -> Vec<KeyState> {
-            Vec::new()
+            // macOS port: the native launcher's keys, none when it gave no hook.
+            mac::native_keys()
+                .into_iter()
+                .map(|(virtual_key, scan_code)| KeyState { scan_code, virtual_key, ..Default::default() })
+                .collect()
         }
         fn rumble(&mut self, _: usize, _: u16, _: u16) {}
     }
@@ -3035,15 +3045,16 @@ mod tests {
         hub.poll();
         let pad_a = current(hub, GAMEPAD_KIND, 1).unwrap();
         tick();
-        host.lock().unwrap().keys = vec![key(b'W')];
+        // F24, which plays nothing: a key that plays would move the pad too.
+        host.lock().unwrap().keys = vec![key(0x87)];
         hub.poll();
-        let w = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+        let typed = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
         tick();
         host.lock().unwrap().pads[1].as_mut().unwrap().buttons = B;
         hub.poll();
         let pad_b = current(hub, GAMEPAD_KIND, 1).unwrap();
 
-        let order = [stand_in, no_keys, pad_a, w, pad_b];
+        let order = [stand_in, no_keys, pad_a, typed, pad_b];
         for pair in order.windows(2) {
             assert_eq!(any(hub, 0x28, pair[0], both), Ok(pair[1]));
             assert_eq!(any(hub, 0x30, pair[1], both), Ok(pair[0]));
@@ -3217,6 +3228,40 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[test]
+    fn the_keyboard_plays_on_beside_a_connected_pad() {
+        let (hub, host) = fake();
+        let physical = PadState {
+            buttons: B,
+            left_y: -0.25,
+            right_x: 0.5,
+            ..Default::default()
+        };
+        {
+            let mut h = host.lock().unwrap();
+            h.pads[1] = Some(physical);
+            h.keys = vec![key(0x0D), key(b'W')];
+        }
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, 1).unwrap();
+        assert_eq!(
+            pad(r),
+            PadState {
+                buttons: A | B,
+                left_y: 1.0,
+                right_x: 0.5,
+                ..Default::default()
+            }
+        );
+        release(r);
+
+        host.lock().unwrap().keys.clear();
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, 1).unwrap();
+        assert_eq!(pad(r), physical);
+        release(r);
     }
 
     #[test]

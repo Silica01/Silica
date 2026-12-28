@@ -118,10 +118,10 @@ struct ProviderVersion {
     name: *const c_char,
 }
 
-type Create = unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
-type Destroy = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> u32;
+type Create = unsafe extern "C" /* title */ fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
+type Destroy = unsafe extern "C" /* title */ fn(*mut *mut c_void, *const c_void) -> u32;
 /// Configure, query and dispatch.
-type Call = unsafe extern "C" fn(*mut *mut c_void, *mut Header) -> u32;
+type Call = unsafe extern "C" /* title */ fn(*mut *mut c_void, *mut Header) -> u32;
 
 struct Host {
     create: Create,
@@ -188,7 +188,7 @@ pub(crate) fn serving() -> bool {
 }
 
 fn load(dir: &Path) -> Result<(Host, String), String> {
-    use std::os::windows::ffi::OsStrExt;
+    use silica_os::os_win::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
         LoadLibraryExW,
@@ -299,7 +299,7 @@ fn host_state(state: u32) -> Option<u32> {
     })
 }
 
-extern "C" fn ffxCreateContext(
+extern "C" /* title */ fn ffxCreateContext(
     context: *mut *mut c_void,
     desc: *mut Header,
     memory: *const c_void,
@@ -360,20 +360,20 @@ extern "C" fn ffxCreateContext(
     OK
 }
 
-extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+extern "C" /* title */ fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
     // SAFETY: the title passes its context.
     HOST.get()
         .map_or(NO_PROVIDER, |h| unsafe { (h.destroy)(context, memory) })
 }
 
 /// Settings (key-value pairs, debug messages) name nothing console-specific.
-extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+extern "C" /* title */ fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     // SAFETY: the title passes its context and descriptions.
     HOST.get()
         .map_or(NO_PROVIDER, |h| unsafe { (h.configure)(context, desc) })
 }
 
-extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+extern "C" /* title */ fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
     };
@@ -395,7 +395,7 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     unsafe { (host.query)(context, desc) }
 }
 
-extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+extern "C" /* title */ fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
     };

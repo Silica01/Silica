@@ -1,12 +1,16 @@
-#![cfg(windows)]
+
+// mac: the crate's build.rs sets `windows` for the x86_64 macOS build.
+#![allow(explicit_builtin_cfgs_in_flags)]
+// Needs Windows itself, which the native build has only inside silica-mac.
+#![cfg(all(windows, not(target_os = "macos")))]
 
 use std::path::PathBuf;
 use std::process::Command;
 
 use windows_sys::Win32::Foundation::EXCEPTION_BREAKPOINT;
+use silica_os::x64::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
-    EXCEPTION_POINTERS, RaiseException,
+    EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, RaiseException,
 };
 
 const TEST_LOG: &str = "SILICA_TEST_CRASH_LOG";
@@ -18,7 +22,7 @@ fn first_chance_breakpoint_logging() {
         silica_loader::note_title_output("synthetic title output");
         silica_loader::report_crashes();
 
-        unsafe extern "system" fn handle_breakpoint(info: *mut EXCEPTION_POINTERS) -> i32 {
+        unsafe extern "system" /* host */ fn handle_breakpoint(info: *mut EXCEPTION_POINTERS) -> i32 {
             // SAFETY: the system passes valid exception pointers.
             if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_BREAKPOINT {
                 EXCEPTION_CONTINUE_EXECUTION

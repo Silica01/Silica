@@ -116,9 +116,9 @@ fn retargeted(
 /// seconds, or says why nothing was changed.
 #[cfg(windows)]
 pub fn patch(base: u64, seconds: f32) -> Result<f32, &'static str> {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use silica_os::win::FlushInstructionCache;
+    use silica_os::win::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use silica_os::win::GetCurrentProcess;
     let target = nearest(seconds);
     let site = |i: usize| (base + u64::from(SITES[i].0)) as *mut u8;
     let float_at = |rva: u32| (base + u64::from(rva)) as *const [u8; 4];

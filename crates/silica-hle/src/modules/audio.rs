@@ -32,7 +32,8 @@ use crate::{HleModule, hle_export};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod capture;
 pub mod steady;
-#[cfg(windows)]
+// mac: not in the native launcher, whose own device it is (apps/silica-mac, host/audio.rs).
+#[cfg(all(windows, not(target_os = "macos")))]
 pub(crate) mod silent;
 
 // The APU heap.
@@ -41,6 +42,18 @@ struct Block {
     size: usize,
     apu: u32,
     layout: Layout,
+    /// In a file of its own (`silica_os::cold`).
+    cold: bool,
+}
+
+/// `SILICA_COLD_SOUND=1` (off unless set; without Wine only): blocks of the title's sound heap from 1 MiB on lie in a file,
+/// so macOS drops what is not played in place of keeping it packed.
+fn cold(layout: &Layout) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(target_os = "macos")
+        && layout.size() >= 1 << 20
+        && layout.align() <= 16384
+        && *ON.get_or_init(|| std::env::var("SILICA_COLD_SOUND").is_ok_and(|v| v.trim() == "1"))
 }
 
 struct Heap {
@@ -143,8 +156,16 @@ fn heap_alloc(size: usize, align: usize) -> Result<(*mut u8, u32), HeapRefusal> 
     let Some((layout, apu)) = fit else {
         return Err(HeapRefusal::NoDeviceRange { size, align });
     };
+    #[cfg(target_os = "macos")]
+    let in_file = if cold(&layout) { silica_os::cold::allocate(layout.size()) } else { std::ptr::null_mut() };
+    #[cfg(not(target_os = "macos"))]
+    let in_file: *mut u8 = std::ptr::null_mut();
+    let cold = !in_file.is_null();
+    if cold {
+        tracing::info!(kib = layout.size() >> 10, "SILICA_COLD_SOUND: a block of the sound heap lies in a file");
+    }
     // SAFETY: non-zero size.
-    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    let ptr = if cold { in_file } else { unsafe { std::alloc::alloc_zeroed(layout) } };
     if ptr.is_null() {
         heap.give_back(apu, apu + layout.size() as u32);
         return Err(HeapRefusal::HostAllocator {
@@ -152,7 +173,7 @@ fn heap_alloc(size: usize, align: usize) -> Result<(*mut u8, u32), HeapRefusal> 
         });
     }
     heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
+        .insert(ptr as usize, Block { size, apu, layout, cold });
     heap.by_apu.insert(apu, ptr as usize);
     Ok((ptr, apu))
 }
@@ -165,6 +186,12 @@ fn heap_free(ptr: *mut u8) {
     heap.by_apu.remove(&block.apu);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
     drop(heap);
+    #[cfg(target_os = "macos")]
+    if block.cold {
+        // SAFETY: from `silica_os::cold` with this size.
+        unsafe { silica_os::cold::release(ptr, block.layout.size()) };
+        return;
+    }
     // SAFETY: allocated by `heap_alloc` with this layout.
     unsafe { std::alloc::dealloc(ptr, block.layout) };
 }
@@ -910,12 +937,12 @@ pub struct Acp {
 
 #[repr(C)]
 struct AcpMethods {
-    connect: extern "system" fn(*mut Acp, u32, u32) -> HRESULT,
-    disconnect: extern "system" fn(*mut Acp) -> HRESULT,
-    submit: extern "system" fn(*mut Acp, u32, u64, u32, *const c_void, u32) -> HRESULT,
-    pop_message: extern "system" fn(*mut Acp, *mut Message) -> bool,
-    message_count: extern "system" fn(*mut Acp) -> u32,
-    release: extern "system" fn(*mut Acp),
+    connect: extern "system" /* ours */ fn(*mut Acp, u32, u32) -> HRESULT,
+    disconnect: extern "system" /* ours */ fn(*mut Acp) -> HRESULT,
+    submit: extern "system" /* ours */ fn(*mut Acp, u32, u64, u32, *const c_void, u32) -> HRESULT,
+    pop_message: extern "system" /* ours */ fn(*mut Acp, *mut Message) -> bool,
+    message_count: extern "system" /* ours */ fn(*mut Acp) -> u32,
+    release: extern "system" /* ours */ fn(*mut Acp),
 }
 
 static ACP_METHODS: AcpMethods = AcpMethods {

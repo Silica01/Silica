@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::ffi::{CString, c_void};
-use std::os::windows::ffi::OsStrExt;
+use silica_os::os_win::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use silica_pe::{ImageInfo, ImportSymbol};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
-use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+use silica_os::win::{PAGE_READWRITE, VirtualProtect};
 
 use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
 use crate::{
@@ -202,6 +202,16 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 impl LoadedImage {
+    /// An image the native macOS launcher mapped itself (apps/silica-mac), for the hooks that take a
+    /// `LoadedImage`: its base, its imports and its code addresses.
+    ///
+    /// # Safety
+    /// `base` is where the image `info` describes is mapped, for as long as the process runs.
+    #[cfg(all(windows, not(target_os = "windows")))]
+    pub unsafe fn mapped_at(base: usize, path: std::path::PathBuf, info: ImageInfo) -> Self {
+        LoadedImage { module: base as _, path, info }
+    }
+
     pub fn base(&self) -> usize {
         self.module as usize
     }

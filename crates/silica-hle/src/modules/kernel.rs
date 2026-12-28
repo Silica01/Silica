@@ -289,7 +289,7 @@ pub extern "system" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
     TITLE_FILTER.swap(filter, std::sync::atomic::Ordering::AcqRel)
 }
 
-extern "system" fn report_unhandled(info: *const c_void) -> i32 {
+extern "system" /* ours */ fn report_unhandled(info: *const c_void) -> i32 {
     host::report_unhandled(info);
     match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
         0 => 0, // EXCEPTION_CONTINUE_SEARCH
@@ -529,13 +529,13 @@ mod host {
         unsafe { TerminateProcess(process, code) }
     }
 
-    pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {
+    pub(super) fn set_unhandled_exception_filter(filter: extern "system" /* ours */ fn(*const c_void) -> i32) {
         // SAFETY: our filter takes the exception pointers as an opaque pointer.
         unsafe {
-            windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(
+            silica_os::x64::SetUnhandledExceptionFilter(
                 std::mem::transmute::<
-                    extern "system" fn(*const c_void) -> i32,
-                    windows_sys::Win32::System::Diagnostics::Debug::LPTOP_LEVEL_EXCEPTION_FILTER,
+                    extern "system" /* ours */ fn(*const c_void) -> i32,
+                    silica_os::x64::LPTOP_LEVEL_EXCEPTION_FILTER,
                 >(filter),
             )
         };
@@ -647,7 +647,7 @@ mod host {
         std::process::exit(code as i32)
     }
 
-    pub(super) fn set_unhandled_exception_filter(_: extern "system" fn(*const c_void) -> i32) {}
+    pub(super) fn set_unhandled_exception_filter(_: extern "system" /* ours */ fn(*const c_void) -> i32) {}
 
     pub(super) fn report_unhandled(_: *const c_void) {}
 
@@ -669,9 +669,10 @@ mod tests {
     /// A thread of ours (started outside any title image) is not stopped
     /// when the title asks to suspend it.
     #[test]
-    #[cfg(windows)]
+    // mac: on Windows only (it suspends a host thread through its handle).
+    #[cfg(target_os = "windows")]
     fn threads_the_title_did_not_make_are_not_suspended() {
-        use std::os::windows::io::AsRawHandle;
+        use silica_os::os_win::AsRawHandle;
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         static COUNT: AtomicU64 = AtomicU64::new(0);
         static STOP: AtomicBool = AtomicBool::new(false);

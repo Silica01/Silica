@@ -25,9 +25,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows_sys::Win32::System::Memory::{
-    VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
-};
+use silica_os::win::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
 
 use crate::host::host;
 use crate::watch::PAGE;
@@ -460,7 +458,7 @@ pub(crate) fn frame_line(frames: f64) -> String {
 /// The runs of `[at, at + len)` not committed now, for a commit at a given
 /// address (asked before it, [`committed`]).
 pub fn uncommitted(at: usize, len: usize) -> Vec<(usize, usize)> {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use silica_os::win::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     let end = at.saturating_add(len);
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut p = at;
@@ -979,7 +977,7 @@ impl Drop for MetalPhysicalHeap {
 pub fn metal_physical_heaps() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let on = crate::metal::on() && crate::watch::wine_darwin() && crate::metal::metal().is_some();
+        let on = crate::metal::on() && crate::watch::on_mac() && crate::metal::metal().is_some();
         if on {
             tracing::info!("Metal physical-section heaps enabled (mach_vm_remap onto shared MTLBuffers)");
         }
@@ -1155,13 +1153,10 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-    use windows_sys::Win32::System::Diagnostics::Debug::{
-        AddVectoredExceptionHandler, RemoveVectoredExceptionHandler, EXCEPTION_POINTERS,
-    };
+    use silica_os::x64::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
+    use windows_sys::Win32::System::Diagnostics::Debug::RemoveVectoredExceptionHandler;
     use std::sync::Arc;
-    use windows_sys::Win32::System::Memory::{
-        VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_DECOMMIT, PAGE_READONLY,
-    };
+    use silica_os::win::{VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_DECOMMIT, PAGE_READONLY};
 
     struct AliasedAlloc {
         ptr: *mut u8,
@@ -1638,7 +1633,7 @@ mod tests {
         static GUARD_AT: AtomicUsize = AtomicUsize::new(0);
         static GUARD_HIT: AtomicBool = AtomicBool::new(false);
 
-        unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
+        unsafe extern "system" /* host */ fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
             // SAFETY: `info` is provided by Windows/Wine exception dispatch.
             unsafe {
                 let rec = &*(*info).ExceptionRecord;

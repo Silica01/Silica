@@ -1,6 +1,10 @@
 //! End-to-end: prepare, load, bind and call into a stand-in title
 //! (tests/fixtures/hle-probe), without any game data.
-#![cfg(windows)]
+
+// mac: the crate's build.rs sets `windows` for the x86_64 macOS build.
+#![allow(explicit_builtin_cfgs_in_flags)]
+// Needs Windows itself, which the native build has only inside silica-mac.
+#![cfg(all(windows, not(target_os = "macos")))]
 
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
@@ -215,7 +219,7 @@ fn loads_binds_and_calls_probe() {
         let before = mid;
         // Starting in title code, as a title's threads do; the extra
         // argument is ignored.
-        let start: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+        let start: unsafe extern "system" /* host */ fn(*mut std::ffi::c_void) -> u32 =
             std::mem::transmute(call("probe_pid"));
         let thread = CreateThread(
             std::ptr::null(),

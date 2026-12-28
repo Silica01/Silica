@@ -33,7 +33,7 @@ use crate::draw::{IndexView, VertexView};
 use crate::hold::ValueWait;
 use crate::metal::stream::{Attachment, RenderStage};
 use crate::metal::texture::MetalTexture;
-use crate::metal::{Handle, Stream, format};
+use crate::metal::{Handle, Stream, format, two_addresses, work_order};
 use crate::object::This;
 use crate::queue::Written;
 use silica_shader::emit::root::{ParamKind, Visibility};
@@ -175,6 +175,8 @@ pub(crate) struct Segment {
     /// Title memory ranges written directly on the GPU (`copy_memory`, `t2b`),
     /// notified to `crate::watch` once the segment finishes.
     gpu_writes: Vec<(usize, usize)>,
+    /// `SILICA_METAL_TWO_ADDRESSES` (diagnostics): what its commands are given of title memory with two GPU addresses.
+    pub(crate) uses: two_addresses::Uses,
     /// Temporary GPU buffers (e.g. uncompressed <-> BC texture copies).
     temp_buffers: Vec<TempBuffer>,
     /// List upload allocations (0x4a0) kept alive until this segment finishes on the GPU.
@@ -608,6 +610,9 @@ impl Recording {
                     && end_need <= end
                 {
                     let d = va - start;
+                    two_addresses::given(two_addresses::Use::Other, va, len.min(end - va), base.gpu + d);
+                    self.current.uses.command(two_addresses::OTHER, false, va, len.min(end - va), base.gpu + d);
+                    self.current.stream.order.title(false, va, len.min(end - va));
                     return Some(crate::metal::memory::Place {
                         handle: base.handle,
                         offset: base.offset + d,
@@ -621,6 +626,9 @@ impl Recording {
             }
         }
         let (p, is_single) = crate::metal::memory::translate_checked(va, len)?;
+        two_addresses::given(two_addresses::Use::Other, va, len.min(p.left as u64), p.gpu);
+        self.current.uses.command(two_addresses::OTHER, false, va, len.min(p.left as u64), p.gpu);
+        self.current.stream.order.title(false, va, len.min(p.left as u64));
         if is_single && va != 0 && (p.left as u64) >= len && p.offset >= p.wrap_offset && p.gpu >= p.wrap_offset {
             let start = va - p.wrap_offset;
             let end = va + p.left as u64;
@@ -1054,6 +1062,10 @@ impl Recording {
                                     } else if u.dword == silica_shader::emit::ROOT_SRV_VIEW
                                         || u.dword == silica_shader::emit::ROOT_UAV_VIEW
                                     {
+                                        if let Some(Some(p)) = &cached_place {
+                                            two_addresses::root_view(u.dword == silica_shader::emit::ROOT_UAV_VIEW, address, p);
+                                            self.current.uses.root_view(&shader.hash, u.dword == silica_shader::emit::ROOT_UAV_VIEW, address, p);
+                                        }
                                         if let Some(first) = self.view_twin().and_then(|tw| tw.pair_first()) {
                                             arg_fixes.push(ArgFix::PairIndex {
                                                 byte,
@@ -1118,6 +1130,10 @@ impl Recording {
                             let Some((header, array, kept)) = crate::metal::rt::traced(title, s_k, empty) else { return false };
                             // The one place a program is given a built structure: its dispatch waits for the builds that
                             // run beside the list (`SILICA_MTL4_RT_LANE`).
+                            if kept.is_some() && self.current.stream.order.wants() {
+                                self.current.stream.order.uses(work_order::Thing::Structures, false);
+                                self.current.stream.order.flag(work_order::TRACES);
+                            }
                             if kept.is_some() && crate::mac_switches::metal_rt_lane() {
                                 if compute {
                                     self.current.stream.next_traces();
@@ -1155,11 +1171,16 @@ impl Recording {
                             crate::metal::pages::name_holding(address, len);
                             // Resolved again at submission (below, `fix`).
                             fix = Some((address, len));
-                            match self.translate_cached(address, len) {
+                            self.current.uses.quiet = true;
+                            let place = self.translate_cached(address, len);
+                            self.current.uses.quiet = false;
+                            match place {
                                 Some(p) => {
                                     if (p.left as u64) < len {
                                         root_view_note(&shader.hash, 1, address, len, p.left as u64);
                                     }
+                                    two_addresses::root_view(matches!(param.kind, ParamKind::Uav), address, &p);
+                                    self.current.uses.root_view(&shader.hash, matches!(param.kind, ParamKind::Uav), address, &p);
                                     p.gpu
                                 }
                                 None => {
@@ -1404,6 +1425,9 @@ impl Recording {
                     crate::metal::pages::name_holding(address, 1);
                 }
                 let place = (address != 0).then(|| self.translate_root_view_cached(address)).flatten();
+                if let Some(p) = place.as_ref().filter(|_| dword != silica_shader::emit::ROOT_VIEW_OFFSET) {
+                    two_addresses::root_view(dword == silica_shader::emit::ROOT_UAV_VIEW, address, p);
+                }
                 return self.root_view_value(dword, place);
             }
             (Some(Root::View(address)), RootType::Descriptor) if dword < 2 => {
@@ -1804,6 +1828,7 @@ impl Recording {
         {
             crate::ambient_estimate::metal_sky_drawn(sky.resource);
         }
+        self.uses_of(p, false);
         Some(p)
     }
 
@@ -2440,8 +2465,10 @@ pub(crate) fn structures(list: This, f: impl FnOnce(&mut Stream) -> Vec<crate::m
             r.current.stream.wide_open();
             r.current.stream.barrier();
         }
+        let first = r.current.stream.order.len();
         let kept = f(&mut r.current.stream);
         r.current.stream.lane_close();
+        r.current.stream.order.structures(first);
         r.current.stream.barrier();
         r.current.structures.extend(kept);
     });
@@ -2673,6 +2700,8 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             return;
         }
         r.apply_pending_twin_uses();
+        r.lane_check(p);
+        r.uses_of(p, true);
         // A barrier held at the end of the stream goes behind a dispatch that conflicts with nothing recorded
         // since the last point of order: it need not wait for the ones before it (`barrier_reach`). What this
         // dispatch may touch is kept for the barriers after it.
@@ -3366,6 +3395,123 @@ impl Recording {
         true
     }
 
+    /// (`SILICA_METAL_TWO_ADDRESSES`, a diagnostic) What the programs of `p` are given of title memory by their tables and
+    /// through the page table, for the command about to be recorded.
+    fn uses_of(&mut self, p: &crate::pipeline::metal::MetalPipeline, compute: bool) {
+        self.order_of(p, compute);
+        if !two_addresses::on() {
+            return;
+        }
+        for (shader, _) in &p.stages {
+            let Some(t) = shader.translated() else { continue };
+            if t.host.memory {
+                two_addresses::reads_anywhere(&shader.hash);
+            }
+            for u in &t.used {
+                let writes = u.kind == silica_shader::native::ResourceType::Uav;
+                match (u.root, self.roots[usize::from(compute)].get(usize::from(u.slot))) {
+                    (RootType::Table, Some(&Root::Table(handle))) => {
+                        let at = handle + u64::from(u.table_offset_dwords) * 4;
+                        if !self.heap_spans.into_iter().flatten().any(|span| at >= span.0 && at + 12 <= span.1) {
+                            continue;
+                        }
+                        // SAFETY: a descriptor slot of a bound heap, in title memory.
+                        let words = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                        let Some((ranges, unordered)) = crate::descriptor::buffer_ranges(words) else { continue };
+                        for (from, to) in ranges.into_iter().filter(|r| r.1 > r.0) {
+                            self.current.uses.view(&shader.hash, writes || unordered, from, to);
+                        }
+                    }
+                    // A root view the program reads through the page table: where its page's own wrap is.
+                    (RootType::Descriptor, Some(&Root::View(at)))
+                        if at != 0 && t.host.user_data.iter().any(|d| d.slot == u.slot && d.root == RootType::Descriptor && d.dword == 0) =>
+                    {
+                        self.current.uses.view(&shader.hash, writes, at, at + two_addresses::SURE);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.current.uses.next();
+    }
+
+    /// (`SILICA_METAL_WORK_ORDER`, a diagnostic) What the programs of `p` are given, for the command about to be recorded.
+    fn order_of(&mut self, p: &crate::pipeline::metal::MetalPipeline, compute: bool) {
+        use work_order::{HEAP, MEMORY, TABLES, Thing, UNTOLD};
+        if !work_order::on() || !self.current.stream.order.wants() {
+            return;
+        }
+        let mut things = Vec::new();
+        for (shader, _) in &p.stages {
+            let Some(t) = shader.translated() else {
+                self.current.stream.order.program(&shader.hash, UNTOLD);
+                continue;
+            };
+            let flags = if t.host.memory { MEMORY } else { 0 }
+                | if t.host.heap { HEAP } else { 0 }
+                | if t.host.root_srvs.contains(&crate::shader_replace::SLOT_TABLES) { TABLES } else { 0 };
+            self.current.stream.order.program(&shader.hash, flags);
+            for u in &t.used {
+                let writes = u.kind == silica_shader::native::ResourceType::Uav;
+                match (u.root, self.roots[usize::from(compute)].get(usize::from(u.slot))) {
+                    (RootType::Table, Some(&Root::Table(handle))) => {
+                        let at = handle + u64::from(u.table_offset_dwords) * 4;
+                        if !self.heap_spans.into_iter().flatten().any(|span| at >= span.0 && at + 12 <= span.1) {
+                            self.current.stream.order.flag(UNTOLD);
+                            continue;
+                        }
+                        // SAFETY: a descriptor slot of a bound heap, in title memory.
+                        let words = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                        things.clear();
+                        if !crate::descriptor::things_of(words, &mut things) {
+                            self.current.stream.order.flag(UNTOLD);
+                        }
+                        for &(thing, unordered) in &things {
+                            self.current.stream.order.uses(thing, writes || unordered);
+                        }
+                    }
+                    (RootType::Descriptor, Some(&Root::View(at))) if at != 0 => {
+                        let end = crate::shadow::buffer_holding(at, 1).map_or(at + (1 << 16), |(start, len)| start + len);
+                        self.current.stream.order.uses(Thing::Root(at, end), writes);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// (`crate::metal::rt::lane_check`, a diagnostic)
+    fn lane_check(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        let Some((shader, _)) = p.stages.first().filter(|_| crate::metal::rt::lane_check::looks()) else { return };
+        let Some(translated) = shader.translated() else { return };
+        let mut views = Vec::new();
+        let mut told = !translated.host.memory && !translated.host.heap;
+        for root in &self.roots[1] {
+            if let Root::View(at) = *root
+                && at != 0
+            {
+                views.push((at, crate::shadow::buffer_holding(at, 1).map_or(at + (1 << 20), |(start, len)| start + len)));
+            }
+        }
+        for u in translated.used.iter().filter(|u| u.root == RootType::Table) {
+            let Some(&Root::Table(handle)) = self.roots[1].get(usize::from(u.slot)) else { continue };
+            let at = handle + u64::from(u.table_offset_dwords) * 4;
+            if !self.heap_spans.into_iter().flatten().any(|span| at >= span.0 && at + 12 <= span.1) {
+                told = false;
+                continue;
+            }
+            // SAFETY: a descriptor slot of a bound heap, in title memory.
+            let words = unsafe { (at as *const [u32; 3]).read_unaligned() };
+            match crate::descriptor::view_ranges(words) {
+                Some((ranges, _)) => views.extend(ranges.into_iter().filter(|r| r.1 > r.0)),
+                None => told = false,
+            }
+        }
+        // A view over one is said even where the rest cannot be told.
+        let over = views.iter().any(|&(from, to)| crate::metal::rt::beside_in(from, to - from));
+        crate::metal::rt::lane_check::look(&shader.hash, (told || over).then_some(&views));
+    }
+
     /// What becomes of the barrier held at the end of the stream before the dispatch whose reach
     /// [`Recording::dispatch_reach`] just told (`known`). `Some(scope)`: taken out, to be held again after
     /// the dispatch: nothing recorded since the last point of order wrote what the dispatch touches or touched
@@ -3638,7 +3784,14 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         if bytes == 0 {
             return;
         }
+        two_addresses::given(two_addresses::Use::CopyFrom, src, bytes, from.gpu);
+        two_addresses::given(two_addresses::Use::CopyTo, dst, bytes, to.gpu);
+        r.current.uses.command(two_addresses::COPY, false, src, bytes, from.gpu);
+        r.current.uses.command(two_addresses::COPY, true, dst, bytes, to.gpu);
+        r.current.uses.next();
         r.end_pass();
+        r.current.stream.order.title(false, src, bytes);
+        r.current.stream.order.title(true, dst, bytes);
         // Metal blit encoders execute copies strictly in order and automatically
         // synchronize via the bridge fence when switching to/from compute or render
         // encoders, so consecutive buffer copies coalesce into one blit encoder.
@@ -3741,6 +3894,8 @@ impl Recording {
                 return true;
             }
             self.apply_pending_twin_uses();
+            self.lane_check(p);
+            self.uses_of(p, true);
             if let Some(wait) = drain_before(self.pipeline as This) {
                 self.current.stream.drain(wait);
             }
@@ -4179,6 +4334,8 @@ impl Recording {
                     emit_blit_before(s);
                     s.upload(place.handle, place.offset, pitch, image, to.handle, level, slice, at, size);
                     s.fix_place(0, 1, base as u64 + offset, bytes);
+                    two_addresses::given(two_addresses::Use::CopyFrom, base as u64 + offset, bytes, place.gpu);
+                    s.order.title_after(false, base as u64 + offset, bytes);
                     emit_blit_after(s, SCOPE_GEOMETRY_TEXTURES);
                 } else {
                     let alloc = (bytes as usize).next_multiple_of(65536);
@@ -4222,6 +4379,8 @@ impl Recording {
                     emit_blit_before(s);
                     s.download(from.handle, level, slice, origin, size, place.handle, place.offset, pitch, image);
                     s.fix_place(9, 10, base as u64 + offset, bytes);
+                    two_addresses::given(two_addresses::Use::CopyTo, base as u64 + offset, bytes, place.gpu);
+                    s.order.title_after(true, base as u64 + offset, bytes);
                     self.current.gpu_writes.push(((base as u64 + offset) as usize, bytes as usize));
                     emit_blit_after(s, SCOPE_GEOMETRY);
                 } else {
@@ -4434,6 +4593,10 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
                     r.current.stream.fix_place(1, 2, va, avail);
                 }
             }
+            two_addresses::given(two_addresses::Use::CopyTo, va, avail, place.gpu);
+            r.current.uses.command(two_addresses::CLEAR, true, va, avail, place.gpu);
+            r.current.stream.order.title_after(true, va, avail);
+            r.current.uses.next();
             r.current.gpu_writes.push((va as usize, avail as usize));
             return;
         }

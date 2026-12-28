@@ -7,11 +7,25 @@ set -u
 [ -n "${1:-}" ] || { echo "usage: $0 <the game's executable> [silica arguments]" >&2; exit 2; }
 exe="$1"; shift
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+# SILICA_RUNTIME: wine, or nowine, without Wine (tools/macos/nowine.sh); runtime.sh says which is the default where.
+ROOT=$REPO
+. "$REPO/tools/macos/runtime.sh"
+case "$SILICA_RUNTIME" in
+    wine) ;;
+    nowine) export SILICA_WINE_ARM64=0; WINE= ;;
+    *) echo "SILICA_RUNTIME is wine or nowine, not $SILICA_RUNTIME" >&2; exit 2 ;;
+esac
 WINE_IS_ARM64=0
 if [ "${SILICA_WINE_ARM64:-0}" = 1 ]; then
     WINE_IS_ARM64=1
 elif [ -n "${WINE:-}" ] && file -bL "$WINE" 2>/dev/null | head -n 1 | grep -q 'arm64'; then
     WINE_IS_ARM64=1
+fi
+# The native launcher as an ARM64 program loads the same ARM64 bridge as an ARM64 Wine.
+BRIDGE_IS_ARM64=$WINE_IS_ARM64
+if [ "$SILICA_RUNTIME" = nowine ]; then
+    . "$REPO/tools/macos/native-parts.sh"
+    [ "$SILICA_NATIVE_ARCH" = arm64 ] && BRIDGE_IS_ARM64=1
 fi
 # A bridge older than its sources means stale: the plain one, and FSR 4's (the original project, tools/macos/fsr4).
 bridge_stale() {
@@ -32,7 +46,7 @@ bridge_stale() {
 # FSR build. Other explicit bridge directories and DLL overrides still win.
 case "${SILICA_FSR4:-0}" in
     1|412)
-        if [ "$WINE_IS_ARM64" = 1 ]; then
+        if [ "$BRIDGE_IS_ARM64" = 1 ]; then
             fsr_dir=metal-arm64-fsr4
             fsr_win=aarch64-windows
             fsr_unix=aarch64-unix
@@ -50,7 +64,7 @@ case "${SILICA_FSR4:-0}" in
             # After an update of Silica the native ARM64 one is built again here, as the plain bridge is below.
             fsr_cc="${SILICA_METAL_CC:-${SILICA_LLVM_MINGW:-$REPO/target/llvm-mingw}/bin/arm64ec-w64-mingw32-clang}"
             fsr_noted=$(cat "$REPO/target/$fsr_dir/fsr4-root" 2>/dev/null || true)
-            if [ "$WINE_IS_ARM64" = 1 ] && [ -s "$fsr_dll" ] && [ -d "$fsr_noted/src" ] && [ -x "$fsr_cc" ] && bridge_stale "$fsr_dll" "$fsr_so"; then
+            if [ "$BRIDGE_IS_ARM64" = 1 ] && [ -s "$fsr_dll" ] && [ -d "$fsr_noted/src" ] && [ -x "$fsr_cc" ] && bridge_stale "$fsr_dll" "$fsr_so"; then
                 echo "repro-native: building the FSR 4 bridge again" >&2
                 SILICA_BRIDGE_ARCH=arm64 SILICA_FSR4_ROOT="$fsr_noted" SILICA_BUILD_FSR4=1 \
                     sh "$REPO/tools/macos/metal-bridge.sh" "$REPO/target/$fsr_dir" "$fsr_cc" >&2 || true
@@ -75,7 +89,9 @@ esac
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 d SILICA_GPU metal
 d SILICA_OUTPUT 1280x720
-if [ "$WINE_IS_ARM64" = 1 ]; then
+if [ "$SILICA_RUNTIME" = nowine ]; then
+    export BRIDGE_DIR="${BRIDGE_DIR:-}"   # nowine.sh builds its bridge, by this name if there is one
+elif [ "$WINE_IS_ARM64" = 1 ]; then
     BRIDGE_DIR="${BRIDGE_DIR:-metal-arm64}"
     WIN_SUB=aarch64-windows
     UNIX_SUB=aarch64-unix

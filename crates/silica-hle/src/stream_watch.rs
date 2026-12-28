@@ -72,7 +72,7 @@ pub(crate) fn start(base: usize) {
 #[cfg(windows)]
 fn read(at: usize, out: &mut [u8]) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use silica_os::win::GetCurrentProcess;
     let mut done = 0usize;
     // SAFETY: our own process; the call checks that the range is readable
     // and copies into `out`, which holds `out.len()` bytes.

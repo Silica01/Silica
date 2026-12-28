@@ -27,6 +27,9 @@ struct Stops { float3 low, middle, high; float rise, start, slope, cut; };
 // A tint along one axis: from the low stop over the middle one to the high one.
 float3 tint(Stops s, float at, float spread)
 {
+#ifdef NO_DARK_EDGES
+    return 1;
+#endif
     const float up = saturate(s.rise + saturate(spread * at));
     const float down = saturate(saturate(s.slope * saturate(at - s.start)) - s.cut);
     return lerp(lerp(s.low, s.middle, up), lerp(s.middle, s.high, down), at);
