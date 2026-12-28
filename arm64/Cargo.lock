@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "silica-core"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "serde",
@@ -418,7 +418,7 @@ version = "0.1.0"
 
 [[package]]
 name = "silica-d3d"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "windows",
  "windows-bindgen",
@@ -428,18 +428,18 @@ dependencies = [
 
 [[package]]
 name = "silica-deflate"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "silica-formats"
-version = "0.3.3"
+version = "0.3.4"
 
 [[package]]
 name = "silica-game"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "memchr",
  "miniz_oxide",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "silica-gpu"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "blake3",
@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "silica-hle"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "miniz_oxide",
  "opus-pure",
@@ -491,7 +491,7 @@ dependencies = [
 
 [[package]]
 name = "silica-loader"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "blake3",
@@ -506,21 +506,21 @@ dependencies = [
 
 [[package]]
 name = "silica-metal-proto"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
 name = "silica-opus"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "silica-os"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "tracing",
  "windows-sys",
@@ -528,7 +528,7 @@ dependencies = [
 
 [[package]]
 name = "silica-pe"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "object",
  "thiserror",
@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "silica-pipeline"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "blake3",
@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "silica-shader"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "miniz_oxide",
  "silica-d3d",
