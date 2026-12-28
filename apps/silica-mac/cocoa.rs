@@ -11,6 +11,7 @@
 // - vm_input_read: keyboard (macOS key codes), mouse and scroll state, from a
 //   local event monitor; vm_post_*: synthetic events into the app's queue.
 // - vm_pads: GameController's extended gamepads, polled.
+// - vm_xpad_*: the same pads in XInput's four slots, for the title.
 // - vm_audio_*: an AudioUnit on the default output, float samples from a
 //   callback.
 // - vm_display_awake: an IOPM assertion against display sleep.
@@ -38,7 +39,7 @@ fn link_cocoa(root: &str, arch: &str, product: &str) {
     assert!(ok.success(), "archiving the Cocoa side failed");
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=vm_cocoa");
-    for f in ["Cocoa", "QuartzCore", "Metal", "GameController", "AudioToolbox", "CoreAudio", "IOKit", "CoreFoundation"] {
+    for f in ["Cocoa", "QuartzCore", "Metal", "GameController", "CoreHaptics", "AudioToolbox", "CoreAudio", "IOKit", "CoreFoundation"] {
         println!("cargo:rustc-link-lib=framework={f}");
     }
     // The bridge finds the window table with dlsym(RTLD_DEFAULT, "macdrv_functions").
@@ -57,6 +58,7 @@ pub const SOURCE: &str = r#####"
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
 #import <GameController/GameController.h>
+#import <CoreHaptics/CoreHaptics.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #include <dlfcn.h>
@@ -161,6 +163,7 @@ static void show_as(const char *name, const void *png, size_t size) {
 - (void)keyDown:(NSEvent *)e { (void)e; }
 @end
 
+static void xpads_begin(void);
 void vm_app_run(void (*body)(void *), void *ctx, const char *name, const void *png, size_t size) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -172,6 +175,7 @@ void vm_app_run(void (*body)(void *), void *ctx, const char *name, const void *p
             /* Keys too: the Metal bridge's own monitor comes after this one and gives the mouse back at F8. */
             return e;
         }];
+        xpads_begin();
         [GCController startWirelessControllerDiscoveryWithCompletionHandler:nil];
         [NSThread detachNewThreadWithBlock:^{ body(ctx); }];
         [NSApp run];
@@ -335,6 +339,185 @@ int vm_pads(vm_pad *out, int max) {
         }
     });
     return n;
+}
+
+/* The pads in XInput's four slots (silica-os's XInputGetState): every extended gamepad, but not a DualSense while the
+   Metal bridge reads it itself (SILICA_DUALSENSE=1). The main queue owns the controllers and reads them every 4 ms while
+   one is connected; the title's side takes the last reading. */
+enum { XPADS = 4 };
+typedef struct {
+    uint32_t packet;
+    uint16_t buttons;
+    uint8_t lt, rt;
+    int16_t lx, ly, rx, ry;
+} vm_xpad; /* XINPUT_STATE */
+typedef struct {
+    CHHapticEngine *engine;
+    id<CHHapticPatternPlayer> player;
+    uint16_t low, high;
+    double retry;
+} xmotor;
+static GCController *xpads[XPADS];
+static xmotor xmotors[XPADS];
+static dispatch_source_t xpad_timer;
+static os_unfair_lock xpad_lock = OS_UNFAIR_LOCK_INIT;
+/* Under the lock: 0 no pad, 1 a pad, 2 a PlayStation pad; its reading; the motors' speeds asked for. */
+static int xpad_kind[XPADS];
+static vm_xpad xpad_now[XPADS];
+static uint16_t xpad_speed[XPADS][2];
+
+static int16_t xaxis(float v) { return (int16_t)lroundf(fmaxf(-1, fminf(1, v)) * 32767); }
+static uint8_t xtrigger(float v) { return (uint8_t)lroundf(fmaxf(0, fminf(1, v)) * 255); }
+static vm_xpad xpad_read(GCExtendedGamepad *g) {
+    vm_xpad p = {0};
+    GCControllerButtonInput *b[16] = {
+        g.dpad.up, g.dpad.down, g.dpad.left, g.dpad.right, g.buttonMenu, g.buttonOptions, g.leftThumbstickButton,
+        g.rightThumbstickButton, g.leftShoulder, g.rightShoulder, nil, nil, g.buttonA, g.buttonB, g.buttonX, g.buttonY};
+    for (int i = 0; i < 16; i++)
+        if (b[i].pressed) p.buttons |= 1u << i;
+    p.lt = xtrigger(g.leftTrigger.value);
+    p.rt = xtrigger(g.rightTrigger.value);
+    p.lx = xaxis(g.leftThumbstick.xAxis.value);
+    p.ly = xaxis(g.leftThumbstick.yAxis.value);
+    p.rx = xaxis(g.rightThumbstick.xAxis.value);
+    p.ry = xaxis(g.rightThumbstick.yAxis.value);
+    return p;
+}
+
+/* The motors: one endless vibration, as strong as both speeds together and the sharper the more of it is the fast one. */
+static void xmotor_stop(xmotor *m, double retry) {
+    CHHapticEngine *engine = m->engine;
+    id<CHHapticPatternPlayer> player = m->player;
+    *m = (xmotor){.retry = retry};
+    /* Both live until the engine has stopped. */
+    if (engine) [engine stopWithCompletionHandler:^(NSError *e) { (void)e; (void)engine; (void)player; }];
+}
+static void xmotor_start(xmotor *m, GCDeviceHaptics *h) {
+    GCHapticsLocality where = [h.supportedLocalities containsObject:GCHapticsLocalityHandles] ? GCHapticsLocalityHandles
+                                                                                              : GCHapticsLocalityDefault;
+    double later = CACurrentMediaTime() + 5;
+    CHHapticEngine *engine = m->engine = h ? [h createEngineWithLocality:where] : nil;
+    if (!engine) { m->retry = later; return; }
+    __weak CHHapticEngine *mine = engine;
+    void (^lost)(void) = ^{ dispatch_async(dispatch_get_main_queue(), ^{ if (mine && m->engine == mine) *m = (xmotor){0}; }); };
+    engine.resetHandler = lost;
+    engine.stoppedHandler = ^(CHHapticEngineStoppedReason why) { (void)why; lost(); };
+    [engine startWithCompletionHandler:^(NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!mine || m->engine != mine) return;
+            CHHapticEventParameter *full = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:1];
+            CHHapticEventParameter *soft = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:0];
+            CHHapticEvent *event = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous parameters:@[full, soft]
+                                                               relativeTime:0 duration:GCHapticDurationInfinite];
+            CHHapticPattern *pattern = error ? nil : [[CHHapticPattern alloc] initWithEvents:@[event] parameters:@[] error:nil];
+            if (pattern) m->player = [m->engine createPlayerWithPattern:pattern error:nil];
+            if (!m->player) xmotor_stop(m, later);
+        });
+    }];
+}
+static void xmotor_set(xmotor *m, GCDeviceHaptics *h, uint16_t low, uint16_t high) {
+    if (low == m->low && high == m->high) return;
+    if (!m->engine && CACurrentMediaTime() >= m->retry) xmotor_start(m, h);
+    if (!m->player) return; /* until it has started */
+    NSError *error = nil;
+    if (!low && !high) {
+        [m->player stopAtTime:CHHapticTimeImmediate error:&error];
+    } else {
+        CHHapticDynamicParameter *volume = [[CHHapticDynamicParameter alloc]
+            initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl value:fminf(1, hypotf(low, high) / 65535) relativeTime:0];
+        CHHapticDynamicParameter *tone = [[CHHapticDynamicParameter alloc]
+            initWithParameterID:CHHapticDynamicParameterIDHapticSharpnessControl value:(float)high / ((float)low + high) relativeTime:0];
+        [m->player sendParameters:@[volume, tone] atTime:CHHapticTimeImmediate error:&error];
+        if (!error && !m->low && !m->high) [m->player startAtTime:CHHapticTimeImmediate error:&error];
+    }
+    if (error) { xmotor_stop(m, CACurrentMediaTime() + 5); return; }
+    m->low = low;
+    m->high = high;
+}
+
+static void xpads_tick(void) {
+    /* Behind another app the pads are at rest, as the keys are. */
+    bool active = NSApp.isActive;
+    for (int i = 0; i < XPADS; i++) {
+        if (!xpads[i]) continue;
+        vm_xpad p = active ? xpad_read(xpads[i].extendedGamepad) : (vm_xpad){0};
+        os_unfair_lock_lock(&xpad_lock);
+        /* A new number each time: a pad held still is no pad that stopped answering (SILICA_PAD_REARM). */
+        p.packet = xpad_now[i].packet + 1;
+        xpad_now[i] = p;
+        uint16_t low = active ? xpad_speed[i][0] : 0, high = active ? xpad_speed[i][1] : 0;
+        os_unfair_lock_unlock(&xpad_lock);
+        xmotor_set(&xmotors[i], xpads[i].haptics, low, high);
+    }
+}
+static void xpad_in(GCController *c) {
+    static int bridge = -1;
+    if (bridge < 0) { const char *v = getenv("SILICA_DUALSENSE"); bridge = v && !strcmp(v, "1"); }
+    GCExtendedGamepad *g = c.extendedGamepad;
+    bool dualsense = [g isKindOfClass:GCDualSenseGamepad.class];
+    if (!g || (dualsense && bridge)) return;
+    int slot = -1;
+    for (int i = XPADS - 1; i >= 0; i--) {
+        if (xpads[i] == c) return;
+        if (!xpads[i]) slot = i;
+    }
+    if (slot < 0) return;
+    /* These two reach the game, not macOS's own gestures. */
+    g.buttonMenu.preferredSystemGestureState = GCSystemGestureStateDisabled;
+    g.buttonOptions.preferredSystemGestureState = GCSystemGestureStateDisabled;
+    xpads[slot] = c;
+    os_unfair_lock_lock(&xpad_lock);
+    xpad_kind[slot] = dualsense || [g isKindOfClass:GCDualShockGamepad.class] ? 2 : 1;
+    xpad_speed[slot][0] = xpad_speed[slot][1] = 0;
+    os_unfair_lock_unlock(&xpad_lock);
+    fprintf(stderr, "silica: pad %d connected: %s (%s)\n", slot, c.vendorName.UTF8String ?: "no name", c.productCategory.UTF8String ?: "");
+    if (!xpad_timer) {
+        xpad_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_timer(xpad_timer, DISPATCH_TIME_NOW, 4 * NSEC_PER_MSEC, NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(xpad_timer, ^{ @autoreleasepool { xpads_tick(); } });
+        dispatch_resume(xpad_timer);
+    }
+}
+static void xpad_out(GCController *c) {
+    int left = 0;
+    for (int i = 0; i < XPADS; i++) {
+        if (xpads[i] == c) {
+            xpads[i] = nil;
+            xmotor_stop(&xmotors[i], 0);
+            os_unfair_lock_lock(&xpad_lock);
+            xpad_kind[i] = 0;
+            os_unfair_lock_unlock(&xpad_lock);
+            fprintf(stderr, "silica: pad %d disconnected\n", i);
+        }
+        left += xpads[i] != nil;
+    }
+    if (!left && xpad_timer) { dispatch_source_cancel(xpad_timer); xpad_timer = nil; }
+}
+static void xpads_begin(void) {
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserverForName:GCControllerDidConnectNotification object:nil queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *n) { xpad_in(n.object); }];
+    [center addObserverForName:GCControllerDidDisconnectNotification object:nil queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *n) { xpad_out(n.object); }];
+    for (GCController *c in GCController.controllers) xpad_in(c);
+}
+/* 0 no pad in that slot, 1 a pad, 2 a PlayStation pad; its last reading goes to `out` if there is one. */
+int vm_xpad_state(uint32_t slot, vm_xpad *out) {
+    if (slot >= XPADS) return 0;
+    os_unfair_lock_lock(&xpad_lock);
+    int kind = xpad_kind[slot];
+    if (kind && out) *out = xpad_now[slot];
+    os_unfair_lock_unlock(&xpad_lock);
+    return kind;
+}
+int vm_xpad_rumble(uint32_t slot, uint16_t low, uint16_t high) {
+    if (slot >= XPADS) return 0;
+    os_unfair_lock_lock(&xpad_lock);
+    int kind = xpad_kind[slot];
+    xpad_speed[slot][0] = low;
+    xpad_speed[slot][1] = high;
+    os_unfair_lock_unlock(&xpad_lock);
+    return kind;
 }
 
 /* Audio: float samples, interleaved, from the caller's callback. */

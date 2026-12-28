@@ -117,6 +117,8 @@ Scripted key presses (`SILICA_KEYS`) always use this table.
 
 ### Game controllers
 
+Without Wine (macOS 27) Silica reads every pad macOS knows as a gamepad through Apple's GameController: Xbox, DualShock 4 and others, up to four, wired or over Bluetooth. A DualSense is read by the Metal bridge as before. Nothing has to be installed. While the keyboard was used first, the title says once that the controller was disconnected when a pad takes over: press a button on the pad. The log has a line `silica: pad 0 connected: <name>` for each. The rest of this section is about Wine.
+
 Run `./setup.sh` again to add controller support to an older install, then reconnect the controller and restart the title. Setup builds checksum-verified x86_64 SDL2 2.32.10 (controller, joystick and haptic support, without audio, video or rendering) and rebuilds Wine's HID bus. No game files or saves need to change.
 
 Wine's HID bus delegates gamepads to SDL; building it with `--without-sdl` can leave even an Xbox pad invisible to XInput. SDL supplies the controller mappings and macOS GameController support. A controller must first be recognized by macOS. The keyboard stand-in above remains available when no pad is connected.

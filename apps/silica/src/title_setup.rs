@@ -46,7 +46,9 @@ pub(crate) fn prompt_style() -> Option<silica_game::prompts::Style> {
             // The native pad connects after the bridge is made, later than this: it is asked for, so it counts.
             let native = silica_hle::modules::gameinput::native_dualsense_requested()
                 && std::env::var("SILICA_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
-            let pad = native || silica_hle::modules::gameinput::playstation_pad_present();
+            // Without Wine another pad may be in already: then its own symbols, unless it is a PlayStation pad too.
+            let pad = silica_hle::modules::gameinput::launcher_pads_are_playstation()
+                .unwrap_or_else(|| native || silica_hle::modules::gameinput::playstation_pad_present());
             tracing::info!(
                 native_dualsense = native,
                 playstation_pad = pad,

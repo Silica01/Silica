@@ -125,7 +125,7 @@ Hardware rays use `SILICA_METAL_RT_OVERLAP=1` by default. Metal can run consecut
 | `SILICA_MOUSE_SENS`, `SILICA_MOUSE_DEADZONE` | | Mouse look speed and dead zone |
 | `SILICA_STEER_RAMP` | on | A / D steering ramps to full lock in about 110 ms; `0` is instant |
 | `SILICA_STICK_DEADZONE` | `0.15` | A pad's stick dead zone |
-| `SILICA_PAD_RUMBLE` | `0` | `1` turns pad rumble on (Wine's pads; the native DualSense has its own) |
+| `SILICA_PAD_RUMBLE` | `0` | `1` turns pad rumble on (every pad but the native DualSense, which has its own). Without Wine not tried on a pad yet |
 
 ### DualSense (PlayStation 5 controller)
 
@@ -144,7 +144,7 @@ connected it is the only pad; Wine's copy of it is left out.
 | `SILICA_DUALSENSE_SPEED_LIMITER` | `0` | With the notch: the adaptive speed limiter and its F10 row |
 | `SILICA_DUALSENSE_GRIP`, `_TRIGGER`, `_ADAPTIVE`, `_RESISTANCE`, `_BOOST`, `_LIGHT_MODE`, `_TOUCHPAD` | | Start values of the F10 rows above |
 | `SILICA_DUALSENSE_TRACE` | `0` | `1` logs every title effect sent to the pad |
-| `SILICA_PROMPTS` | `auto` | `auto`: PlayStation symbols with the native DualSense asked for or a PlayStation pad on HID; `playstation` always; `xbox` the title's own |
+| `SILICA_PROMPTS` | `auto` | `auto`: PlayStation symbols with the native DualSense asked for or a PlayStation pad on HID; without Wine the title's own if only other pads are connected at the start; `playstation` always; `xbox` the title's own |
 
 Without the native path (`SILICA_DUALSENSE=0`, or not on Metal) a PlayStation pad is read from Wine's HID
 (`SILICA_DS_TRIGGERS`, `SILICA_DS_TRIGGER_STRENGTH`, `SILICA_DS_LIGHTBAR`); that needs the Wine prefix's raw HID

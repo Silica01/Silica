@@ -928,16 +928,39 @@ refuse_zero! {
     GetOverlappedResultEx(a: HANDLE, b: *const c_void, c: *mut u32, d: u32, e: BOOL) -> BOOL;
 }
 
-// ---- pads: XInput and HID have nothing here (GameController's pads come
-// through the launcher) ----
+// ---- pads: XInput's come from GameController through the launcher; HID has nothing here ----
+/// `XINPUT_STATE`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PadReading {
+    pub packet: u32,
+    pub buttons: u16,
+    pub triggers: [u8; 2],
+    /// Left x and y, right x and y.
+    pub sticks: [i16; 4],
+}
+/// What the native launcher knows of the pads, by XInput slot.
+pub struct Pads {
+    /// The pad's last reading, and whether it is a PlayStation pad.
+    pub read: fn(u32) -> Option<(PadReading, bool)>,
+    /// The speeds of its slow and its fast motor; whether there is a pad.
+    pub rumble: fn(u32, u16, u16) -> bool,
+}
+/// Set by the launcher; without it no pad is connected.
+pub static PADS: std::sync::OnceLock<Pads> = std::sync::OnceLock::new();
 const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
 #[unsafe(no_mangle)]
-pub extern "system" fn XInputGetState(_slot: u32, _state: *mut c_void) -> u32 {
-    ERROR_DEVICE_NOT_CONNECTED
+pub unsafe extern "system" fn XInputGetState(slot: u32, state: *mut c_void) -> u32 {
+    let Some((reading, _)) = PADS.get().and_then(|p| (p.read)(slot)) else { return ERROR_DEVICE_NOT_CONNECTED };
+    // SAFETY: the caller's XINPUT_STATE.
+    unsafe { state.cast::<PadReading>().write_unaligned(reading) };
+    0
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn XInputSetState(_slot: u32, _vibration: *const c_void) -> u32 {
-    ERROR_DEVICE_NOT_CONNECTED
+pub unsafe extern "system" fn XInputSetState(slot: u32, vibration: *const c_void) -> u32 {
+    // SAFETY: the caller's XINPUT_VIBRATION, two speeds.
+    let [low, high] = unsafe { vibration.cast::<[u16; 2]>().read_unaligned() };
+    if PADS.get().is_some_and(|p| (p.rumble)(slot, low, high)) { 0 } else { ERROR_DEVICE_NOT_CONNECTED }
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn XInputEnable(_on: BOOL) {}

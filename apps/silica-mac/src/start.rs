@@ -90,6 +90,7 @@ fn start(exe: &Path, wide: Option<&Path>) -> anyhow::Result<u32> {
     let _ = silica_os::win::EXPORTS.set(host::hook_export);
     let _ = silica_os::exports::MODULE_PATHS.set(host::hook_path);
     let _ = silica_os::exports::KEYBOARD.set(native::keyboard());
+    let _ = silica_os::exports::PADS.set(native::xinput_pads());
 
     if !native::open_window(1920, 1080, "Grand Theft Auto VI") {
         anyhow::bail!("no window");

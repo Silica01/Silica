@@ -87,6 +87,18 @@ pub fn xinput_pad_present() -> bool {
     })
 }
 
+/// Without Wine: whether the pads connected now are PlayStation pads; `None` with no pad, or under Wine. Not the DualSense
+/// the Metal bridge reads itself.
+pub fn launcher_pads_are_playstation() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        let pads = silica_os::exports::PADS.get()?;
+        (0..4).filter_map(pads.read).map(|(_, playstation)| playstation).reduce(|a, b| a || b)
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 /// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble
 /// curve and light bar hooks in the title's image, and a console handler that
 /// releases the triggers on Ctrl+C / console close.

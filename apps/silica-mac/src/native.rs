@@ -54,6 +54,8 @@ unsafe extern "C" {
     fn vm_post_key(keycode: i32, down: i32);
     fn vm_post_mouse(x: f64, y: f64, kind: i32);
     fn vm_pads(out: *mut Pad, max: i32) -> i32;
+    fn vm_xpad_state(slot: u32, out: *mut silica_os::exports::PadReading) -> i32;
+    fn vm_xpad_rumble(slot: u32, low: u16, high: u16) -> i32;
     fn vm_audio_start(rate: u32, channels: u32, fill: Fill, ctx: *mut c_void) -> i32;
     fn vm_audio_frames() -> u64;
     fn vm_audio_stop();
@@ -146,6 +148,20 @@ pub fn keyboard() -> silica_os::exports::Keyboard {
         // SAFETY: as above.
         down: |vk| key(vk).is_some_and(|&(mac, _, _)| unsafe { vm_key_down(i32::from(mac)) } != 0),
         scan_code: |vk| key(vk).map_or(0, |&(_, _, scan)| scan),
+    }
+}
+
+/// GameController's pads for XInput's calls: the console input module reads them as it does Wine's.
+pub fn xinput_pads() -> silica_os::exports::Pads {
+    silica_os::exports::Pads {
+        read: |slot| {
+            let mut reading = Default::default();
+            // SAFETY: room for one reading.
+            let kind = unsafe { vm_xpad_state(slot, &mut reading) };
+            (kind != 0).then_some((reading, kind == 2))
+        },
+        // SAFETY: two numbers.
+        rumble: |slot, low, high| unsafe { vm_xpad_rumble(slot, low, high) != 0 },
     }
 }
 
