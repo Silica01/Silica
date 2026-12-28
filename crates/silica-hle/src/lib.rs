@@ -23,6 +23,8 @@ pub mod settings;
 mod stream_watch;
 // The player's seat (driving or not) for the trackpad's pressure throttle.
 pub mod vehicle_seat;
+// The mouse and the keys inside the title (the camera's look input, actions without a pad button).
+pub mod play_hooks;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

@@ -12,6 +12,7 @@ pub mod hooks;
 pub mod mips;
 pub mod pipelines;
 pub mod prompts;
+pub mod keys;
 pub mod settings;
 pub mod sgd5;
 pub mod shaderpack;

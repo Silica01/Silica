@@ -2,7 +2,7 @@
 //! headers, with `;` or `#` comments. Kept as its lines, so that a value
 //! changed from the menu replaces its one line and every comment stays.
 
-use silica_game::settings::{Page, SETTINGS, Setting, When};
+use silica_game::settings::{Page, Setting, Target, When, all};
 
 pub(super) struct File {
     lines: Vec<String>,
@@ -33,6 +33,7 @@ pub(super) fn section(page: Page) -> &'static str {
         Page::Picture => "picture",
         Page::Untested => "untested",
         Page::Controls => "controls",
+        Page::Keys => "keys",
         Page::DualSense => "dualsense",
     }
 }
@@ -109,6 +110,9 @@ impl File {
 
 /// The values an option takes, for its comment and for a warning.
 pub(super) fn values(setting: &Setting) -> String {
+    if let Target::Key(_) = setting.target {
+        return "default, none or a key's name as the menu shows it (W, Left Shift, Mouse 4, Num 8, Left bracket)".into();
+    }
     let numbers: Vec<Option<i64>> = setting
         .choices
         .iter()
@@ -157,11 +161,12 @@ pub(super) fn default_text() -> String {
 ; Unknown keys and values not listed are reported in the log and ignored.
 ",
     );
-    for page in [Page::Picture, Page::Controls, Page::DualSense, Page::Untested] {
+    for page in [Page::Picture, Page::Controls, Page::Keys, Page::DualSense, Page::Untested] {
         out.push('\n');
         match page {
             Page::Picture => out.push_str("; Settings whose effect was read in the title's code.\n"),
             Page::Controls => out.push_str("; Controls: the keyboard, the mouse and the trackpad (the layer's own).\n"),
+            Page::Keys => out.push_str("; Keys: what each key and mouse button does (the layer's own). Changes here are taken while the title runs.\n"),
             Page::DualSense => out.push_str("; DualSense: the native DualSense's feedback and touchpad (the layer's own).\n"),
             Page::Untested => out.push_str(
                 "; Untested: settings the title reads whose effect on this host is not known. Quality levels:\n\
@@ -169,7 +174,7 @@ pub(super) fn default_text() -> String {
             ),
         }
         out.push_str(&format!("[{}]\n", section(page)));
-        for s in SETTINGS.iter().filter(|s| s.page == page) {
+        for s in all().filter(|s| s.page == page && s.target != Target::ResetControls) {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
             let mut tail = format!("Values: {}. {}", values(s), when(s.when));

@@ -144,13 +144,14 @@ A `SILICA_*` variable you set before a launcher wins over the launcher's default
 | Left / right click | Right / left trigger. While driving, **click pressure** sets the throttle |
 | Two-finger click, or double click and hold | Brake while driving |
 | W A S D | Move. At the wheel W is the throttle and S the brake |
-| Shift / Space / F / R | A / X / Y / B |
-| Tab / Q or E | Left / right shoulder |
-| Left Ctrl or C / Z | Left / right stick click |
-| V / Esc or P | View / Menu |
+| Shift / Space / F / R | Sprint / jump (handbrake at the wheel) / vehicle / reload |
+| Tab, mouse wheel | Weapon wheel, draw the weapon or put it away |
+| Q / E | Cover / interact |
+| Left Ctrl or C / Z | Crouch / look behind |
+| V / Esc or P | Map / pause |
 | Arrow keys | D-pad |
 | I J K L | Camera from the keyboard |
-| F10 | Settings menu |
+| F10 | Settings menu; its Keys page changes every key |
 
 `SILICA_KEYMAP=legacy` brings back the older keyboard layout. Xbox and PlayStation pads work through Apple's GameController without Wine and through SDL in Wine: see [docs/macos.md](docs/macos.md).
 

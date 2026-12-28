@@ -1230,7 +1230,7 @@ static CGSize fit_layer(void)
 // frees it from the pointer
 // (CGAssociateMouseAndMouseCursorPosition), so event.deltaX/deltaY give relative motion with no screen edge; F8,
 // Option+Esc or the window losing the focus give it back. Plain Esc goes to the title (its pause menu). Buttons while
-// captured: bit 0 left, bit 1 right, bit 2 middle (entry 23 hands them out).
+// captured: bit 0 left, bit 1 right, bit 2 middle, bits 3 and 4 the side buttons (entry 23 hands them out).
 //
 // `SILICA_TRACKPAD_PRESSURE=1` (original Mac work): the Force Touch trackpad's click pressure as well. AppKit sends
 // NSEventTypePressure events between a click's mouse down and up on a Force Touch trackpad, with `pressure` 0..1 and
@@ -1327,12 +1327,19 @@ static void set_mouse_captured_main(int on)
     }
 }
 
+// The middle button's bit (4), and those of the two side ones (8, 16); 0 for any further one.
+static uint32_t other_button(NSEvent *event)
+{
+    NSInteger n = event.buttonNumber;
+    return n >= 2 && n <= 4 ? 1u << n : 0;
+}
+
 // A captured click's mouse down: a new press unless the other trigger's button is held already.
 static void press_down(NSEvent *event, uint32_t bit, int pressure)
 {
     int capable = pressure && (event.associatedEventsMask & NSEventMaskPressure) != 0;
     os_unfair_lock_lock(&mouse_lock);
-    if (bit != 4u && !(mouse_held & 3u)) {
+    if ((bit & 3u) && !(mouse_held & 3u)) {
         press_pressure = 0.0;
         press_stage = 0;
         press_seen = 0;
@@ -1340,7 +1347,7 @@ static void press_down(NSEvent *event, uint32_t bit, int pressure)
     }
     mouse_held |= bit;
     mouse_pressed |= bit;
-    u64 n = bit != 4u ? ++press_downs : 0;
+    u64 n = (bit & 3u) ? ++press_downs : 0;
     os_unfair_lock_unlock(&mouse_lock);
     if (pressure && n && n <= 5)
         fprintf(stderr, "silica_metal: click %llu (button %u): associatedEventsMask 0x%llx, pressure device %d\n",
@@ -1422,7 +1429,7 @@ static void install_mouse_monitor_main(void)
             return event;
         }
         if (type == NSEventTypeLeftMouseUp || type == NSEventTypeRightMouseUp || type == NSEventTypeOtherMouseUp) {
-            uint32_t bit = type == NSEventTypeLeftMouseUp ? 1u : type == NSEventTypeRightMouseUp ? 2u : 4u;
+            uint32_t bit = type == NSEventTypeLeftMouseUp ? 1u : type == NSEventTypeRightMouseUp ? 2u : other_button(event);
             os_unfair_lock_lock(&mouse_lock);
             mouse_held &= ~bit;
             if (!(mouse_held & 3u)) {
@@ -1449,7 +1456,7 @@ static void install_mouse_monitor_main(void)
         }
         if (type == NSEventTypeRightMouseDown || type == NSEventTypeOtherMouseDown) {
             if (mouse_captured) {
-                uint32_t bit = type == NSEventTypeRightMouseDown ? 2u : 4u;
+                uint32_t bit = type == NSEventTypeRightMouseDown ? 2u : other_button(event);
                 if (pressure && bit == 2u) [pressure_config() set];
                 press_down(event, bit, pressure);
             }

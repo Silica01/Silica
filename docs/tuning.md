@@ -59,7 +59,26 @@ Each change takes effect at once unless it says otherwise, and is written at onc
 | Lightest press | 0 % to 40 % | The trigger's value at the lightest click |
 | Double click brakes | off, on | Double click and hold the second press to brake |
 | W / S at the wheel | off, on | W throttle, S brake in a driver's seat |
-| Mouse look speed | 0.5x to 3x | Camera speed for the mouse and trackpad |
+| Mouse look speed | 0.25x to 4x | Camera speed for the mouse and trackpad; `[` and `]` change it in play |
+| Mouse aims directly | off, on | The camera follows the mouse exactly. Off, the mouse plays the right stick |
+| Invert mouse up / down | off, on | |
+| Mouse speed, weapon wheel | 0.25x to 4x | In the weapon wheel the mouse is the right stick |
+| Mouse wheel | off, weapons, bumpers | What it does in play; in menus it always scrolls |
+| Mouse in menus and map | off, on | The map moves, drags and zooms with the mouse; in menus the mouse steps through the entries. Left click is A, right click B |
+| Sprint | direct, hold A, tap A, hold left stick, tap left stick | What the sprint key does. `direct`: the title's sprint itself, whatever control scheme is picked in the title |
+| Slow walk | 20 % to 80 % | How far the slow walk key lets the stick go |
+| Extra keys | off, on | Keys for headlights, horn, nitro, quick throw, shoulder, dive and an aircraft's yaw |
+| Throttle key builds up / lets go | off, 300 to 1500 ms / at once to 500 ms | The throttle key's way to a full press and back |
+| Camera behind the vehicle | never, after 1.5 s, original | When the camera turns back behind the vehicle |
+| Pad bumpers turn the nose | off, on | In an aircraft, for a real pad |
+| Button icons | auto, keys, Xbox, PlayStation | **At the next start** |
+| Reset keys and mouse | | Every key and control but the trackpad's back to its default |
+
+Direct aiming, the extra keys, sprint, jump, crouch and reload on foot, the vehicle camera and the mouse on the map work inside the title and need its build 1.0.2.1. `SILICA_PLAY_HOOKS=0` turns all but the last off: sprint, jump, crouch and reload are then a pad's A, X, left stick and B.
+
+### Keys page
+
+Every action has a row with its key. Enter on a row, then the new key or mouse button; Delete leaves the action without a key, Esc cancels. When another action that counts in the same place (on foot, driving, flying) has the same key, the panel says so. The keys are in `settings.ini` under `[keys]` by the names the page shows (`key_jump = Space`), and changes to that file are taken while the title runs. F8, F10 and F11 stay with the layer.
 
 ### DualSense page
 
@@ -121,6 +140,7 @@ Hardware rays use `SILICA_METAL_RT_OVERLAP=1` by default. Metal can run consecut
 | `SILICA_TRACKPAD_DOUBLE_BRAKE` | on | Double click and hold brakes; `SILICA_TRACKPAD_DOUBLE_MS` is the double-click window (350 ms) |
 | `SILICA_TRACKPAD_BEHAVIOR` | `generic` | `default`, `accelerator` or `click` for the trackpad's pressure steps |
 | `SILICA_KEYBOARD_DRIVING` | `1` | W / S as throttle and brake at the wheel |
+| `SILICA_PLAY_HOOKS` | on | `0`: no direct aiming, extra keys or vehicle camera hold, and sprint, jump, crouch and reload go through pad buttons |
 | `SILICA_MOUSE_PAD` | on | `0` turns mouse look off |
 | `SILICA_MOUSE_SENS`, `SILICA_MOUSE_DEADZONE` | | Mouse look speed and dead zone |
 | `SILICA_STEER_RAMP` | on | A / D steering ramps to full lock in about 110 ms; `0` is instant |
@@ -144,7 +164,7 @@ connected it is the only pad; Wine's copy of it is left out.
 | `SILICA_DUALSENSE_SPEED_LIMITER` | `0` | With the notch: the adaptive speed limiter and its F10 row |
 | `SILICA_DUALSENSE_GRIP`, `_TRIGGER`, `_ADAPTIVE`, `_RESISTANCE`, `_BOOST`, `_LIGHT_MODE`, `_TOUCHPAD` | | Start values of the F10 rows above |
 | `SILICA_DUALSENSE_TRACE` | `0` | `1` logs every title effect sent to the pad |
-| `SILICA_PROMPTS` | `auto` | `auto`: PlayStation symbols with the native DualSense asked for or a PlayStation pad on HID; without Wine the title's own if only other pads are connected at the start; `playstation` always; `xbox` the title's own |
+| `SILICA_PROMPTS` | `auto` | `auto`: PlayStation symbols with the native DualSense asked for or a PlayStation pad on HID; without Wine the title's own if only other pads are connected at the start; `playstation` always; `xbox` the title's own; `keys` the keys as bound. Unset, the menu's "Button icons" decides |
 
 Without the native path (`SILICA_DUALSENSE=0`, or not on Metal) a PlayStation pad is read from Wine's HID
 (`SILICA_DS_TRIGGERS`, `SILICA_DS_TRIGGER_STRENGTH`, `SILICA_DS_LIGHTBAR`); that needs the Wine prefix's raw HID

@@ -72,24 +72,32 @@ Pads come from XInput (host slots 0 to 3). While no pad is connected, the keyboa
 
 ### PC layout (`SILICA_KEYMAP=pc`, set by the launcher)
 
-Click the window to capture the mouse for the camera; F8 or Option+Esc gives the cursor back. The left and right buttons are the right and left triggers; on a Force Touch trackpad the click's pressure sets throttle and brake (`SILICA_TRACKPAD_PRESSURE`), and W / S are throttle and brake while driving (`SILICA_KEYBOARD_DRIVING`).
+Click the window to capture the mouse; F8 or Option+Esc gives the cursor back. On a Force Touch trackpad the click's pressure sets throttle and brake (`SILICA_TRACKPAD_PRESSURE`), and W / S are throttle and brake while driving (`SILICA_KEYBOARD_DRIVING`).
 
-| Key | Pad input |
-|---|---|
-| W / A / S / D | Left stick (Left Alt walks) |
-| I / J / K / L | Right stick (camera) |
-| Left Shift, Right Shift, Enter | A |
-| R, Backspace | B |
-| Space | X |
-| F | Y |
-| Tab | Left shoulder |
-| Q, E | Right shoulder |
-| Left Ctrl, C | Left stick click |
-| Z, middle button | Right stick click |
-| V | View |
-| Esc, P | Menu |
-| Arrow keys | D-pad |
-| Left button / right button | Right trigger / left trigger |
+Every key can be changed in the F10 menu, page Keys ([tuning.md](tuning.md)). At first:
+
+| Key | On foot | Driving | Flying |
+|---|---|---|---|
+| W / A / S / D | Walk | Throttle, steer, brake | Throttle, roll, brake |
+| Left Shift / Left Ctrl | Sprint / crouch | Lean forward / back | Nose down / up |
+| Left Option | Walk slowly | | |
+| Space | Jump | Handbrake | |
+| T | A pad's X | | |
+| C / B / X | Crouch / dive / other shoulder | X: a pad's X | X: a pad's X |
+| Q / E | Cover / interact | E: interact | Turn the nose |
+| G | Quick throw | | Landing gear |
+| N / H | | Horn / headlights | |
+| F, R, Tab, V, Z | Vehicle, reload, weapon wheel, map, look behind | the same | the same |
+| Left / right button | Fire / aim | Throttle and brake by pressure, or fire and aim with trackpad pressure off | Right / left trigger |
+| Side button 4 | Focus | the same | the same |
+| Mouse wheel | Draw the weapon or put it away | the same | the same |
+| I J K L | Camera | the same | the same |
+| Right Option, held | The mouse is the right stick | the same | the same |
+| U / O, held | Left / right trigger part way; 7 8 and 9 0 change it | the same | the same |
+| F5 | | The keys on foot, and back | the same |
+| Arrow keys, Esc or P, Enter, Backspace | D-pad, pause, A, B | the same | the same |
+
+The mouse turns the camera through the title's own look input; sprint, jump, crouch and reload on foot and the extra keys set its own actions, whatever control scheme is picked in the title (`crates/silica-hle/src/play_hooks.rs`, build 1.0.2.1); everything else goes through the stand-in pad (`gameinput_mapper.rs`).
 
 ### Legacy layout (`SILICA_KEYMAP=legacy`, or no `SILICA_KEYMAP`)
 

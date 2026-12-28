@@ -15,8 +15,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
+pub use silica_core::pad::PadControl;
 use silica_core::pad::{
-    PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
+    VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
     fallback_key,
 };
 use silica_formats::gfx::{

@@ -79,6 +79,13 @@ fn ptr_ok_u16(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 1) == 0
 }
 
+/// Whether a menu or the map has the screen (`false` when the build is not known).
+pub fn in_menu() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: `.data` globals of the 1.0.2.1 image.
+    base != 0 && [UI_FRONTEND_ACTIVE, USER_PAUSE, MENU_PAUSE, SYS_PAUSE].iter().any(|at| unsafe { *((base + at) as *const u8) } != 0)
+}
+
 fn in_play(base: usize) -> bool {
     // SAFETY: `.data` globals of the 1.0.2.1 image.
     unsafe {

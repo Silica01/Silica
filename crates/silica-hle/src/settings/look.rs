@@ -49,6 +49,8 @@ pub(super) struct View {
     pub(super) at: usize,
     pub(super) count: usize,
     pub(super) detail: Option<Detail>,
+    /// The next key pressed becomes the action's.
+    pub(super) capture: bool,
 }
 
 // The launcher's colours (GameLauncher.swift, `Theme`).
@@ -94,7 +96,7 @@ pub(super) fn draw(view: &View) -> Canvas {
     if let Some(d) = &view.detail {
         detail(&mut c, d);
     }
-    footer(&mut c, view.detail.as_ref().is_some_and(|d| d.edit.is_some()));
+    footer(&mut c, view.detail.as_ref().is_some_and(|d| d.edit.is_some()), view.capture);
     c.unclip();
     c
 }
@@ -202,9 +204,11 @@ fn detail(c: &mut Canvas, d: &Detail) {
     c.wrapped((x, 604.0), SIDE_WIDTH, ink(13.0, Face::Regular, if d.warning { SUN } else { LILAC }), 17.0, 2, &d.note);
 }
 
-fn footer(c: &mut Canvas, editing: bool) {
+fn footer(c: &mut Canvas, editing: bool, capture: bool) {
     c.rect((0.0, 644.0, WIDTH, HEIGHT - 644.0), 0.0, DEEP);
-    let hints: &[(&[&str], &str)] = if editing {
+    let hints: &[(&[&str], &str)] = if capture {
+        &[(&["Any key"], "Set"), (&["Del"], "No key"), (&["Esc", "B"], "Cancel")]
+    } else if editing {
         &[(&["\u{2191}", "\u{2193}"], "Choose"), (&["\u{21A9}", "A"], "Set"), (&["Esc", "B"], "Cancel")]
     } else {
         &[

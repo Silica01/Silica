@@ -30,6 +30,18 @@ mod mac;
 #[path = "gameinput_controls.rs"]
 pub(crate) mod controls;
 pub use mac::set_native_keys;
+// The bound keys and the mouse, by where the player is.
+#[cfg(any(windows, test))]
+#[path = "gameinput_mapper.rs"]
+mod mapper;
+#[cfg(windows)]
+pub use mapper::{map_motion, prompt_keys};
+
+/// The menu's "Button icons" as `SILICA_PROMPTS` would have it.
+#[cfg(windows)]
+pub fn icons_asked() -> &'static str {
+    ["auto", "keys", "xbox", "playstation"].get(controls::value(silica_game::settings::Control::Icons) as usize).copied().unwrap_or("auto")
+}
 // macOS port: `SILICA_KEYS=menu:<key>`, presses at the start screens by state.
 #[cfg(any(windows, test))]
 #[path = "gameinput_menu.rs"]
@@ -235,7 +247,8 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         }
     }
     let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
-    if menu::input(held, anything) {
+    let codes: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    if menu::input(held, &codes, anything) {
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new(), true)
     } else {
         (pads, keys, false)
@@ -301,43 +314,16 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'H', RIGHT_STICK),
 ];
 
-/// PC stand-in gamepad layout (`SILICA_KEYMAP=pc`, on in `tools/macos/play-main-mac.sh`):
-/// WASD move / steer (Left Alt walks), Left Shift / Enter = A
-/// (sprint / confirm), Space = X (jump / handbrake), F = Y (enter vehicle), R / Backspace = B (reload / cancel), Tab =
-/// LB (weapon wheel), Q / E = RB (cover / interact), Left Ctrl / C = L3 (crouch / horn), Z / middle button = R3 (look
-/// behind), V = View (camera), Esc / P = Menu (pause), arrows = D-pad, left button = RT, right button = LT; I/J/K/L
-/// still swing the camera. Scripted keys (`SILICA_KEYS`) keep the table above, so run scripts mean what they did.
-const PC_BUTTONS: [(u8, u32); 20] = [
-    (0x1B, MENU),           // Esc -> Pause
-    (b'P', MENU),           // P -> Pause
-    (b'V', VIEW),           // V -> Camera view
-    (0xA0, A),              // Left Shift -> Sprint / Confirm
-    (0xA1, A),              // Right Shift -> Sprint / Confirm
-    (0x0D, A),              // Enter -> Confirm
-    (b'R', B),              // R -> Reload / Cancel
-    (0x08, B),              // Backspace -> Cancel
-    (0x20, X),              // Space -> Jump / Handbrake
-    (b'F', Y),              // F -> Enter / Exit vehicle
-    (0x09, LEFT_SHOULDER),  // Tab -> Weapon wheel / LB
-    (b'Q', RIGHT_SHOULDER), // Q -> Cover / RB
-    (b'E', RIGHT_SHOULDER), // E -> Interact / RB
-    (0xA2, LEFT_STICK),     // Left Ctrl -> Crouch / Horn (L3)
-    (b'C', LEFT_STICK),     // C -> Crouch (L3)
-    (b'Z', RIGHT_STICK),    // Z -> Look behind (R3)
-    (0x26, UP),             // Arrows -> D-Pad
-    (0x28, DOWN),
-    (0x25, LEFT),
-    (0x27, RIGHT),
-];
-
-fn pc_keymap_enabled() -> bool {
+/// The bound keys and the mouse (`mapper`; `SILICA_KEYMAP=pc`, on in `tools/macos/play-main-mac.sh`). Scripted keys
+/// (`SILICA_KEYS`) keep the table above, so run scripts mean what they did.
+pub fn pc_keymap_enabled() -> bool {
     static PC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *PC.get_or_init(|| {
         let pc = std::env::var("SILICA_KEYMAP")
             .ok()
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("pc"));
         if pc {
-            tracing::info!("keyboard: PC layout (SILICA_KEYMAP=pc): WASD, Shift sprint, Space jump, F vehicle, mouse look");
+            tracing::info!("keyboard: the bound keys and the mouse (SILICA_KEYMAP=pc; F10, Keys)");
         }
         pc
     })
@@ -501,52 +487,37 @@ trait Source: Send {
     fn mouse_pad(&mut self) -> PadState {
         PadState::default()
     }
+    /// The host's mouse for the bound keys, as [`Source::mouse_pad`] found it.
+    #[cfg(any(windows, test))]
+    fn mouse(&mut self) -> mapper::Mouse {
+        mapper::Mouse::default()
+    }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
-/// The stand-in pad from `keys`: the PC layout's table with `pc`, the old one without.
-fn fallback_with(keys: &[KeyState], pc: bool) -> PadState {
-    let on = |vk: u8| {
-        if keys.iter().any(|k| k.virtual_key == vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-    if pc {
-        let walk_scale = if on(0xA4) != 0.0 { 0.42 } else { 1.0 }; // Left Alt -> walk
-        PadState {
-            buttons: PC_BUTTONS
-                .iter()
-                .filter(|(vk, _)| on(*vk) != 0.0)
-                .fold(0, |all, (_, bit)| all | bit),
-            left_trigger: 0.0,
-            right_trigger: 0.0,
-            left_x: (on(b'D') - on(b'A')) * walk_scale,
-            left_y: (on(b'W') - on(b'S')) * walk_scale,
-            right_x: on(b'L') - on(b'J'),
-            right_y: on(b'I') - on(b'K'),
-        }
-    } else {
-        PadState {
-            buttons: FALLBACK_BUTTONS
-                .iter()
-                .filter(|(vk, _)| on(*vk) != 0.0)
-                .fold(0, |all, (_, bit)| all | bit),
-            left_trigger: on(b'Z'),
-            right_trigger: on(b'C'),
-            left_x: on(b'D') - on(b'A'),
-            left_y: on(b'W') - on(b'S'),
-            right_x: on(b'L') - on(b'J'),
-            right_y: on(b'I') - on(b'K'),
-        }
+/// The stand-in pad of the old table (scripted keys, `SILICA_KEYMAP` other than `pc`, the diagnostics build's merges,
+/// tests).
+fn fallback(keys: &[KeyState]) -> PadState {
+    let on = |vk: u8| f32::from(u8::from(keys.iter().any(|k| k.virtual_key == vk)));
+    PadState {
+        buttons: FALLBACK_BUTTONS
+            .iter()
+            .filter(|(vk, _)| on(*vk) != 0.0)
+            .fold(0, |all, (_, bit)| all | bit),
+        left_trigger: on(b'Z'),
+        right_trigger: on(b'C'),
+        left_x: on(b'D') - on(b'A'),
+        left_y: on(b'W') - on(b'S'),
+        right_x: on(b'L') - on(b'J'),
+        right_y: on(b'I') - on(b'K'),
     }
 }
 
-/// The stand-in pad of the old table (scripted keys, the diagnostics build's merges, tests).
-fn fallback(keys: &[KeyState]) -> PadState {
-    fallback_with(keys, false)
+/// The keys the title's keyboard has: none of the mouse's buttons.
+fn keyboard(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    keys.retain(|k| k.virtual_key >= 8);
+    keys
 }
 
 /// Combines `extra` (from mouse look or `SILICA_KEYS`) onto `base`.
@@ -777,6 +748,8 @@ struct State {
     /// Smoothed keyboard steering axis (`left_x`) and previous poll timestamp (`SILICA_STEER_RAMP`).
     steer_x: f32,
     last_steer_us: u64,
+    #[cfg(any(windows, test))]
+    mapper: mapper::Mapper,
 }
 
 pub struct Hub {
@@ -824,6 +797,8 @@ impl Hub {
                 mac: mac::Mac::default(),
                 steer_x: 0.0,
                 last_steer_us: 0,
+                #[cfg(any(windows, test))]
+                mapper: mapper::Mapper::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -868,13 +843,21 @@ impl Hub {
         let (pads, keys, script_keys, mouse, scripted) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            let keys = source.keys();
+            #[cfg_attr(not(any(windows, test)), expect(unused_mut, reason = "the mouse's buttons are added with a host"))]
+            let mut keys = source.keys();
             let script_keys = source.script_keys();
             let mouse = source.mouse_pad();
             #[cfg(any(test, feature = "diagnostics"))]
             let scripted = source.scripted_keys();
             #[cfg(not(any(test, feature = "diagnostics")))]
             let scripted: [KeyState; 0] = [];
+            // The mouse's buttons are keys to the menu and the bindings; the title's keyboard gets none of them.
+            #[cfg(any(windows, test))]
+            {
+                let now = source.mouse();
+                keys.extend(now.keys().map(|virtual_key| KeyState { virtual_key, ..KeyState::default() }));
+                self.state().mapper.mouse = now;
+            }
             (pads, keys, script_keys, mouse, scripted)
         };
         // The settings menu's share: while it takes the input
@@ -898,11 +881,24 @@ impl Hub {
                 keys.retain(|k| k.virtual_key != 0x7A);
             }
         }
+        #[cfg(any(windows, test))]
+        if taken {
+            self.state().mapper.mouse = mapper::Mouse::default();
+        } else if pc_keymap_enabled() {
+            // The settings file, changed by hand while the title runs.
+            static LOOKED: AtomicU64 = AtomicU64::new(0);
+            if now().saturating_sub(LOOKED.load(Ordering::Relaxed)) > 1_000_000 {
+                LOOKED.store(now(), Ordering::Relaxed);
+                crate::settings::look_at_file();
+            }
+        }
         let scripted: &[KeyState] = if taken { &[] } else { &scripted };
         let mouse = if taken { PadState::default() } else { mouse };
         let events = self
             .state()
             .poll(&self.devices, self.one_pad, pads, keys, &script_keys, mouse, scripted);
+        #[cfg(any(windows, test))]
+        self.state().mapper.publish();
         self.deliver(events);
     }
 
@@ -967,6 +963,10 @@ impl State {
             self.seen_input[slot].then_some(pad)
         });
         self.mac.dead_zones(&mut pads);
+        #[cfg(any(windows, test))]
+        for pad in pads.iter_mut().flatten() {
+            self.mapper.bumper_yaw(pad, mapper::Place::now());
+        }
         if one_pad {
             return self.poll_one_pad(devices, pads, keys, script_keys, mouse, scripted, now, events);
         }
@@ -1000,7 +1000,7 @@ impl State {
             now,
             &mut events,
         );
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        self.update(devices, KEYBOARD, Some(Value::Keys(keyboard(keys))), now, &mut events);
         events
     }
 
@@ -1035,36 +1035,27 @@ impl State {
             .mac
             .latch(FALLBACK, Some(mac::one_pad(base, &pads)), now);
         self.update(devices, FALLBACK, pad.map(Value::Pad), now, &mut events);
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        self.update(devices, KEYBOARD, Some(Value::Keys(keyboard(keys))), now, &mut events);
         events
     }
 
-    /// The keyboard's stand-in pad: the PC layout (`SILICA_KEYMAP=pc`) for the host's keys, with its steering
-    /// ramp, and the old table for the scripted keys among them (`script_keys`), so run scripts mean what they did.
+    /// The keyboard's stand-in pad: the bound keys (`SILICA_KEYMAP=pc`) for the host's keys, with the steering ramp, and
+    /// the old table for the scripted keys among them (`script_keys`), so run scripts mean what they did.
     fn keyboard_pad(&mut self, keys: &[KeyState], script_keys: &[u8], now: u64) -> PadState {
-        // W / S at the wheel (`controls::keyboard_driving`): the driver's seat of a car, bike or boat.
         #[cfg(any(windows, test))]
-        let wheel = controls::keyboard_driving() && crate::vehicle_seat::seat() == crate::vehicle_seat::Seat::Driver;
-        #[cfg(not(any(windows, test)))]
-        let wheel = false;
-        self.keyboard_pad_as(keys, script_keys, now, pc_keymap_enabled(), wheel)
+        if pc_keymap_enabled() {
+            return self.bound_pad(keys, script_keys, now, mapper::Place::now());
+        }
+        let _ = (script_keys, now);
+        fallback(keys)
     }
 
-    fn keyboard_pad_as(&mut self, keys: &[KeyState], script_keys: &[u8], now: u64, pc: bool, wheel: bool) -> PadState {
+    #[cfg(any(windows, test))]
+    fn bound_pad(&mut self, keys: &[KeyState], script_keys: &[u8], now: u64, place: mapper::Place) -> PadState {
         let (scripted, host): (Vec<KeyState>, Vec<KeyState>) =
             keys.iter().partition(|k| script_keys.contains(&k.virtual_key));
-        let mut kb = fallback_with(&host, pc);
-        if wheel {
-            // Move up / down are gas / brake (full presses, the mouse's
-            // pressure triggers still add), Shift / Ctrl lean (the left stick up / down).
-            let held = |vk: u8| f32::from(u8::from(host.iter().any(|k| k.virtual_key == vk)));
-            kb.right_trigger = kb.right_trigger.max(held(b'W'));
-            kb.left_trigger = kb.left_trigger.max(held(b'S'));
-            kb.left_y = held(0xA0).max(held(0xA1)) - held(0xA2);
-        }
-        if !pc {
-            return if scripted.is_empty() { kb } else { merge_pad(kb, fallback(&scripted)) };
-        }
+        let held: Vec<u8> = host.iter().map(|k| k.virtual_key).collect();
+        let mut kb = self.mapper.pad(&held, now, place);
         if steer_ramp_enabled() {
             let dt_s = if self.last_steer_us != 0 {
                 (now.saturating_sub(self.last_steer_us) as f32 * 1e-6).clamp(0.001, 0.1)
@@ -2156,6 +2147,8 @@ mod host {
         last_poll: Option<Instant>,
         pressure: Pressure,
         was_captured: bool,
+        /// The mouse for the bound keys (`mapper`), of the last poll.
+        now: super::mapper::Mouse,
     }
 
     impl MousePad {
@@ -2241,6 +2234,7 @@ mod host {
             }
             // Prefer native macOS AppKit relative mouse deltas + click-to-capture
             // + scroll wheel via the Metal bridge when active.
+            self.now = super::mapper::Mouse::default();
             if let Some(m) = silica_gpu::metal_poll_mouse() {
                 if m.captured != self.was_captured {
                     self.was_captured = m.captured;
@@ -2251,6 +2245,21 @@ mod host {
                     self.last_wheel = 0;
                     self.reset_velocity();
                     let _ = self.pressure.triggers(&silica_gpu::MetalMouse::default());
+                    return PadState::default();
+                }
+                if pc_keymap_enabled() {
+                    let (left, right) = self.pressure.triggers(&m);
+                    self.now = super::mapper::Mouse {
+                        dx: m.dx,
+                        dy: m.dy,
+                        scroll: m.scroll_y,
+                        left,
+                        right,
+                        buttons: m.buttons,
+                        captured: true,
+                        speed: Self::sensitivity(),
+                        deadzone: Self::deadzone(),
+                    };
                     return PadState::default();
                 }
                 let (right_x, right_y) = self.step_velocity(m.dx, m.dy);
@@ -2569,6 +2578,10 @@ mod host {
 
         fn mouse_pad(&mut self) -> PadState {
             self.mouse.poll()
+        }
+
+        fn mouse(&mut self) -> super::mapper::Mouse {
+            self.mouse.now
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -3507,12 +3520,9 @@ mod tests {
 
     #[test]
     fn pc_keymap_mouse_deadzone_and_steer_ramp() {
-        // PC keymap: LShift=A (sprint), Space=X (jump/handbrake), F=Y (vehicle),
-        // R=B (reload), Tab=LB (wheel), Q=RB (cover), LCtrl=L3 (crouch), Esc=Menu, LAlt=walk.
-        let pc = fallback_with(
-            &[key(b'W'), key(0xA4), key(0xA0), key(0x20), key(b'F'), key(b'R'), key(0x09), key(b'Q'), key(0xA2), key(0x1B)],
-            true,
-        );
+        // The first keys: LShift=A (sprint), Space=X (jump), F=Y (vehicle), R=B (reload), Tab=LB (wheel), Q=RB (cover),
+        // LCtrl=L3 (crouch), Esc=Menu, LAlt=walk.
+        let pc = mapper::Mapper::default().pad(&[b'W', 0xA4, 0xA0, 0x20, b'F', b'R', 0x09, b'Q', 0xA2, 0x1B], 1, Default::default());
         assert_eq!(pc.buttons, A | X | Y | B | LEFT_SHOULDER | RIGHT_SHOULDER | LEFT_STICK | MENU);
         assert!((pc.left_y - 0.42).abs() < 1e-5, "LAlt scales movement to walk speed");
 
@@ -3547,22 +3557,24 @@ mod tests {
     fn pc_keymap_leaves_scripted_keys_on_the_old_table() {
         let (hub, _host) = fake();
         let mut state = hub.state();
+        let foot = mapper::Place::default();
+        let at_wheel = mapper::Place { seat: crate::vehicle_seat::Seat::Driver, pedals: true, menu: false };
         // Tab and C held by the host: LB and crouch (L3) in the PC layout; scripted Tab is View, scripted C the
         // right trigger, as run scripts have them.
-        let host_only = state.keyboard_pad_as(&[key(0x09), key(b'C')], &[], 1, true, false);
+        let host_only = state.bound_pad(&[key(0x09), key(b'C')], &[], 1, foot);
         assert_eq!(host_only.buttons, LEFT_SHOULDER | LEFT_STICK);
         assert_eq!(host_only.right_trigger, 0.0);
-        let scripted = state.keyboard_pad_as(&[key(0x09), key(b'C')], &[0x09, b'C'], 2, true, false);
+        let scripted = state.bound_pad(&[key(0x09), key(b'C')], &[0x09, b'C'], 2, foot);
         assert_eq!(scripted.buttons, VIEW);
         assert_eq!(scripted.right_trigger, 1.0);
         // Without the PC layout every key is on the old table.
-        assert_eq!(state.keyboard_pad_as(&[key(0x09)], &[], 3, false, false).buttons, VIEW);
+        assert_eq!(state.keyboard_pad(&[key(0x09)], &[], 3).buttons, VIEW);
         // At the wheel W and S are the triggers, not the stick; a scripted W stays the stick.
-        let wheel = state.keyboard_pad_as(&[key(b'W'), key(0xA0)], &[], 4, true, true);
+        let wheel = state.bound_pad(&[key(b'W'), key(0xA0)], &[], 4, at_wheel);
         assert_eq!((wheel.right_trigger, wheel.left_trigger, wheel.left_y), (1.0, 0.0, 1.0));
-        let wheel = state.keyboard_pad_as(&[key(b'S')], &[], 5, true, true);
+        let wheel = state.bound_pad(&[key(b'S')], &[], 5, at_wheel);
         assert_eq!((wheel.right_trigger, wheel.left_trigger, wheel.left_y), (0.0, 1.0, 0.0));
-        let scripted_w = state.keyboard_pad_as(&[key(b'W')], &[b'W'], 6, true, true);
+        let scripted_w = state.bound_pad(&[key(b'W')], &[b'W'], 6, at_wheel);
         assert_eq!((scripted_w.right_trigger, scripted_w.left_y), (0.0, 1.0));
     }
 

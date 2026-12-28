@@ -1,4 +1,4 @@
-//! Capacitive map gestures, delivered only from the live map camera
+//! The mouse and the DualSense's touchpad on the map, delivered only from the live map camera
 //! lookup. Series layout and camera helpers adapted from
 //! earlier GPL-3.0-or-later projects (see NOTICE).
 //! No cursor injection, simulated sticks or global zoom buttons.
@@ -18,6 +18,8 @@ struct Map {
     pan: Pan,
     zoom: Zoom,
     notify: Notify,
+    /// The DualSense's touchpad moves it too.
+    gestures: bool,
 }
 
 fn movement([dx, dy, zoom]: [f32; 3]) -> Option<(Point, f32)> {
@@ -104,7 +106,10 @@ unsafe extern "system" fn camera(holder: usize) -> usize {
     unsafe {
         let cam = (map.camera)(holder);
         if let Some(vp) = map.viewport(cam) {
-            map.apply(cam, vp, silica_gpu::dualsense::map_motion());
+            map.apply(cam, vp, silica_hle::modules::gameinput::map_motion());
+            if map.gestures {
+                map.apply(cam, vp, silica_gpu::dualsense::map_motion());
+            }
         }
         cam
     }
@@ -113,7 +118,7 @@ unsafe extern "system" fn camera(holder: usize) -> usize {
 /// # Safety
 /// The title image, bound and not running.
 #[cfg(windows)]
-pub(super) unsafe fn install(image: &silica_loader::LoadedImage) -> anyhow::Result<()> {
+pub(super) unsafe fn install(image: &silica_loader::LoadedImage, gestures: bool) -> anyhow::Result<()> {
     const LOOKUP: u32 = 0x232_4020;
     const SITE: u32 = 0x232_2ec3;
     let checked = |rva, expected: &[u8]| -> anyhow::Result<usize> {
@@ -148,6 +153,7 @@ pub(super) unsafe fn install(image: &silica_loader::LoadedImage) -> anyhow::Resu
                 0x22c_9be0,
                 &[0x56, 0x48, 0x83, 0xec, 0x40, 0xc4, 0xe2, 0x79],
             )?),
+            gestures,
         };
         let site = image.code_address(SITE)?;
         image.code_address(SITE + 4)?;
@@ -155,7 +161,9 @@ pub(super) unsafe fn install(image: &silica_loader::LoadedImage) -> anyhow::Resu
         let [a, b, c, d] = (LOOKUP - SITE - 5).to_le_bytes();
         silica_loader::call_site(site, &[0xe8, a, b, c, d], camera as *const () as usize)?;
     }
-    silica_gpu::dualsense::Observer::Map.installed();
+    if gestures {
+        silica_gpu::dualsense::Observer::Map.installed();
+    }
     Ok(())
 }
 
@@ -199,6 +207,7 @@ mod tests {
             pan,
             zoom,
             notify,
+            gestures: false,
         };
         assert!(movement([0.; 3]).is_none());
         assert!(movement([0., f32::NAN, 0.]).is_none());

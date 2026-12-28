@@ -10,7 +10,7 @@
 
 use std::time::{Duration, Instant};
 
-use silica_game::settings::{Page, When};
+use silica_game::settings::{Page, Target, When};
 use silica_gpu::overlay;
 
 use super::look::{self, Detail, Line, VISIBLE, View};
@@ -42,6 +42,8 @@ pub(super) struct Menu {
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default).
     edit: Option<usize>,
+    /// The next key pressed becomes the option's (a row of the Keys page): armed once every key was let go.
+    capture: Option<bool>,
     /// What was held at the last poll.
     held: u32,
     /// The direction repeating and when it repeats next.
@@ -54,13 +56,14 @@ pub(super) struct Menu {
 
 // Every per-page array is sized by this list (the cursor and the first row shown): with the Controls page added the
 // two were left at 2, and paging to the third page panicked on the input thread, which stopped all input (9 Dec 2026).
-const PAGES: [Page; 4] = [Page::Picture, Page::Controls, Page::DualSense, Page::Untested];
+const PAGES: [Page; 5] = [Page::Picture, Page::Controls, Page::Keys, Page::DualSense, Page::Untested];
 
 /// A page's name on its tab.
 fn page_name(page: Page) -> &'static str {
     match page {
         Page::Picture => "Picture",
         Page::Controls => "Controls",
+        Page::Keys => "Keys",
         Page::DualSense => "DualSense",
         Page::Untested => "Untested",
     }
@@ -82,10 +85,16 @@ fn pick(index: usize) -> Pick {
     index.checked_sub(1)
 }
 
-/// The menu's share of a poll of the input: `held`, the actions held now,
-/// and whether anything at all is pressed. True if the title is to get no
-/// input from this poll.
-pub fn input(held: u32, anything: bool) -> bool {
+impl Menu {
+    pub(super) fn shown(&self) -> bool {
+        self.open
+    }
+}
+
+/// The menu's share of a poll of the input: `held`, the actions held now, the
+/// `keys` held (virtual keys, the mouse's buttons too) and whether anything at
+/// all is pressed. True if the title is to get no input from this poll.
+pub fn input(held: u32, keys: &[u8], anything: bool) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
@@ -96,6 +105,10 @@ pub fn input(held: u32, anything: bool) -> bool {
     }
     let pressed = held & !s.menu.held;
     s.menu.held = held;
+    if s.menu.open && s.menu.capture.is_some() {
+        capture(s, pressed, keys, anything);
+        return true;
+    }
     if pressed & TOGGLE != 0 {
         if s.menu.open {
             close(s);
@@ -136,8 +149,36 @@ pub fn input(held: u32, anything: bool) -> bool {
     true
 }
 
+/// A poll while a row of the Keys page waits for its key.
+fn capture(s: &mut State, pressed: u32, keys: &[u8], anything: bool) {
+    const DELETE: u8 = 0x2E;
+    const ESC: u8 = 0x1B;
+    if s.menu.capture == Some(false) {
+        // The key that chose the row is still down.
+        s.menu.capture = Some(!anything);
+        return;
+    }
+    let page = s.menu.page;
+    let Some(&o) = on_page(s, page).get(s.menu.cursor[page]) else { return };
+    let choices = s.opts[o].def.choices;
+    let key = |vk: u8| choices.iter().position(|c| c.value as u8 == vk);
+    if keys.contains(&ESC) || pressed & (TOGGLE | BACK) != 0 && keys.is_empty() {
+        s.menu.capture = None;
+    } else if keys.contains(&DELETE) {
+        s.menu.capture = None;
+        change(s, o, key(0));
+    } else if let Some(pick) = keys.iter().find_map(|&vk| key(vk)) {
+        s.menu.capture = None;
+        change(s, o, Some(pick));
+    } else {
+        return;
+    }
+    show(s);
+}
+
 fn close(s: &mut State) {
     s.menu.open = false;
+    s.menu.capture = None;
     s.menu.edit = None;
     s.menu.repeat = None;
     s.menu.note = None;
@@ -180,6 +221,7 @@ fn act_on(s: &mut State, act: u32) {
                     "Fixed by {var} in the environment: not changed here."
                 ))
             }
+            None if matches!(s.opts[o].def.target, Target::Key(_)) => s.menu.capture = Some(false),
             None => s.menu.edit = Some(index(s.opts[o].wanted)),
         }
     } else if act & BACK != 0 {
@@ -199,7 +241,18 @@ fn act_on(s: &mut State, act: u32) {
 
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
-fn change(s: &mut State, o: usize, to: Pick) {
+pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+    if s.opts[o].def.target == Target::ResetControls {
+        if to.is_some() {
+            for i in 0..s.opts.len() {
+                if matches!(s.opts[i].def.target, Target::Key(_)) || matches!(s.opts[i].def.target, Target::Control(c) if !c.trackpad()) {
+                    change(s, i, None);
+                }
+            }
+            s.menu.note = Some("Every key and every keyboard and mouse control is at its default.".to_owned());
+        }
+        return;
+    }
     let opt = &mut s.opts[o];
     if opt.wanted == to {
         return;
@@ -279,8 +332,16 @@ fn detail(s: &State, opt: &Opt) -> Detail {
     Detail {
         label: opt.def.label,
         about: opt.def.about,
-        values: (0..=opt.def.choices.len()).map(|i| shown(opt, pick(i))).collect(),
-        set: index(opt.wanted),
+        // A key is pressed, not picked from the list of all of them.
+        values: match opt.def.target {
+            Target::Key(_) if s.menu.capture.is_some() => vec!["Press the new key...".to_owned()],
+            Target::Key(_) => [None, opt.wanted].into_iter().take(1 + usize::from(opt.wanted.is_some())).map(|p| shown(opt, p)).collect(),
+            _ => (0..=opt.def.choices.len()).map(|i| shown(opt, pick(i))).collect(),
+        },
+        set: match opt.def.target {
+            Target::Key(_) => usize::from(opt.wanted.is_some() && s.menu.capture.is_none()),
+            _ => index(opt.wanted),
+        },
         edit: s.menu.edit,
         now,
         effect: match when {
@@ -315,6 +376,7 @@ fn view(s: &State) -> View {
         about: match PAGES[page] {
             Page::Picture => "What the picture looks like and costs",
             Page::Controls => "Keyboard, mouse and trackpad",
+            Page::Keys => "What each key and mouse button does",
             Page::DualSense => "Sony's pad, over Bluetooth or a cable",
             Page::Untested => "The game reads these; what they do here is not known",
         },
@@ -323,6 +385,7 @@ fn view(s: &State) -> View {
         at,
         count: list.len(),
         detail: list.get(at).map(|&o| detail(s, &s.opts[o])),
+        capture: s.menu.capture.is_some(),
     }
 }
 
@@ -340,6 +403,30 @@ mod page_tests {
         let menu = Menu::default();
         assert_eq!(menu.cursor.len(), PAGES.len());
         assert_eq!(menu.top.len(), PAGES.len());
+    }
+
+    #[test]
+    fn a_key_is_taken_once_the_choosing_key_is_let_go() {
+        let mut s = super::super::blank_state();
+        s.path = std::env::temp_dir().join(format!("silica-menu-test-{}.ini", std::process::id()));
+        s.menu.page = PAGES.iter().position(|p| *p == Page::Keys).unwrap();
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.capture, Some(false));
+        let o = on_page(&s, s.menu.page)[0];
+        capture(&mut s, 0, &[0x0D], true);
+        assert_eq!((s.menu.capture, s.opts[o].wanted), (Some(false), None));
+        capture(&mut s, 0, &[], false);
+        capture(&mut s, 0, &[b'T'], true);
+        assert_eq!(s.menu.capture, None);
+        assert_eq!(s.opts[o].text(s.opts[o].wanted), "T");
+        act_on(&mut s, CONFIRM);
+        capture(&mut s, 0, &[], false);
+        capture(&mut s, 0, &[0x2E], true);
+        assert_eq!(s.opts[o].text(s.opts[o].wanted), "None");
+        let reset = s.opts.iter().position(|o| o.def.target == Target::ResetControls).unwrap();
+        change(&mut s, reset, Some(0));
+        assert_eq!((s.opts[o].wanted, s.opts[reset].wanted), (None, None));
+        let _ = std::fs::remove_file(&s.path);
     }
 
     /// Every page with every option as a new file has them, and the last option's values while one is chosen. With

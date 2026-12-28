@@ -34,13 +34,19 @@ pub(crate) fn bvh_builder(image: &silica_loader::LoadedImage) -> Result<()> {
     Ok(())
 }
 
-/// The button prompt style `SILICA_PROMPTS` asks for (see `run`): `None`
-/// keeps the title's own Xbox prompts.
+/// The button prompt style `SILICA_PROMPTS`, or else the menu's "Button icons", asks for (see `run`): `None` keeps the
+/// title's own Xbox prompts. With `keys` the bound keys are handed to the pictures.
 pub(crate) fn prompt_style() -> Option<silica_game::prompts::Style> {
     use silica_game::prompts::Style;
-    let asked = std::env::var("SILICA_PROMPTS").unwrap_or_default();
+    let asked = std::env::var("SILICA_PROMPTS").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| {
+        silica_hle::modules::gameinput::icons_asked().to_owned()
+    });
     match asked.trim().to_ascii_lowercase().as_str() {
         "xbox" => None,
+        "keys" | "keyboard" | "pc" => {
+            silica_game::prompts::use_bound_keys(silica_hle::modules::gameinput::prompt_keys());
+            Some(Style::KeyCaps)
+        }
         "playstation" | "ps" | "dualsense" => Some(Style::PlayStation),
         _ => {
             // The native pad connects after the bridge is made, later than this: it is asked for, so it counts.

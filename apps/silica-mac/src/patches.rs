@@ -107,6 +107,10 @@ fn heap_reports(base: usize, size: usize) {
 /// output size, and the hooks run.rs places once those are known. Nothing of the title has run.
 pub fn with_title(base: usize, size: usize, hash: &str) {
     silica_hle::vehicle_seat::install(hash, base);
+    if silica_hle::modules::gameinput::pc_keymap_enabled() {
+        // SAFETY: the mapped title image, which stays mapped; no title thread runs yet.
+        unsafe { silica_hle::play_hooks::install(hash, base) };
+    }
     // SAFETY: the mapped title image, which stays mapped; no title thread runs yet.
     unsafe { crate::handle_table::install(base) };
     crate::hooks::fence_wait(hash, base);
@@ -143,11 +147,12 @@ pub fn with_title(base: usize, size: usize, hash: &str) {
 pub fn bound(image: &LoadedImage, hash: &str) -> anyhow::Result<()> {
     // SAFETY: bound, before any title thread starts; each checks the code it replaces.
     unsafe { crate::vehicle_notch::install(image) };
-    if switch("SILICA_DUALSENSE_MAP").as_deref() == Some("1") && silica_hle::modules::gameinput::native_dualsense_requested() {
+    let gestures = switch("SILICA_DUALSENSE_MAP").as_deref() == Some("1") && silica_hle::modules::gameinput::native_dualsense_requested();
+    if gestures || silica_hle::modules::gameinput::pc_keymap_enabled() {
         // SAFETY: as above.
-        match unsafe { crate::pad_map::install(image) } {
-            Ok(()) => println!("DualSense      map gestures installed"),
-            Err(e) => println!("DualSense      map gestures unavailable ({e})"),
+        match unsafe { crate::pad_map::install(image, gestures) } {
+            Ok(()) => println!("map            the mouse{} moves it", if gestures { " and the DualSense's touchpad" } else { "" }),
+            Err(e) => println!("map            neither the mouse nor a touchpad moves it ({e})"),
         }
     }
     if silica_hle::bvh::wanted() {
@@ -162,8 +167,8 @@ pub fn bound(image: &LoadedImage, hash: &str) -> anyhow::Result<()> {
     {
         // SAFETY: as above.
         match unsafe { silica_game::prompts::hook::install(image, build.key_prompts, style) } {
-            Ok(()) => println!("prompts        PlayStation symbols: hook placed"),
-            Err(refused) => println!("prompts        PlayStation symbols: {refused}"),
+            Ok(()) => println!("prompts        {style:?}: hook placed"),
+            Err(refused) => println!("prompts        {style:?}: {refused}"),
         }
     }
     silica_hle::modules::gameinput::install_dualsense_triggers();

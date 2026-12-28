@@ -32,7 +32,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use silica_game::hooks::SettingsManager;
-use silica_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use silica_game::settings::{BLOCK_SIZE, Control, Kind, Setting, Target, When, all, size, size_of};
 
 pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
 
@@ -231,6 +231,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::PresentFilter
         | Target::FrameCounter
         | Target::Control(_)
+        | Target::Key(_)
+        | Target::ResetControls
         | Target::DualSense(_) => None,
     };
     match value {
@@ -283,6 +285,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::PresentFilter => live::ask(Live::PresentFilter, number),
         Target::FrameCounter => live::ask(Live::FrameCounter, number),
         Target::Control(control) => crate::modules::gameinput::controls::set(control, value),
+        Target::Key(action) => crate::modules::gameinput::controls::set_key(action, value.map(|v| v as u8)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::DualSense(n) => {
@@ -290,7 +293,7 @@ fn ours(target: Target, value: Option<f64>) {
                 silica_gpu::dualsense::ask(control, number);
             }
         }
-        Target::Field { .. } | Target::OutputSize { .. } => {}
+        Target::Field { .. } | Target::OutputSize { .. } | Target::ResetControls => {}
     }
 }
 
@@ -319,10 +322,11 @@ fn ours_status(target: Target) -> String {
             None => String::new(),
         },
         Target::Control(control) => crate::modules::gameinput::controls::status(control),
+        Target::Key(action) => crate::modules::gameinput::controls::key_status(action),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::DualSense(n) => dualsense_status(n),
-        Target::FrameCounter | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::FrameCounter | Target::Field { .. } | Target::OutputSize { .. } | Target::ResetControls => String::new(),
     }
 }
 
@@ -384,8 +388,7 @@ pub fn load(path: PathBuf, drawn: bool) {
         }
     };
     let file = file::File::parse(&text);
-    let mut opts: Vec<Opt> = SETTINGS
-        .iter()
+    let mut opts: Vec<Opt> = all()
         .map(|def| Opt {
             def,
             wanted: None,
@@ -489,6 +492,59 @@ pub fn load(path: PathBuf, drawn: bool) {
         applied: false,
     });
     sweep::start();
+}
+
+/// One step along the choices of the control `control` (the mouse look's speed on its keys), kept in the file.
+pub fn step(control: Control, up: bool) {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    let Some(o) = s.opts.iter().position(|o| o.def.target == Target::Control(control)) else { return };
+    let choices = s.opts[o].def.choices;
+    let now = match s.opts[o].wanted {
+        Some(i) => choices[i].value,
+        None => crate::modules::gameinput::controls::value(control),
+    };
+    let next = if up {
+        choices.iter().position(|c| c.value > now + 1e-4)
+    } else {
+        choices.iter().rposition(|c| c.value < now - 1e-4)
+    };
+    if next.is_some() {
+        menu::change(s, o, next);
+    }
+}
+
+/// Takes the keys and controls from the settings file again when it was changed outside the menu. Asked by input
+/// about once a second.
+pub fn look_at_file() {
+    static SEEN: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    let Ok(at) = std::fs::metadata(&s.path).and_then(|m| m.modified()) else { return };
+    let before = SEEN.lock().unwrap_or_else(|e| e.into_inner()).replace(at);
+    if before.is_none_or(|b| b == at) || s.menu.shown() {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(&s.path) else { return };
+    let file = file::File::parse(&text);
+    if file.text() == s.file.text() {
+        return;
+    }
+    let mut changed = 0;
+    for o in s.opts.iter_mut().filter(|o| matches!(o.def.target, Target::Control(_) | Target::Key(_)) && o.def.when == When::Now) {
+        let pick = file.entries().filter(|e| e.key == o.def.key).last().map_or(Some(None), |e| parse(o.def, e.value));
+        let Some(pick) = pick else {
+            tracing::warn!("settings: {}: a value the option does not have, left as it was", o.def.key);
+            continue;
+        };
+        if o.wanted != pick {
+            (o.wanted, o.running) = (pick, pick);
+            ours(o.def.target, pick.map(|i| o.def.choices[i].value));
+            changed += 1;
+        }
+    }
+    s.file = file;
+    println!("settings       {} changed outside the menu: {changed} keys and controls taken", s.path.display());
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
@@ -624,6 +680,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::PresentFilter
             | Target::FrameCounter
             | Target::Control(_)
+            | Target::Key(_)
+            | Target::ResetControls
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::DualSense(_) => None,
@@ -653,6 +711,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::PresentFilter
             | Target::FrameCounter
             | Target::Control(_)
+            | Target::Key(_)
+            | Target::ResetControls
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::DualSense(_) => {}
@@ -826,7 +886,7 @@ fn blank_state() -> State {
     State {
         path: PathBuf::new(),
         file: file::File::parse(""),
-        opts: SETTINGS.iter().map(blank).collect(),
+        opts: all().map(blank).collect(),
         menu: menu::Menu::default(),
         drawn: true,
         manager: None,

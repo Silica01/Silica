@@ -331,7 +331,7 @@ pub struct MetalMouse {
     pub dx: f64,
     pub dy: f64,
     pub scroll_y: f64,
-    /// Held or pressed since the last poll: bit 0 left, 1 right, 2 middle.
+    /// Held or pressed since the last poll: bit 0 left, 1 right, 2 middle, 3 and 4 the side buttons.
     pub buttons: u32,
     pub captured: bool,
     /// The click held: its Force Touch pressure 0..1 and stage, once it had a pressure event.

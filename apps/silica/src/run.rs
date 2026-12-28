@@ -412,6 +412,11 @@ pub fn run(
     silica_hle::runtime::set_title(silica_hle::runtime::Title { storage, ..title });
     // mac: where the player sits, for the trackpad's pressure throttle (SILICA_TRACKPAD_PRESSURE); build 1.0.2.1 only.
     silica_hle::vehicle_seat::install(hash.as_str(), image.base());
+    #[cfg(windows)]
+    if silica_hle::modules::gameinput::pc_keymap_enabled() {
+        // SAFETY: the mapped title image, which stays mapped; no title thread runs yet.
+        unsafe { silica_hle::play_hooks::install(hash.as_str(), image.base()) };
+    }
     // Handle-table guard and bounded lookup (`SILICA_HANDLE_FIX=1`, the original project 5695275): the build whose bytes
     // match only. SAFETY: the mapped title image; no title thread runs yet.
     #[cfg(windows)]
@@ -541,7 +546,7 @@ pub fn run(
         && silica_hle::modules::gameinput::native_dualsense_requested()
     {
         // SAFETY: installation phase as above; every routine's bytes are compared first.
-        match unsafe { pad_map::install(&image) } {
+        match unsafe { pad_map::install(&image, true) } {
             Ok(()) => println!("DualSense      map gestures installed"),
             Err(e) => println!("DualSense      map gestures unavailable ({e})"),
         }
@@ -569,14 +574,15 @@ pub fn run(
     //     DualSense asked for (SILICA_DUALSENSE=1 on Metal) or while a DualSense
     //     or DualShock 4 is connected over HID, else the title's own;
     //   SILICA_PROMPTS=playstation|ps|dualsense: always PlayStation symbols;
-    //   SILICA_PROMPTS=xbox: always the title's own.
+    //   SILICA_PROMPTS=keys: the keyboard's and mouse's keys as bound;
+    //   SILICA_PROMPTS=xbox: always the title's own. Unset: the menu's "Button icons".
     if let Some(build) = known
         && let Some(style) = crate::title_setup::prompt_style()
     {
         // SAFETY: no title thread runs yet.
         match unsafe { silica_game::prompts::hook::install(&image, build.key_prompts, style) } {
-            Ok(()) => println!("prompts        PlayStation symbols: hook placed"),
-            Err(refused) => println!("prompts        PlayStation symbols: {refused}"),
+            Ok(()) => println!("prompts        {style:?}: hook placed"),
+            Err(refused) => println!("prompts        {style:?}: {refused}"),
         }
     }
     // DualSense port (from larp-macos via mtl4): the title's PS5 effects

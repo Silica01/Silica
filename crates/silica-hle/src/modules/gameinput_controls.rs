@@ -10,15 +10,20 @@
 //! - `SILICA_MOUSE_SENS` (1): the mouse look's speed.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
+use silica_game::keys::{self, ACTIONS, Action};
 use silica_game::settings::Control;
 
 use super::PressureCurve;
 
 /// No value from the page: the environment's.
 const UNSET: u32 = u32::MAX;
-static PAGE: [AtomicU32; 6] = [const { AtomicU32::new(UNSET) }; 6];
+static PAGE: [AtomicU32; Control::COUNT] = [const { AtomicU32::new(UNSET) }; Control::COUNT];
+/// Each action's key from the page, or [`FIRST`].
+static KEYS: [AtomicU16; keys::COUNT] = [const { AtomicU16::new(FIRST) }; keys::COUNT];
+/// No key from the page: the action's first one.
+const FIRST: u16 = u16::MAX;
 
 fn slot(control: Control) -> &'static AtomicU32 {
     &PAGE[control as usize]
@@ -117,6 +122,54 @@ pub(crate) fn mouse_speed(env: f64) -> f64 {
     page(Control::MouseSpeed).map_or(env, |v| f64::from(v).clamp(0.1, 8.0))
 }
 
+/// The page's key for `action` (`None`: the one it has at first; 0: none).
+pub(crate) fn set_key(action: Action, vk: Option<u8>) {
+    KEYS[action as usize].store(vk.map_or(FIRST, u16::from), Ordering::Relaxed);
+}
+
+/// The key of `action`, 0 for none.
+pub(crate) fn key(action: Action) -> u8 {
+    match KEYS[action as usize].load(Ordering::Relaxed) {
+        FIRST => ACTIONS[action as usize].default,
+        vk => vk as u8,
+    }
+}
+
+/// The other actions on the same key where `action` counts.
+fn sharing(action: Action) -> Vec<Action> {
+    let vk = key(action);
+    let places = ACTIONS[action as usize].places;
+    ACTIONS.iter().filter(|d| vk != 0 && d.action != action && d.places & places != 0 && key(d.action) == vk).map(|d| d.action).collect()
+}
+
+/// The menu's line for a key: what else is on it.
+pub(crate) fn key_status(action: Action) -> String {
+    let label = |a: Action| keys::KEY_SETTINGS[a as usize].label;
+    match (key(action), sharing(action).as_slice()) {
+        (_, []) => String::new(),
+        (vk, others) => format!("{} is also {}.", keys::name(vk), others.iter().map(|&a| label(a)).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+/// How a control the launcher has no variable for stands: the page's value or its default.
+pub(crate) fn value(control: Control) -> f64 {
+    page(control).map_or(
+        match control {
+            Control::MouseDirect | Control::MenuMouse | Control::ExtraKeys | Control::Scroll | Control::WheelSpeed | Control::MouseSpeed => 1.0,
+            Control::WalkScale => 0.42,
+            Control::GasFall => 250.0,
+            Control::Centre => 2.0,
+            Control::Sprint => 4.0,
+            _ => 0.0,
+        },
+        f64::from,
+    )
+}
+
+pub(crate) fn on(control: Control) -> bool {
+    value(control) != 0.0
+}
+
 /// A line for the menu: how the control stands now.
 pub(crate) fn status(control: Control) -> String {
     match control {
@@ -135,6 +188,9 @@ pub(crate) fn status(control: Control) -> String {
             ms => format!("On: a second click within {ms} ms, held, brakes."),
         },
         Control::KeyboardDriving => if keyboard_driving() { "On." } else { "Off: W and S are the stick." }.to_owned(),
-        Control::MouseSpeed => String::new(),
+        Control::MouseDirect if !crate::play_hooks::look_ready() => "Not for this build of the title: the mouse is the right stick.".to_owned(),
+        Control::ExtraKeys if !crate::play_hooks::actions_ready() => "Not for this build of the title: these keys do nothing.".to_owned(),
+        Control::Centre if !crate::play_hooks::centre_ready() => "Not for this build of the title: as the title does.".to_owned(),
+        _ => String::new(),
     }
 }
