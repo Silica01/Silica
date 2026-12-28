@@ -177,7 +177,7 @@ Measured unattended (window behind other windows, see the caveat), warm cache, `
   (`metal/queue.rs` `present` -> `SubmitJob::Present` -> bridge `present` -> `[layer nextDrawable]`).
   While it waits for a drawable, the next frame's command batches queue behind it and do not reach
   the GPU, so the GPU runs dry. CPU and GPU take turns instead of overlapping.
-- Caveat: every run had the game window behind the Claude window. macOS hands drawables to an occluded
+- Caveat: every run had the game window behind another window. macOS hands drawables to an occluded
   window slowly; with display sync off this got extreme (2-6 fps). How long the drawable wait is with
   the window in front (as when playing) is not measured yet.
 
