@@ -831,6 +831,25 @@ struct LanguagePicker: View {
     }
 }
 
+/// Opens the invitation to Silica's Discord server in the browser or in Discord.
+struct DiscordButton: View {
+    private static let invitation = URL(string: "https://discord.gg/vgKuZRHGtu")!
+    @Local private var hover = false
+
+    var body: some View {
+        Button { NSWorkspace.shared.open(Self.invitation) } label: {
+            Label("Discord", systemImage: "bubble.left.and.bubble.right.fill").font(.system(size: 13, weight: .bold))
+                .foregroundStyle(hover ? Theme.ink : Theme.paper)
+                .padding(.horizontal, 12).frame(height: 32)
+                .background(hover ? Theme.paper : Theme.ink.opacity(0.55), in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .help(tr("Dem Silica-Server auf Discord beitreten", "Join the Silica server on Discord", "Rejoindre le serveur Silica sur Discord"))
+    }
+}
+
 /// Our own picture (drawn by Artwork.swift when build.sh makes the app) with the name on it; a plain gradient where the
 /// picture is missing, as in Xcode's previews.
 struct ArtView: View {
@@ -875,6 +894,7 @@ struct LauncherView: View {
                 .overlay(alignment: .topTrailing) {
                     HStack(spacing: 12) {
                         UpdateButton(updater: updater, blocked: runner.running || setup.running || fsr4.running)
+                        DiscordButton()
                         LanguagePicker(language: $settings.language)
                     }
                     .padding(.top, 36).padding(.trailing, 28)
