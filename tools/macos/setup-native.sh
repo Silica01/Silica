@@ -107,6 +107,8 @@ unset SILICA_NATIVE_ARCH
 tested=124d02333d0f2dc4c282f6791e7dd0561fd3bd3101ebbdd2863866ba86efe0c9
 [[ "$(shasum -a 256 "$NATIVE_LIB/external/CrossArchitecture.framework/Versions/A/CrossArchitecture" | cut -d ' ' -f 1)" == $tested ]] ||
   warn "Silica was tested with the CrossArchitecture.framework of Game Porting Toolkit 4.0 beta 4, and this is another one. If the game does not start, put that .dmg into Downloads, delete target/native-parts and run tools/macos/setup-native.sh again"
+[[ -f $parts/external/libdxcompiler.dylib || -s target/metal-arm64-fsr4/fsr4-root ]] ||
+  warn "Silica's own shaders, which are a little faster than the game's, are left out: their compiler is in the Game Porting Toolkit. Put its .dmg into Downloads and run tools/macos/setup-native.sh again to add them"
 
 # 4. The Metal bridge, the replacement shaders and Silica itself.
 say "building Silica"
