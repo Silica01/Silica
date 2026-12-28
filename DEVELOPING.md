@@ -14,7 +14,7 @@ How Silica is worked on. Mac details are in [docs/macos.md](docs/macos.md); the 
 
 ```bash
 ./setup.sh                    # first time: Wine, D3DMetal, Silica
-cargo test --workspace        # native tests
+cargo test -p xtask -p silica-core -p silica-pe -p silica-formats -p silica-pipeline -p silica-deflate -p silica-opus -p silica-os   # tests that need no Windows calls
 WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=b" tools/macos/test-wine.sh --workspace --no-fail-fast   # GPU tests under Wine
 sh tools/macos/metal-bridge.sh target/metal <x86_64-w64-mingw32 compiler>                       # the Metal bridge
 ```

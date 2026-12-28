@@ -11,7 +11,7 @@ Nothing from a game, and nothing from Apple's Game Porting Toolkit (D3DMetal, th
 Follow the [README](README.md) to set up your Mac, then check that both test runs pass before you change anything:
 
 ```bash
-cargo test --workspace
+cargo test -p xtask -p silica-core -p silica-pe -p silica-formats -p silica-pipeline -p silica-deflate -p silica-opus -p silica-os
 ```
 
 ```bash
