@@ -260,11 +260,17 @@ export SILICA_DSTORAGE_BATCH=${SILICA_DSTORAGE_BATCH:-1}
 export SILICA_HANDLE_FIX=${SILICA_HANDLE_FIX:-1}
 export SILICA_XINPUT_ASYNC=${SILICA_XINPUT_ASYNC:-1}
 export SILICA_SKIP_RESOLVE=${SILICA_SKIP_RESOLVE:-1}
-# 27 wave64 programs with each 32-lane half as its own wave, instead of the walk that runs every lane through all of
+# 21 wave64 programs with each 32-lane half as its own wave, instead of the walk that runs every lane through all of
 # the program around its reads across the halves: not exact where the halves would decide differently. 25 Dec, standing:
 # 3.4 -> 2.0 ms a frame. be6ce5d849d51127 and 922e1d0ee1e19a85 stay out (17 Dec: suspected tree-shadow flicker in
-# sunlight). Empty (SILICA_HALVES_LOCAL_FOR=) turns it off.
-export SILICA_HALVES_LOCAL_FOR=${SILICA_HALVES_LOCAL_FOR-0a5d4f9047b3dce4,0c028454b58543f0,11eeb27c2d15980d,136986812880cead,17af15c4015cb4b6,191ecaed66eea3b1,2809db6c31de483d,2cc4c197ee29e291,2cfa4a6ad9ef005a,2da4beb386509b77,2f03a2df10503cef,31d703207b51549a,51e19585b4753814,55679a0547649d0b,5c6224a6bc3a4066,65de113e23fa4fdd,7168dd781ca7efb9,71883e40620a567a,7b2c3c1db2298f44,804b342cb4b9d1e9,a53a7977fe762268,ab5455fc6abb804f,b7953a05b189dfc1,bad01f53f53248e5,c4183d3cbee28e8e,d3e5b737ea7cc150,fdd56d97a806bcca}
+# sunlight). 2f03a2df10503cef (CS_DepthProcessingHBO) is out since 29 Dec: one lane writes a 16x16 tile's depth range for
+# the whole wave, so with its halves apart a tile with only sky in its upper 8 rows lost its sun (dark blocks at roof edges).
+# Out for the same reason, found by reading the code (29 Dec): d3e5b737ea7cc150 (CS_ClusterLightsWorldSpace: each half
+# saw only its own half of the lights), 0c028454b58543f0 (CS_ShadowUnifiedClearRaster), 51e19585b4753814
+# (CS_MotionBlurDownSampleWithVBD), 2da4beb386509b77 (CS_AlphTransmissionPrefilterMip) and 5c6224a6bc3a4066
+# (CS_AlphaTransmissionDepthTileGenerationMip1).
+# Empty (SILICA_HALVES_LOCAL_FOR=) turns it off.
+export SILICA_HALVES_LOCAL_FOR=${SILICA_HALVES_LOCAL_FOR-0a5d4f9047b3dce4,11eeb27c2d15980d,136986812880cead,17af15c4015cb4b6,191ecaed66eea3b1,2809db6c31de483d,2cc4c197ee29e291,2cfa4a6ad9ef005a,31d703207b51549a,55679a0547649d0b,65de113e23fa4fdd,7168dd781ca7efb9,71883e40620a567a,7b2c3c1db2298f44,804b342cb4b9d1e9,a53a7977fe762268,ab5455fc6abb804f,b7953a05b189dfc1,bad01f53f53248e5,c4183d3cbee28e8e,fdd56d97a806bcca}
 # Four wave64 programs that share group memory get the waits a console wave does not need: the brightness grid (fd465200)
 # and three that find a tile's smallest and largest value. Without them a 32-lane half read what the other had not yet
 # written: 1 to 2 % of the grid's values were wrong, at random (26 Dec, test program). No GPU time. Empty turns it off.
