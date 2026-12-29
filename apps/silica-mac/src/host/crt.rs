@@ -1212,6 +1212,40 @@ pub unsafe extern "win64" fn vswscanf(_o: u64, buf: *const u16, n: usize, f: *co
 
 // ---- sorting and searching with Win64 comparators ----
 type Compare = unsafe extern "win64" fn(*const c_void, *const c_void) -> i32;
+/// The stable order of `n` elements, `after(a, b)` telling whether `a` belongs behind `b`. Not the
+/// standard library's sort: that one panics on a comparator without a total order, and the title has
+/// one (29 Dec, a crash in play). This merge ends with every element in place once whatever it is told.
+fn merge_order(n: usize, after: impl Fn(usize, usize) -> bool) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut merged: Vec<usize> = Vec::with_capacity(n);
+    let mut run = 1;
+    while run < n {
+        merged.clear();
+        for pair in order.chunks(run * 2) {
+            let (left, right) = pair.split_at(run.min(pair.len()));
+            // In order already, or no right half.
+            if right.is_empty() || !after(left[run - 1], right[0]) {
+                merged.extend_from_slice(pair);
+                continue;
+            }
+            let (mut l, mut r) = (0, 0);
+            while l < left.len() && r < right.len() {
+                if after(left[l], right[r]) {
+                    merged.push(right[r]);
+                    r += 1;
+                } else {
+                    merged.push(left[l]);
+                    l += 1;
+                }
+            }
+            merged.extend_from_slice(&left[l..]);
+            merged.extend_from_slice(&right[r..]);
+        }
+        std::mem::swap(&mut order, &mut merged);
+        run *= 2;
+    }
+    order
+}
 pub unsafe extern "win64" fn qsort(base: *mut u8, n: usize, size: usize, cmp: Compare) {
     if n < 2 || size == 0 {
         return;
@@ -1219,8 +1253,7 @@ pub unsafe extern "win64" fn qsort(base: *mut u8, n: usize, size: usize, cmp: Co
     // SAFETY: the caller's array of `n` elements of `size` bytes, sorted through a copy.
     unsafe {
         let copy = std::slice::from_raw_parts(base, n * size).to_vec();
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&a, &b| cmp(copy.as_ptr().add(a * size).cast(), copy.as_ptr().add(b * size).cast()).cmp(&0));
+        let order = merge_order(n, |a, b| cmp(copy.as_ptr().add(a * size).cast(), copy.as_ptr().add(b * size).cast()) > 0);
         for (i, &o) in order.iter().enumerate() {
             std::ptr::copy_nonoverlapping(copy.as_ptr().add(o * size), base.add(i * size), size);
         }
@@ -1451,6 +1484,70 @@ mod tests {
             assert_eq!(*argv.add(1), 0);
             let wargv = *p_wargv() as *const usize;
             assert_eq!(*(*wargv as *const u16), u16::from(b'g'));
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    #[repr(C)]
+    struct Item {
+        key: u32,
+        place: u32,
+    }
+    /// Pseudo-random keys below `keys`, each with its place in the array.
+    fn items(n: u32, keys: u32) -> Vec<Item> {
+        let mut x = 0x9e37_79b9u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        (0..n).map(|place| Item { key: next() % keys, place }).collect()
+    }
+    fn sort(v: &mut [Item], cmp: Compare) {
+        // SAFETY: the array, its length and its element's size; the comparators read two items.
+        unsafe { qsort(v.as_mut_ptr().cast(), v.len(), size_of::<Item>(), cmp) }
+    }
+
+    #[test]
+    fn qsort_sorts_and_keeps_equal_ones_in_order() {
+        unsafe extern "win64" fn by_key(a: *const c_void, b: *const c_void) -> i32 {
+            // SAFETY: two items of the test's array.
+            let (a, b) = unsafe { (*a.cast::<Item>(), *b.cast::<Item>()) };
+            a.key as i32 - b.key as i32
+        }
+        for n in (0..70).chain([1000, 4097]) {
+            for keys in [1, 7, 1 << 20] {
+                let mut v = items(n, keys);
+                let mut want = v.clone();
+                want.sort_by_key(|i| i.key);
+                sort(&mut v, by_key);
+                assert_eq!(v, want, "{n} items, {keys} keys");
+            }
+        }
+    }
+
+    /// Comparators without a total order, as the title has one: no panic, and no element lost.
+    #[test]
+    fn qsort_bears_a_comparator_without_an_order() {
+        unsafe extern "win64" fn in_a_ring(a: *const c_void, b: *const c_void) -> i32 {
+            // SAFETY: as above.
+            let (a, b) = unsafe { (*a.cast::<Item>(), *b.cast::<Item>()) };
+            if (a.key + 1) % 3 == b.key { -1 } else { 1 }
+        }
+        unsafe extern "win64" fn never_equal(a: *const c_void, b: *const c_void) -> i32 {
+            // SAFETY: as above.
+            let (a, b) = unsafe { (*a.cast::<Item>(), *b.cast::<Item>()) };
+            if a.key < b.key { -1 } else { 1 }
+        }
+        for cmp in [in_a_ring as Compare, never_equal] {
+            for n in (0..70).chain([1000, 4097]) {
+                let mut v = items(n, 3);
+                let want = v.clone();
+                sort(&mut v, cmp);
+                v.sort_by_key(|i| i.place);
+                assert_eq!(v, want, "{n} items");
+            }
         }
     }
 }
