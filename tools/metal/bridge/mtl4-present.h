@@ -43,6 +43,8 @@ static __strong id p4_at_c, p4_at_v, p4_at_f;
 static id<MTLTexture> p4_depth, p4_motion; // the pair the title does not write at the moment
 static id<MTLTexture> p4_sun; // SILICA_SUN_MASK: the same of its mask
 static u64 p4_sw, p4_sh, p4_sfmt, p4_susage;
+static id<MTLTexture> p4_wire; // SILICA_WIRE_OVERLAY: the same of its wires
+static u64 p4_ww, p4_wh, p4_wfmt, p4_wusage;
 static u64 p4_dw, p4_dh, p4_dfmt, p4_dusage, p4_mw, p4_mh, p4_mfmt, p4_musage;
 
 static int mtl4_present_on(void)
@@ -551,10 +553,10 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
         // SILICA_METALFX_FG_OWN: our own programs make it where they can (fg-own.h), or else MetalFX and the corrections.
         int cut = fg_need_reset || fg_snap_reset || !fg_snap_depth_rev;
         ours = fo_encode(one, p4_fence, buf.gpuAddress + used, in_w, in_h, cut, fg_depth_r32f, fg_motion_snap, fg_prev_color, picture, made, made2,
-                         fg_sun_fresh ? fg_sun_mask : nil, held);
+                         fg_sun_fresh ? fg_sun_mask : nil, fg_wire_fresh ? fg_wire_depth : nil, held);
         if (!ours) made2 = nil;
         save = fo_save(one, p4_fence, in_w, in_h, &ea.mv_sx, cut, fg_depth_r32f, fg_motion_snap, picture, fg_sun_mask);
-        fg_sun_fresh = 0; // the next frame has its own, or none
+        fg_sun_fresh = fg_wire_fresh = 0; // the next frame has its own, or none
         if (!ours) [fg encodeToCommandBuffer:one];
         fo_took_over = ours || !fg;
         if (edge && !ours && !fg_need_reset && !fg_snap_reset) {
@@ -761,6 +763,8 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
         P4_SWAP(fg_mv_w, p4_mw); P4_SWAP(fg_mv_h, p4_mh); P4_SWAP(fg_mv_fmt, p4_mfmt); P4_SWAP(fg_mv_usage, p4_musage);
         t = fg_sun_mask; fg_sun_mask = p4_sun; p4_sun = t;
         P4_SWAP(fg_sun_w, p4_sw); P4_SWAP(fg_sun_h, p4_sh); P4_SWAP(fg_sun_fmt, p4_sfmt); P4_SWAP(fg_sun_usage, p4_susage);
+        t = fg_wire_depth; fg_wire_depth = p4_wire; p4_wire = t;
+        P4_SWAP(fg_wire_w, p4_ww); P4_SWAP(fg_wire_h, p4_wh); P4_SWAP(fg_wire_fmt, p4_wfmt); P4_SWAP(fg_wire_usage, p4_wusage);
 #undef P4_SWAP
     }
 #ifdef SILICA_HAVE_FSR4

@@ -8,6 +8,8 @@
 //   fo_lost   on foot: whether the title tells the player a motion that is far off, as it does now and then in a fast turn;
 //             and whether the camera jumped, a cut the title does not tell of
 //   fo_close  a wire is thinner than a place of the depth: closes the gaps between two pieces of one, whatever way it runs
+//   fo_wire   the wires SILICA_WIRE_OVERLAY drew by the title's own program (fo_prep has them from it where the depth has gaps,
+//             before the sky and before hills): they stand still, so the camera's way (fo_cam) tells how they move
 //   fo_shift  how far the camera went ahead, how long this step was against the one before it, and by how much its turn
 //             and its height changed
 //   fo_cam    the camera's way in both steps: what stands still in the world is moved by it, the road behind a fast car above all
@@ -75,6 +77,7 @@ static NSString *const fg_own_src =
     @"    texture2d<float, access::read> depth [[texture(4)]],\n"
     @"    texture2d<float, access::write> A [[texture(8)]],\n"
     @"    texture2d<float, access::read> sun [[texture(10)]], // the title's mask of the sun's shadow, or none\n"
+    @"    texture2d<float, access::sample> wires [[texture(11)]], // how near the wires are, whole and finer than the depth, or none\n"
     @"    constant Args &a [[buffer(0)]],\n"
     @"    uint2 g [[thread_position_in_grid]])\n"
     @"{\n"
@@ -87,7 +90,18 @@ static NSString *const fg_own_src =
     @"    }\n"
     @"    float2 v = mv.read(uint2(at)).xy * a.mv_scale;\n"
     @"    if (!all(isfinite(v)) || any(fabs(v) >= a.in_size)) v = 0;\n"
-    @"    A.write(float4(v, min(-log2(max(best, 1e-6f)), 20.0f), is_null_texture(sun) ? 0 : -0.25f - sun_of(sun, g)), g);\n"
+    @"    float w = is_null_texture(sun) ? 0 : -0.25f - sun_of(sun, g);\n"
+    @"    // A wire the depth has a gap in, as wide as fo_prep makes all else. Behind something it is farther than that.\n"
+    @"    if (!is_null_texture(wires)) {\n"
+    @"        constexpr sampler NEXT(filter::nearest, address::clamp_to_edge);\n"
+    @"        float wire = 0;\n"
+    @"        for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {\n"
+    @"            float4 n = wires.gather(NEXT, (float2(g) + 0.5f + float2(x, y)) / a.in_size);\n"
+    @"            wire = max(wire, max(max(n.x, n.y), max(n.z, n.w)));\n"
+    @"        }\n"
+    @"        if (wire > best * 1.02f) { best = wire; w = 2; } // 2: its motion is not known yet (fo_wire)\n"
+    @"    }\n"
+    @"    A.write(float4(v, min(-log2(max(best, 1e-6f)), 20.0f), w), g);\n"
     @"}\n"
     @"\n"
     @"// A wire is thinner than a place of the depth and has gaps there, often more gap than wire. What lies far behind and between\n"
@@ -105,7 +119,7 @@ static NSString *const fg_own_src =
     @"{\n"
     @"    const int REACH = 9;\n"
     @"    enum { WIDE = 26 }; // the 8 of the 64 places and the reach on both sides\n"
-    @"    threadgroup float far[WIDE];\n"
+    @"    threadgroup float far[WIDE * WIDE];\n"
     @"    threadgroup atomic_uint some;\n"
     @"    int2 g = int2(at), top = int2(raw.get_width(), raw.get_height()) - 1, corner = g - int2(in_tile) - REACH;\n"
     @"    float4 v = raw.read(at);\n"
@@ -116,7 +130,7 @@ static NSString *const fg_own_src =
     @"    if (atomic_load_explicit(&some, memory_order_relaxed)) {\n"
     @"        uint threads = size.x * size.y;\n"
     @"        bool near = false;\n"
-    @"        for (uint i = t; i < WIDE; i += threads) {\n"
+    @"        for (uint i = t; i < WIDE * WIDE; i += threads) {\n"
     @"            int2 q = corner + int2(i % WIDE, i / WIDE);\n"
     @"            float z = all(q >= 0) && all(q <= top) ? raw.read(uint2(q)).z : 20;\n"
     @"            far[i] = z;\n"
@@ -133,12 +147,12 @@ static NSString *const fg_own_src =
     @"        int2 mid = int2(in_tile) + REACH;\n"
     @"        for (int e = 1; e <= M * (2 * M + 2) && best > 7; e++) {\n"
     @"            int2 o = int2((e + M) % (2 * M + 1) - M, (e + M) / (2 * M + 1)) * 3;\n"
-    @"            float zo = far[(mid.y + o.y) + mid.x + o.x];\n"
+    @"            float zo = far[(mid.y + o.y) * WIDE + mid.x + o.x];\n"
     @"            if (zo > SKY - 1.5f) continue;\n"
     @"            for (int c = 0; c < 9; c++) {\n"
     @"                int2 u = -o + int2(c % 3 - 1, c / 3 - 1) * 3;\n"
     @"                if (any(abs(u) > REACH)) continue;\n"
-    @"                float zu = far[(mid.y + u.y) + mid.x + u.x];\n"
+    @"                float zu = far[(mid.y + u.y) * WIDE + mid.x + u.x];\n"
     @"                if (zu > SKY - 1.5f || fabs(zu - zo) > 0.3f) continue;\n"
     @"                float2 l = float2(o - u);\n"
     @"                float len = length(l);\n"
@@ -148,7 +162,7 @@ static NSString *const fg_own_src =
     @"        }\n"
     @"        if (best < 20) {\n"
     @"            v = mix(raw.read(uint2(g + int2(one))), raw.read(uint2(g + int2(other))), length(one) / (length(one) + length(other)));\n"
-    @"            v.w = 1;\n"
+    @"            v.w = max(raw.read(uint2(g + int2(one))).w, raw.read(uint2(g + int2(other))).w) > 1.5f ? 2 : 1;\n"
     @"        }\n"
     @"    }\n"
     @"    float4 lost = found[31]; // fo_lost\n"
@@ -194,6 +208,20 @@ static NSString *const fg_own_src =
     @"    float4 v = float4((at - 0.5f * a.in_size) / a.in_size.y * z, z, 1);\n"
     @"    float3 o = float3(dot(to[0], v), dot(to[1], v), dot(to[2], v));\n"
     @"    return float3(o.xy * a.in_size.y + 0.5f * a.in_size * o.z, o.z);\n"
+    @"}\n"
+    @"// A wire the depth has a gap in has the motion of what is behind it. It hangs still: the camera's way is its own.\n"
+    @"kernel void fo_wire(\n"
+    @"    texture2d<float, access::read_write> A [[texture(8)]],\n"
+    @"    constant Args &a [[buffer(0)]],\n"
+    @"    constant float4 *found [[buffer(1)]],\n"
+    @"    uint2 g [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    float4 v = A.read(g);\n"
+    @"    constant float4 *cam = found + 8;\n"
+    @"    if (v.w < 1.5f || cam[9].x <= 0) return;\n"
+    @"    float2 at = float2(g) + 0.5f;\n"
+    @"    float3 o = seen_from(cam, at, exp2(v.z), a);\n"
+    @"    if (o.z > 0) A.write(float4(o.xy / o.z - at, v.zw), g);\n"
     @"}\n"
     @"static bool stands(constant float4 *to, float2 at, float z, float2 m, constant Args &a, thread float3 &o)\n"
     @"{\n"
@@ -600,7 +628,7 @@ static NSString *const fg_own_src =
     @"    uint2 g = uint2((float2(t % 16, t / 16) + 0.5f) / 16 * a.in_size);\n"
     @"    float4 v = step ? B.read(g) : A.read(g);\n"
     @"    float2 at = (float2(g) + 0.5f - 0.5f * a.in_size) / a.in_size.y, b = at + v.xy / a.in_size.y;\n"
-    @"    bool good = in(float2(g) + 0.5f + v.xy, a);\n"
+    @"    bool good = v.w < 1.5f && in(float2(g) + 0.5f + v.xy, a); // not a wire whose motion is not known yet\n"
     @"    x[t] = good && v.z < SKY ? exp2(-v.z) : 1e9f;\n"
     @"    float scale = max(middle(x, res, 0, t, x[t]), 1e-6f);\n"
     @"    float3 f = float3(at, exp2(-v.z) / scale);\n"
@@ -2431,7 +2459,7 @@ static NSString *const fg_own_src =
 
 // fg_edge_args and when the frame is, between 0 (the one before) and 1 (the next).
 struct fo_args { struct fg_edge_args edge; float t, eye; };
-enum { FO_PREP, FO_LOST, FO_CLOSE, FO_CLEAR, FO_SHIFT, FO_CAM, FO_RIM, FO_CAR, FO_SPLAT, FO_FIELD, FO_TIDY, FO_MAKE, FO_LIGHT, FO_TRUST, FO_SUN, FO_SHADE, FO_KERNELS };
+enum { FO_PREP, FO_LOST, FO_CLOSE, FO_CLEAR, FO_SHIFT, FO_CAM, FO_RIM, FO_CAR, FO_SPLAT, FO_FIELD, FO_TIDY, FO_MAKE, FO_LIGHT, FO_TRUST, FO_SUN, FO_SHADE, FO_WIRE, FO_KERNELS };
 // Under submit_lock, but for the sums.
 static id<MTLComputePipelineState> fo_pso[FO_KERNELS];
 static id<MTLTexture> fo_seen[3], fo_field[2]; // the last three frames as fo_prep leaves them; the field and the tidied one
@@ -2533,7 +2561,7 @@ static int fo_ready(NSUInteger in_w, NSUInteger in_h, NSMutableArray *held)
     static int made; // 1 the programs are there, -1 failed
     if (!made) {
         made = -1;
-        NSString *names[FO_KERNELS] = { @"fo_prep", @"fo_lost", @"fo_close", @"fo_clear", @"fo_shift", @"fo_cam", @"fo_rim", @"fo_car", @"fo_splat", @"fo_field", @"fo_tidy", @"fo_make", @"fo_light", @"fo_trust", @"fo_sun", @"fo_shade" };
+        NSString *names[FO_KERNELS] = { @"fo_prep", @"fo_lost", @"fo_close", @"fo_clear", @"fo_shift", @"fo_cam", @"fo_rim", @"fo_car", @"fo_splat", @"fo_field", @"fo_tidy", @"fo_make", @"fo_light", @"fo_trust", @"fo_sun", @"fo_shade", @"fo_wire" };
         NSError *err = nil;
         u64 t = now_ns();
         id<MTLLibrary> lib = [device newLibraryWithSource:fg_own_src options:nil error:&err];
@@ -2546,7 +2574,7 @@ static int fo_ready(NSUInteger in_w, NSUInteger in_h, NSMutableArray *held)
         // fg_ride finds the player's car for both ways.
         int car = fg_edge_pipeline() && fg_ride_on;
         fo_found = [device newBufferWithLength:FO_FOUND options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
-        fo_at = mtl4_make_arg_table(3, 11, 0, NO);
+        fo_at = mtl4_make_arg_table(3, 12, 0, NO);
         if (n == FO_KERNELS && car && fo_found && fo_at && fo_pso[FO_SHIFT].maxTotalThreadsPerThreadgroup >= FG_RIDE_THREADS &&
             fo_pso[FO_LOST].maxTotalThreadsPerThreadgroup >= FG_RIDE_THREADS &&
             fo_pso[FO_CAM].maxTotalThreadsPerThreadgroup >= FG_RIDE_THREADS &&
@@ -2593,11 +2621,11 @@ static int fo_ready(NSUInteger in_w, NSUInteger in_h, NSMutableArray *held)
 // The frame between `before` and `next` into `out`, and a second one into `out2` unless that is nil, all in one encoder
 // between two of `fence`. 1: made. 0: this frame is
 // kept for the next ones at most, and MetalFX has to make it. One fo_args a frame lies at `args_at` in GPU memory. `sun` is
-// the title's mask of the sun's shadow in this frame, or nil.
+// the title's mask of the sun's shadow in this frame, or nil; `wires` how near its wires are, or nil.
 API_AVAILABLE(macos(26.0))
 static int fo_encode(id<MTL4CommandBuffer> cb, id<MTLFence> fence, u64 args_at, NSUInteger in_w, NSUInteger in_h, int cut,
                      id<MTLTexture> depth, id<MTLTexture> motion, id<MTLTexture> before, id<MTLTexture> next, id<MTLTexture> out, id<MTLTexture> out2,
-                     id<MTLTexture> sun, NSMutableArray *held)
+                     id<MTLTexture> sun, id<MTLTexture> wires, NSMutableArray *held)
 {
     if (!fo_on()) { fo_have = fo_lit_have = 0; return 0; }
     if (!fo_ready(in_w, in_h, held)) { fo_have = 0; fo_broken = 1; return 0; }
@@ -2615,6 +2643,7 @@ static int fo_encode(id<MTL4CommandBuffer> cb, id<MTLFence> fence, u64 args_at, 
     [at setTexture:depth.gpuResourceID atIndex:4];
     if (sun.width != in_w || sun.height != in_h) sun = nil;
     [at setTexture:sun ? sun.gpuResourceID : (MTLResourceID){ 0 } atIndex:10];
+    [at setTexture:wires ? wires.gpuResourceID : (MTLResourceID){ 0 } atIndex:11];
     [at setTexture:fo_field[0].gpuResourceID atIndex:8]; // free until fo_field: what fo_prep makes on its way to fo_close
     id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
     [e waitForFence:fence beforeEncoderStages:MTLStageDispatch];
@@ -2653,6 +2682,11 @@ static int fo_encode(id<MTL4CommandBuffer> cb, id<MTLFence> fence, u64 args_at, 
         for (int k = FO_SHIFT; k <= FO_RIM; k++) {
             [e setComputePipelineState:fo_pso[k]];
             [e dispatchThreadgroups:k == FO_CAM ? MTLSizeMake(2, 1, 1) : one threadsPerThreadgroup:all];
+        }
+        if (wires) {
+            then();
+            [e setComputePipelineState:fo_pso[FO_WIRE]]; // place 8 is `a` still
+            [e dispatchThreads:in threadsPerThreadgroup:group];
         }
         for (int n = 0; n < (out2 ? 2 : 1); n++) {
             if (n) {
@@ -2702,6 +2736,7 @@ static int fo_encode(id<MTL4CommandBuffer> cb, id<MTLFence> fence, u64 args_at, 
     [e updateFence:fence afterEncoderStages:MTLStageDispatch];
     [e endEncoding];
     if (sun) [held addObject:sun];
+    if (wires) [held addObject:wires];
     for (id t in @[ a, b, c, fo_field[0], fo_field[1], fo_lit[0], fo_lit[1], fo_mid ]) [held addObject:t];
     return whole;
 }

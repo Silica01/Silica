@@ -2861,6 +2861,23 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                              visibilityOptions:MTL4VisibilityOptionDevice];
                 ce4_stages_dirty |= MTLStageDispatch;
                 compute_dirty = 0;
+                // The frames between (fg-own.h) take from it where the wires run that the scene's depth has gaps in.
+                if (fo_mode()) {
+                    if (!cb_retain) cb_retain = [NSMutableArray new];
+                    id<MTLTexture> kept = mfx_ensure_private_tex(&fg_wire_depth, &fg_wire_w, &fg_wire_h, &fg_wire_fmt, &fg_wire_usage,
+                                                                 wire_tex.width, wire_tex.height, wire_tex.pixelFormat, MTLTextureUsageShaderRead, cb_retain);
+                    if (!kept) break;
+                    M4_PREP_BLIT();
+                    if (!ok) break;
+                    if (ce4_stages_dirty & MTLStageBlit) M4_BLIT_BARRIER();
+                    [ce4 copyFromTexture:wire_tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                              sourceSize:MTLSizeMake(wire_tex.width, wire_tex.height, 1)
+                               toTexture:kept destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    ce4_stages_dirty |= MTLStageBlit;
+                    blit_untracked = 1;
+                    fg_wire_fresh = 1;
+                    [cb_retain addObject:kept];
+                }
                 break;
             }
             case K_SPATIAL_UPSCALE: {
