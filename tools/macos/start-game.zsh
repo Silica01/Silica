@@ -332,10 +332,15 @@ export SILICA_NATIVE_F16=${SILICA_NATIVE_F16:-1}
 export SILICA_METALFX_SHARPNESS=${SILICA_METALFX_SHARPNESS:-0.5}
 export SILICA_VIGNETTE=${SILICA_VIGNETTE:-0}
 export SILICA_DARK_EDGES=${SILICA_DARK_EDGES:-0}
-# HDR, a test (tools/metal/bridge/hdr-out.h): the title makes its picture for an HDR display and macOS shows it so.
+# HDR (tools/metal/bridge/hdr-out.h): the title makes its picture for an HDR display and macOS shows it so.
 # SILICA_HDR_PAPER: the nits of the title's shown as ordinary white (203; lower is brighter); SILICA_HDR_NITS: the
-# brightest it is told of (1000). About 0.3 ms of GPU a frame. 1 turns it on.
-export SILICA_HDR=${SILICA_HDR:-0}
+# brightest it is told of (1000). About 0.3 ms of GPU a frame. On by default, but off by itself where the main display
+# has no HDR (its bright parts would clip). 0 turns it off.
+if [ -z "${SILICA_HDR:-}" ]; then
+    hdr_range=$(osascript -l JavaScript -e 'ObjC.import("AppKit"); $.NSScreen.mainScreen.maximumPotentialExtendedDynamicRangeColorComponentValue' 2>/dev/null)
+    if [ "$hdr_range" = 1 ]; then SILICA_HDR=0; else SILICA_HDR=1; fi
+fi
+export SILICA_HDR
 # macOS full screen with the drawable at the game's 1920x1080 output: the window server hands the layer straight to
 # the display (its own GPU work 54 -> 1 ms/s) and the present pass no longer scales. 12 Dec, 60 Hz: 22.6 fps,
 # GPU 42.8 ms. 0 turns full screen off; SILICA_METAL_DRAWABLE= (empty) brings back the window-sized drawable.
