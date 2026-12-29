@@ -206,6 +206,10 @@ export SILICA_METALFX_FG_OWN=${SILICA_METALFX_FG_OWN:-1}
 # And MetalFX's interpolator (52 MB at 1080p) is not even made while ours works. It used to make the two frames after a cut,
 # for which ours has no history yet: those are shown without one in between. 0: made and used for them.
 export SILICA_METALFX_FG_ALONE=${SILICA_METALFX_FG_ALONE:-1}
+# 2 shows two frames between every two real ones (x3), 1 one (x2). Two need a display with room for them: 120 Hz at this
+# frame rate; without it there is one. In a test program as close to the true frames as the single one. One drive with 2
+# (210 s, 1080p, FSR 4, M5): 25.9 fps, 78.6 shown, 0 GPU errors; two with 1 the same day had 26.3 and 26.6.
+export SILICA_METALFX_FG_FRAMES=${SILICA_METALFX_FG_FRAMES:-1}
 # 20 Dec: the rest of the original project's 7973888 default set (its m4max-seriesx switches, 34.4 -> 38.5 fps upstream on a
 # 24 GB M5 Pro without frame generation). Its shader translation switches come from play-main-mac.sh already. Not
 # taken: METAL_MTL4_COMPILER (upstream's whole pipeline cache; load time only), SYNC_SCRATCH (no gain here, removed),

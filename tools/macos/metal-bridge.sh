@@ -1196,6 +1196,7 @@ static void sync_arm64_metal_view(void *mv_ptr)
 
 // The layer's size in pixels from its bounds and its window's scale, on the main thread; set as its drawable size when
 // it differs (the window was resized, or moved to a screen of another scale).
+static _Atomic int screen_hz; // the display's highest refresh rate, 0 not known yet
 static CGSize fit_layer(void)
 {
 #ifdef SILICA_HOST_BUILD
@@ -1210,6 +1211,8 @@ static CGSize fit_layer(void)
 #if defined(__aarch64__)
         sync_arm64_metal_view(metal_view);
 #endif
+        NSScreen *screen = game_window().screen ?: NSScreen.mainScreen;
+        atomic_store_explicit(&screen_hz, (int)screen.maximumFramesPerSecond, memory_order_relaxed);
         CGSize points = layer.bounds.size;
         CGFloat scale = window_scale();
         if (layer.contentsScale != scale) layer.contentsScale = scale;

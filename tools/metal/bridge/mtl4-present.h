@@ -17,6 +17,11 @@
 // thread now sends the rest to `p4_own` once it has heard of the copies, 0.1 ms after them. A signal can get lost: the
 // processor gives it as well, when Metal reports the work ahead of it done.
 //
+// SILICA_METALFX_FG_FRAMES=2: two frames between every two real ones, where Silica's own programs make them (fg-own.h) and
+// the present thread waits for the drawables (present-late.h). The layer has three drawables: the thread shows the two
+// between, and gets the one for the real picture once the first of them is on the display. Their times follow the
+// display's refreshes, p4_pace. SILICA_METALFX_FG_TIMES=1 logs when the pictures were shown.
+//
 // Included after mtl4-fx.h; `present` calls `mtl4_present` under submit_lock.
 
 #if SILICA_HAVE_MTL4 && SILICA_HAVE_MTL4FX
@@ -26,7 +31,8 @@ enum { P4_RING = 6, P4_BYTES = 4096 };
 static __strong id p4_queue; // the queue `p4_fence` and the layer's residency set belong to
 static id<MTLFence> p4_fence;
 static int p4_fence_armed;
-static __strong id p4_alloc[P4_RING][3], p4_cb[P4_RING][3]; // the third: the copies, with a queue of its own
+enum { P4_BUFFERS = 4 }; // the frame between, the pictures shown, the copies (with a queue of its own), the real one after two between
+static __strong id p4_alloc[P4_RING][P4_BUFFERS], p4_cb[P4_RING][P4_BUFFERS];
 static __strong id p4_own;
 static id<MTLSharedEvent> p4_copied, p4_shown;
 static u64 p4_turn; // the last present on `p4_own`, the value both events are given
@@ -60,6 +66,78 @@ static int p4_apart(void)
         asked = e && !strcmp(e, "1");
     }
     return asked;
+}
+static id<MTLTexture> fg_interp_out2; // the second of two between
+static u64 fg_out2_w, fg_out2_h, fg_out2_fmt, fg_out2_usage;
+static int fg_waited; // frames made alone while two were asked for
+static int fg_frames(void)
+{
+    static int n;
+    if (!n) {
+        const char *e = getenv("SILICA_METALFX_FG_FRAMES");
+        n = e && !strcmp(e, "2") ? 2 : 1;
+    }
+    return n;
+}
+
+// Two frames between: how many refreshes each of them stays on the display, and what time of the way from one real frame
+// to the next each shows. A display shows a picture for whole refreshes: at 27 fps and 120 Hz a real frame lasts 4.4 of
+// them. The last real one keeps what the two leave over, so what varies in the title's frame time falls there and the
+// display does not get behind. 0: under three refreshes a frame, there is no room for two.
+struct p4_pace { int stay[2]; float t[2]; double refresh; };
+static int p4_pace(double frame_s, int hz, struct p4_pace *p)
+{
+    if (hz < 24) return 0;
+    double lasts = frame_s * hz;
+    int n = (int)(lasts + 0.2);
+    if (n < 3) return 0;
+    p->stay[0] = (n + 1) / 3;
+    p->stay[1] = (2 * n + 1) / 3 - p->stay[0];
+    p->refresh = 1.0 / hz;
+    if (lasts < n) lasts = n;
+    p->t[0] = (float)((lasts - p->stay[0] - p->stay[1]) / lasts);
+    p->t[1] = (float)((lasts - p->stay[1]) / lasts);
+    return 1;
+}
+// A quarter of a refresh less than the picture shall stay: the next one is then due at the refresh meant.
+static double p4_stay(const struct p4_pace *p, int which) { return (p->stay[which] - 0.25) * p->refresh; }
+
+// SILICA_METALFX_FG_TIMES=1: how long the pictures of each kind stayed on the display, every 300 real ones. `kind` 0 the
+// real one, 1 and 2 those between.
+static void p4_time(id<CAMetalDrawable> d, int kind)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("SILICA_METALFX_FG_TIMES");
+        on = e && !strcmp(e, "1");
+    }
+    if (!on || !d) return;
+    [d addPresentedHandler:^(id<MTLDrawable> shown) {
+        static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+        static double last, sum[3], square[3];
+        static int before = -1, count[3], real, never;
+        double at = shown.presentedTime;
+        os_unfair_lock_lock(&lock);
+        if (at <= 0) never++;
+        else {
+            double ms = (at - last) * 1e3;
+            if (before >= 0 && ms >= 0 && ms < 200) { sum[before] += ms; square[before] += ms * ms; count[before]++; }
+            last = at;
+            before = kind;
+        }
+        if (!kind && ++real == 300) {
+            double mean[3], off[3];
+            for (int i = 0; i < 3; i++) {
+                mean[i] = count[i] ? sum[i] / count[i] : 0;
+                off[i] = count[i] ? sqrt(fmax(square[i] / count[i] - mean[i] * mean[i], 0)) : 0;
+            }
+            fprintf(stderr, "silica_metal: shown for ms (spread): real %.2f (%.2f) x%d, first between %.2f (%.2f) x%d, second %.2f (%.2f) x%d; %d never shown; display %d Hz\n",
+                    mean[0], off[0], count[0], mean[1], off[1], count[1], mean[2], off[2], count[2], never, atomic_load(&screen_hz));
+            memset(sum, 0, sizeof sum); memset(square, 0, sizeof square); memset(count, 0, sizeof count);
+            real = never = 0;
+        }
+        os_unfair_lock_unlock(&lock);
+    }];
 }
 // Events only go up: a value given late takes nothing back.
 static void p4_give(id<MTLSharedEvent> ev, u64 value)
@@ -126,7 +204,7 @@ static int p4_ready(id<MTL4CommandQueue> q4)
     if (!made) {
         made = -1;
         for (int i = 0; i < P4_RING; i++) {
-            for (int k = 0; k < 3; k++) {
+            for (int k = 0; k < P4_BUFFERS; k++) {
                 p4_alloc[i][k] = [device newCommandAllocator];
                 p4_cb[i][k] = [device newCommandBuffer];
                 if (!p4_alloc[i][k] || !p4_cb[i][k]) return 0;
@@ -202,13 +280,13 @@ static id<MTL4FXFrameInterpolator> p4_interpolator(MTLPixelFormat color, MTLPixe
 }
 
 // SILICA_METAL_PRESENT_FILTER=metalfx: `picture` scaled to the drawable's size by Apple's spatial scaler, as fx_prepare's.
-// The scaler waits for a fence here, so it reads the picture itself and no copy of it. Two outputs, `which` 0 for the
-// frame between and 1 for the real one, so both are scaled ahead of the drawable passes. `picture` where it does not fit.
+// The scaler waits for a fence here, so it reads the picture itself and no copy of it. An output each, `which` 0 for the
+// frame between, 1 for the real one and 2 for a second one between, so all are scaled ahead of the drawable passes. `picture` where it does not fit.
 API_AVAILABLE(macos(26.0))
 static id<MTLTexture> p4_scale(id<MTL4CommandBuffer> cb, id<MTLTexture> picture, NSUInteger tw, NSUInteger th, MTLPixelFormat tf, int which)
 {
     static __strong id made;
-    static id<MTLTexture> out[2];
+    static id<MTLTexture> out[3];
     static u64 key[6];
     if (picture.width > tw || picture.height > th) return nil;
     u64 want[6] = { picture.pixelFormat, picture.width, picture.height, tf, tw, th };
@@ -224,10 +302,10 @@ static id<MTLTexture> p4_scale(id<MTL4CommandBuffer> cb, id<MTLTexture> picture,
         d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
         id<MTL4FXSpatialScaler> n = [MTLFXSpatialScalerDescriptor supportsMetal4FX:device]
             ? [d newSpatialScalerWithDevice:device compiler:(id<MTL4Compiler>)mtl4_fx_compiler] : nil;
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < 3; i++) {
             if (out[i]) defer_unresident(out[i]);
             out[i] = nil;
-            if (!n) continue;
+            if (!n || i > fg_frames()) continue;
             MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:tf width:tw height:th mipmapped:NO];
             t.storageMode = MTLStorageModePrivate;
             t.hazardTrackingMode = MTLHazardTrackingModeUntracked;
@@ -240,7 +318,7 @@ static id<MTLTexture> p4_scale(id<MTL4CommandBuffer> cb, id<MTLTexture> picture,
                 (unsigned long)tw, (unsigned long)th, made ? "made" : "failed");
     }
     id<MTL4FXSpatialScaler> s = made;
-    if (!s || (picture.usage & s.colorTextureUsage) != s.colorTextureUsage) return nil;
+    if (!s || !out[which] || (picture.usage & s.colorTextureUsage) != s.colorTextureUsage) return nil;
     s.colorTexture = picture;
     s.outputTexture = out[which];
     s.inputContentWidth = picture.width;
@@ -320,7 +398,8 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
     NSUInteger out_w = src.width, out_h = src.height, in_w = fg_snap_w, in_h = fg_snap_h;
     id<MTL4FXFrameInterpolator> fg = nil; // stays nil where ours stands alone (fo_alone)
     int alone = 0;
-    id<MTLTexture> picture = nil, made = nil, edge = nil;
+    id<MTLTexture> picture = nil, made = nil, edge = nil, made2 = nil;
+    __block struct p4_pace pace = {0};
     if (mfx_fg_enabled && mfx_fg_ok) {
         int snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel) && fg_depth_r32f && fg_motion_snap;
         fg_snap_w = 0;
@@ -348,6 +427,9 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
                     edge = mfx_ensure_private_tex(&fg_edge_out, &fg_edge_w, &fg_edge_h, &fg_edge_fmt, &fg_edge_usage,
                                                   out_w, out_h, src.pixelFormat, out_u, held);
                 if (!picture || !made) { picture = nil; made = nil; }
+                if (made && late && alone && fg_frames() == 2 && p4_pace(fg_ema_dt, atomic_load_explicit(&screen_hz, memory_order_relaxed), &pace))
+                    made2 = mfx_ensure_private_tex(&fg_interp_out2, &fg_out2_w, &fg_out2_h, &fg_out2_fmt, &fg_out2_usage,
+                                                   out_w, out_h, src.pixelFormat, out_u, held);
                 static int found_resident;
                 if (edge && !found_resident) { make_resident(fg_ride_found); found_resident = 1; }
             } else {
@@ -370,7 +452,7 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
     size_t used = 0;
     id<MTLBuffer> buf = p4_buf[slot];
     id<MTL4CommandBuffer> one = (id<MTL4CommandBuffer>)p4_cb[slot][0], two = (id<MTL4CommandBuffer>)p4_cb[slot][1];
-    for (int k = 0; k < 3; k++) [(id<MTL4CommandAllocator>)p4_alloc[slot][k] reset];
+    for (int k = 0; k < P4_BUFFERS; k++) [(id<MTL4CommandAllocator>)p4_alloc[slot][k] reset];
     id<MTL4CommandQueue> own = (id<MTL4CommandQueue>)p4_own, on = own ?: q4;
     id<MTL4CommandBuffer> first = own ? (id<MTL4CommandBuffer>)p4_cb[slot][2] : one;
 
@@ -460,10 +542,14 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
         fg.depthReversed = fg_snap_depth_rev ? YES : NO;
         fg.fence = p4_fence;
         struct fg_edge_args ea = { (float)in_w, (float)in_h, mv_sx, mv_sy, (uint32_t)fg_edge_on, (uint32_t)fg_ride_on };
-        memcpy((uint8_t *)buf.contents + used, &ea, sizeof ea);
+        // How wide the camera sees, for the turn of what goes with the player (fo_car); 0 where the title did not say.
+        float eye = clean && isfinite(fg_snap_fov) && fg_snap_fov > 0.0f && fg_snap_fov < 180.0f ? 2.0f * tanf(fg_snap_fov * (float)M_PI / 360.0f) : 0.0f;
+        struct fo_args when[2] = { { ea, made2 ? pace.t[0] : 0.5f, eye }, { ea, pace.t[1], eye } };
+        memcpy((uint8_t *)buf.contents + used, when, sizeof when);
         // SILICA_METALFX_FG_OWN: our own programs make it where they can (fg-own.h), or else MetalFX and the corrections.
         int cut = fg_need_reset || fg_snap_reset || !fg_snap_depth_rev;
-        ours = fo_encode(one, p4_fence, buf.gpuAddress + used, in_w, in_h, cut, fg_depth_r32f, fg_motion_snap, fg_prev_color, picture, made, held);
+        ours = fo_encode(one, p4_fence, buf.gpuAddress + used, in_w, in_h, cut, fg_depth_r32f, fg_motion_snap, fg_prev_color, picture, made, made2, held);
+        if (!ours) made2 = nil;
         save = fo_save(one, p4_fence, in_w, in_h, &ea.mv_sx, cut, fg_depth_r32f, fg_motion_snap, picture);
         if (!ours) [fg encodeToCommandBuffer:one];
         fo_took_over = ours || !fg;
@@ -489,8 +575,15 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
             [e endEncoding];
             made = edge;
         }
-        used += (sizeof ea + 15) & ~(size_t)15;
+        used += (sizeof when + 15) & ~(size_t)15;
         fg_need_reset = 0;
+        static int told;
+        if (fg_frames() == 2 && ours && !told && (made2 || ++fg_waited == 300)) {
+            told = 1;
+            fprintf(stderr, made2 ? "silica_metal: SILICA_METALFX_FG_FRAMES=2: two frames between every two real ones, shown for %d and %d refreshes of %d Hz\n"
+                                  : "silica_metal: SILICA_METALFX_FG_FRAMES=2: one frame between for now; two need SILICA_METAL_PRESENT_LATER=1, SILICA_METALFX_FG_ALONE=1 and three refreshes a real frame (%d, %d, display %d Hz)\n",
+                    made2 ? pace.stay[0] : late, made2 ? pace.stay[1] : alone, atomic_load(&screen_hz));
+        }
         if (++fg_interp_count == 1)
             fprintf(stderr, "silica_metal: MetalFX Frame Generation active on the Metal 4 queue (world=%lux%lu fmt=%lu, mv/depth=%lux%lu, mv_scale=%.2f,%.2f, near=%.3f far=%.1f fov=%.1f dt=%.4f, drawable=%lux%lu)\n",
                     (unsigned long)out_w, (unsigned long)out_h, (unsigned long)src.pixelFormat, (unsigned long)in_w, (unsigned long)in_h,
@@ -500,21 +593,17 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
     int follows_on = made != nil;
     if (made && !ours && !fg) made = nil;
     // Both pictures at the display's size, where the spatial scaler is asked for.
-    id<MTLTexture> show_made = made, show = picture;
+    id<MTLTexture> show_made = made, show_made2 = made2, show = picture;
     if (filter == 2) {
+        if (made2) show_made2 = p4_scale(one, made2, tw, th, tf, 2) ?: made2;
         if (made) show_made = p4_scale(one, made, tw, th, tf, 0) ?: made;
         show = p4_scale(one, picture, tw, th, tf, 1) ?: picture;
     }
     [one endCommandBuffer];
 
-    void (^draw)(id<CAMetalDrawable>, id<CAMetalDrawable>) = ^(id<CAMetalDrawable> to_between, id<CAMetalDrawable> to_real) {
-        size_t at = used;
-        [two beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)p4_alloc[slot][1]];
-        // The counter over the frame between is the last real frame's.
-        if (made && to_between) p4_show(two, to_between.texture, show_made, over, plain, filter, slot, &at, 0, held);
-        if (to_real) p4_show(two, to_real.texture, show, over, plain, filter, slot, &at, 1, held);
-        [two endCommandBuffer];
-
+    __block size_t at = used;
+    // The last thing encoded before a command buffer with drawable passes goes: what those made may be new to Metal.
+    void (^settle)(void) = ^{
         os_unfair_lock_lock(&residency_lock);
         drain_pending_residency();
         if (residency_dirty) {
@@ -524,19 +613,19 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
         }
         os_unfair_lock_unlock(&residency_lock);
     };
-    if (!late) {
-        draw(between, real);
-    } else {
-        // The copies' own textures may be new.
-        os_unfair_lock_lock(&residency_lock);
-        drain_pending_residency();
-        if (residency_dirty) {
-            pace_residency(residency);
-            if (keep_ms() || detach_on()) keep_resident();
-            residency_dirty = 0;
-        }
-        os_unfair_lock_unlock(&residency_lock);
-    }
+    // Two pictures at most; `second` shows the second frame between where there is one.
+    void (^draw)(id<CAMetalDrawable>, id<CAMetalDrawable>, id<CAMetalDrawable>) =
+        ^(id<CAMetalDrawable> to_between, id<CAMetalDrawable> to_second, id<CAMetalDrawable> to_real) {
+        [two beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)p4_alloc[slot][1]];
+        // The counter over the frame between is the last real frame's.
+        if (made && to_between) p4_show(two, to_between.texture, show_made, over, plain, filter, slot, &at, 0, held);
+        if (made2 && to_second) p4_show(two, to_second.texture, show_made2, over, plain, filter, slot, &at, 0, held);
+        if (to_real) p4_show(two, to_real.texture, show, over, plain, filter, slot, &at, 1, held);
+        [two endCommandBuffer];
+        settle();
+    };
+    if (!late) draw(between, nil, real);
+    else settle(); // the copies' own textures may be new
 
     // What the two command buffers read is held until the second is done.
     for (id t in @[ src, picture, show ]) [held addObject:t];
@@ -546,10 +635,12 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
         for (id t in @[ made, show_made, fg ?: (id)made, fg_prev_color, fg_depth_r32f, fg_motion_snap ]) [held addObject:t];
         if (between) [held addObject:between];
     }
+    if (made2) for (id t in @[ made2, show_made2 ]) [held addObject:t];
     NSMutableArray<id<MTLAllocation>> *gone = defer_unresident_take();
     dispatch_semaphore_t sem = p4_sem[slot];
     u64 serial = last_serial, commit_ns = now_ns();
-    int counted = made != nil;
+    int counted = made != nil, pair = made2 != nil;
+    id<MTL4CommandBuffer> three = pair ? (id<MTL4CommandBuffer>)p4_cb[slot][3] : nil;
     u64 turn = own ? ++p4_turn : 0;
     if (own) {
         MTL4CommitOptions *opts = [MTL4CommitOptions new];
@@ -565,21 +656,25 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
         [q4 signalEvent:p4_copied value:turn];
     }
     dispatch_block_t send = ^{
-        id<CAMetalDrawable> first_shown = counted ? between : nil, then_shown = real;
+        id<CAMetalDrawable> first_shown = counted ? between : nil, second_shown = nil, then_shown = real;
         if (late) {
             u64 asked = now_ns();
             if (counted) first_shown = [layer nextDrawable];
-            then_shown = [layer nextDrawable];
-            if (!then_shown) first_shown = nil;
+            // With two between the one for the real picture comes after them: the display still has the third drawable.
+            if (pair) second_shown = [layer nextDrawable];
+            else then_shown = [layer nextDrawable];
+            if (!pair && !then_shown) first_shown = nil;
             u64 got = now_ns();
             ft_span("drawable", asked, got);
             late_tell(&late_taken, got - asked);
             if (first_shown) [held addObject:first_shown];
-            draw(first_shown, then_shown);
+            if (second_shown) [held addObject:second_shown];
+            draw(first_shown, second_shown, then_shown);
         }
         if (turn) p4_wait(p4_copied, turn, gen);
         u64 sent_ns = now_ns();
-        for (int k = 0; k < 2; k++) {
+        int last = pair ? 2 : 1;
+        void (^commit)(int, id<MTL4CommandBuffer>) = ^(int k, id<MTL4CommandBuffer> cb) {
             MTL4CommitOptions *opts = [MTL4CommitOptions new];
             [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
                 mtl4_slow_note(k ? "pictures on the Metal 4 queue" : "frame between on the Metal 4 queue", sent_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
@@ -592,29 +687,54 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
                     if (!k && counted && gpu_word) atomic_fetch_add(gpu_word, (u64)((fb.GPUEndTime - fb.GPUStartTime) * 1e9));
                 }
                 if (!k && save && !fb.error) save();
-                if (k) {
+                if (k == last) {
                     if (turn) p4_give(p4_shown, turn);
                     defer_unresident_drain(gone);
                     (void)held;
                     dispatch_semaphore_signal(sem);
                 }
             }];
-            // The wait for the display's own reads stands after the frame between, so it costs only what is left of it.
-            if (k) {
-                if (first_shown) [on waitForDrawable:first_shown];
-                if (then_shown) [on waitForDrawable:then_shown];
-            }
-            id<MTL4CommandBuffer> cb = k ? two : one;
             [on commit:&cb count:1 options:opts];
-        }
-        if (turn) [on signalEvent:p4_shown value:turn];
+        };
+        commit(0, one);
+        // The wait for the display's own reads stands after the frame between, so it costs only what is left of it.
+        if (first_shown) [on waitForDrawable:first_shown];
+        if (second_shown) [on waitForDrawable:second_shown];
+        if (then_shown) [on waitForDrawable:then_shown];
+        commit(1, two);
+        if (turn && !pair) [on signalEvent:p4_shown value:turn];
         if (first_shown) {
+            p4_time(first_shown, 1);
             [on signalDrawable:first_shown];
             [first_shown present];
         }
+        if (pair) {
+            if (second_shown) {
+                p4_time(second_shown, 2);
+                [on signalDrawable:second_shown];
+                if (first_shown) [second_shown presentAfterMinimumDuration:p4_stay(&pace, 0)];
+                else [second_shown present];
+            }
+            // Here once the first of the two is on the display, and the real picture before it no longer is.
+            u64 asked = now_ns();
+            then_shown = [layer nextDrawable];
+            ft_span("drawable", asked, now_ns());
+            [three beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)p4_alloc[slot][3]];
+            if (then_shown) {
+                [held addObject:then_shown];
+                p4_show(three, then_shown.texture, show, over, plain, filter, slot, &at, 1, held);
+            }
+            [three endCommandBuffer];
+            settle();
+            if (then_shown) [on waitForDrawable:then_shown];
+            commit(2, three);
+            if (turn) [on signalEvent:p4_shown value:turn];
+        }
+        p4_time(then_shown, 0);
         if (then_shown) [on signalDrawable:then_shown];
         // With a frame made in between, the real one follows it by half a frame's time.
-        if (first_shown) [then_shown presentAfterMinimumDuration:half_dt];
+        if (pair && second_shown) [then_shown presentAfterMinimumDuration:p4_stay(&pace, 1)];
+        else if (first_shown) [then_shown presentAfterMinimumDuration:half_dt];
         else [then_shown present];
         if (turn) ft_span("rest", sent_ns, now_ns());
         if (late) late_tell(&late_done, 0);
@@ -625,6 +745,7 @@ static int mtl4_present_impl(struct present_args *a, id<CAMetalDrawable> between
     mtl4_last_on_m3 = 0;
 
     if (counted) fg_note_shown();
+    if (pair) fg_note_shown();
     if (follows_on) {
         id<MTLTexture> t = fg_prev_color; fg_prev_color = fg_curr_color; fg_curr_color = t;
 #define P4_SWAP(x, y) do { u64 _t = x; x = y; y = _t; } while (0)

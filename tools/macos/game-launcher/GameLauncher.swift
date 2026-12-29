@@ -170,6 +170,8 @@ final class LauncherSettings: ObservableObject {
     @AppStorage("upscalerMode") var mode = "quality"
     @AppStorage("output") var output = "1920x1080"
     @AppStorage("frameGen") var frameGen = true
+    /// Two in-between frames in place of one.
+    @AppStorage("frameGenTwo") var frameGenTwo = false
     @AppStorage("metal4") var metal4 = metal4Default
     @AppStorage("gpuTimes") var gpuTimes = false
     @AppStorage("texCompress") var texCompress = true
@@ -192,6 +194,12 @@ final class LauncherSettings: ObservableObject {
     var gameFolder: String {
         if GameFolder.holdsGame(chosenFolder) { return chosenFolder }
         return GameFolder.holdsGame(GameFolder.usual) ? GameFolder.usual : ""
+    }
+
+    /// "off", "x2" (one in-between frame) or "x3" (two).
+    var frameGenChoice: String {
+        get { !frameGen ? "off" : frameGenTwo ? "x3" : "x2" }
+        set { frameGen = newValue != "off"; frameGenTwo = newValue == "x3" }
     }
 
     func chooseFolder() {
@@ -226,6 +234,7 @@ final class LauncherSettings: ObservableObject {
             "SILICA_UPSCALER_MODE": mode,
             "SILICA_OUTPUT": output,
             "SILICA_METALFX_FG": frameGen ? "1" : "0",
+            "SILICA_METALFX_FG_FRAMES": frameGenTwo ? "2" : "1",
             "SILICA_METAL4_CMD": metal4 ? "1" : "0",
             "SILICA_METAL_TEX_COMPRESS": texCompress ? "1" : "0",
             "SILICA_PREWARM": prebuild ? "full" : "0",
@@ -443,6 +452,14 @@ var outputOptions: [Option] { outputs.map { c in
     Option(choice: c, note: c.value.replacingOccurrences(of: "x", with: " × "),
            detail: tr("Hochskaliert auf ", "Upscaled to ", "Mise à l’échelle vers ") + c.value.replacingOccurrences(of: "x", with: " × ") + ".")
 } }
+var frameGenOptions: [Option] { [
+    Option(choice: Choice(label: tr("Aus", "Off", "Désactivé"), value: "off"), note: tr("nur echte Bilder", "real frames only", "images réelles seules"),
+           detail: tr("Nur echte Bilder. Spart GPU-Zeit.", "Real frames only. Saves GPU time.", "Images réelles seules. Économise du temps GPU.")),
+    Option(choice: Choice(label: "x2", value: "x2"), note: tr("ein Zwischenbild", "one in-between frame", "une image intermédiaire"),
+           detail: tr("Ein Zwischenbild pro echtem Bild.", "One in-between frame per real frame.", "Une image intermédiaire par image réelle.")),
+    Option(choice: Choice(label: "x3", value: "x3"), note: tr("zwei Zwischenbilder", "two in-between frames", "deux images intermédiaires"),
+           detail: tr("Zwei Zwischenbilder. Braucht Metal 4 und 120 Hz.", "Two in-between frames. Needs Metal 4 and 120 Hz.", "Deux images intermédiaires. Requiert Metal 4 et 120 Hz.")),
+] }
 
 /// A setting with a list that opens above the bar.
 struct OptionItem: View {
@@ -598,8 +615,7 @@ struct ControlBar: View {
                                                                                     blocked: !setup.state.ready || setup.running || updater.state == .updating)))
                         OptionItem(name: tr("Modus", "Mode", "Mode"), options: modeOptions, value: $settings.mode)
                         OptionItem(name: tr("Ausgabe", "Output", "Sortie"), options: outputOptions, value: $settings.output)
-                        BarItem(name: "Frame Generation", value: settings.frameGen ? tr("An", "On", "Activé") : tr("Aus", "Off", "Désactivé"),
-                                note: settings.frameGen ? tr("mit Zwischenbildern", "with in-between frames", "images intermédiaires") : tr("nur echte Bilder", "real frames only", "images réelles seules")) { settings.frameGen.toggle() }
+                        OptionItem(name: "Frame Generation", options: frameGenOptions, value: $settings.frameGenChoice)
                             .help(tr("Erzeugt Zwischenbilder. Das kostet GPU-Zeit, ohne sie sind es mehr echte Bilder.", "Makes in-between frames. That costs GPU time; without them there are more real frames.", "Crée des images intermédiaires. Cela coûte du temps GPU ; sans elles, il y a plus d’images réelles."))
                     }
                     .disabled(runner.running)
