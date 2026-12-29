@@ -195,6 +195,10 @@ export SILICA_MTL4_PRESENT=${SILICA_MTL4_PRESENT:-1}
 # 27 Dec: the processor sends them there once the title's picture is copied; the queue used to wait for the copy on the
 # GPU, which held up the title's own work for 4 s in a drive on 26 Dec.
 export SILICA_MTL4_PRESENT_QUEUE=${SILICA_MTL4_PRESENT_QUEUE:-1}
+# The present thread waits for the display's next drawables in place of the submit thread, which goes on with the next
+# frame's work. 29 Dec, one drive by turns (34 pairs, M5, 16 GB): frame 39.1 -> 38.6 ms, its spread 5.6 -> 4.0 ms, the
+# GPU's gaps 2.2 -> 1.2 ms a frame. Tried without Wine only, so on only there. 0 turns it off.
+[ "$SILICA_RUNTIME" = nowine ] && export SILICA_METAL_PRESENT_LATER=${SILICA_METAL_PRESENT_LATER:-1}
 # 27 Dec: the frame between made by Silica's own programs in place of MetalFX's interpolator (fg-own.h). In a test program
 # 1.4 ms against 3.2 ms and closer to the true frame; in a drive with both in turn its first version (1.1 ms) took 1.6 to
 # 1.9 ms less a frame. Does nothing with Metal 3. 0: MetalFX's.
@@ -310,7 +314,10 @@ export SILICA_AUDIO_PRIORITY=${SILICA_AUDIO_PRIORITY:-1}
 # 19 Dec, one pair on ARM64 Wine (runs 2132 off / 2137 on, uncapped, FG off, 170 s each): mean 22.8 -> 23.2 fps
 # (noise), minimum 18.9 -> 21.9 fps, hitches 9 -> 2, sound clear. Default in the code too. `all` also moves the
 # mixer (not measured); 0 turns it off.
-export SILICA_AUDIO_ECORES=${SILICA_AUDIO_ECORES:-1}
+# Without Wine 0: beside busy threads the efficiency cores' background band held single sounds up to 0.46 s. 29 Dec, a
+# drive each: now 15 ms at most, no gap in the sound, frames no longer.
+if [ "$SILICA_RUNTIME" = nowine ]; then export SILICA_AUDIO_ECORES=${SILICA_AUDIO_ECORES:-0}
+else export SILICA_AUDIO_ECORES=${SILICA_AUDIO_ECORES:-1}; fi
 # Five compute programs of our own in place of their translations, 31 to 57 % faster each beside the translation with the
 # same inputs; two of them mend a fault of the translation (shaders/replace/README.md). They are built with the compiler
 # that comes with the FSR 4 extra; without it the translations run. Add hashes of your own with commas, or leave it
@@ -386,6 +393,10 @@ export SILICA_METAL_HSYNC_QOS=${SILICA_METAL_HSYNC_QOS:-1}
 # and for the three workers a large heap sync waits for. 0 turns either off.
 export SILICA_METAL_COMPLETION_QOS=${SILICA_METAL_COMPLETION_QOS:-1}
 export SILICA_HEAP_SYNC_QOS=${SILICA_HEAP_SYNC_QOS:-1}
+# The title's recording threads go before its job workers, which held them back while the GPU waited for their lists. 29
+# Dec, three drives by turns (M5, 16 GB): 1.3 to 1.8 ms less a frame, the GPU's gaps about halved. Without Wine only. 0
+# turns it off.
+export SILICA_LIST_PRIORITY=${SILICA_LIST_PRIORITY:-1}
 # Diagnosis 23 Dec: which places hold the memory guards' locks and for how long (29 of 125 hitches in run 1840 waited for
 # them). Lines "guard holds" and "metal hitch ... guards=". 0 turns it off.
 export SILICA_GUARD_HOLDS=${SILICA_GUARD_HOLDS:-1}

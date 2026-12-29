@@ -2132,6 +2132,7 @@ static int mtl4_present_on(void);
 struct present_args;
 static int mtl4_present(struct present_args *a, id<CAMetalDrawable> between, id<CAMetalDrawable> real,
                         id<MTLRenderPipelineState> plain, int filter);
+static int mtl4_present_late(struct present_args *a, int want_fg, id<MTLRenderPipelineState> plain, int filter);
 // Set while the Metal 4 queue's present draws (mtl4-present.h): it draws the rectangle in the encoder's place.
 static void (^panel_via)(id<MTLRenderPipelineState>, const struct panel_rect *, id<MTLTexture>);
 // `t` with its top left corner at `x`, `y` of `target`.
@@ -3160,7 +3161,7 @@ static void frame_levels(id<MTLCommandBuffer> commands, id<MTLTexture> plane)
 }
 
 // `pipes_left` and `pipes_done`: the PE side's pipeline queue, for the counter's shader rows.
-struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, pipes_left, pipes_done; };
+struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, pipes_left, pipes_done, later; };
 // SILICA_METAL_NATIVE_LOD_BIAS (the original project 1915d21): the D3D12 sampler's MipLODBias goes into
 // MTLSamplerDescriptor.lodBias and the converter's software bias (IR flag 8) is left off. On by default on Apple 10,
 // whose software bias was dropped; 1 turns it on for Apple 7-9, 0 off.
@@ -3188,6 +3189,7 @@ static void mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
 
 #include "hitch-memory.h"
 #include "frame-times.h"
+#include "present-late.h"
 static void fo_frame(u64 busy_ns); // fg-own.h
 static NTSTATUS present(void *p)
 {
@@ -3207,12 +3209,27 @@ static NTSTATUS present(void *p)
     @autoreleasepool {
         if (!layer) return 0;
         u64 start = now_ns();
+        late_settle();
         if (a->refit) fit_layer();
-        u64 asked = now_ns();
         mfx_fg_init();
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
+        if (a->later && a->texture && cap_at() < 0 && !frame_levels_on() && mtl4_present_on()) {
+            id<MTLRenderPipelineState> plain = make_present_pipeline(hdr_coded([(id<MTLTexture>)OBJ(a->texture) pixelFormat]));
+            pthread_mutex_lock(&submit_lock);
+            int sent = plain && mtl4_present_late(a, want_fg, plain, present_filter());
+            pthread_mutex_unlock(&submit_lock);
+            if (sent) {
+                a->width = (u64)layer.drawableSize.width;
+                a->height = (u64)layer.drawableSize.height;
+                a->waited_ns = late_take_waited();
+                a->cpu_ns = now_ns() - start;
+                a->ok = 1;
+                return 0;
+            }
+        }
+        u64 asked = now_ns();
         id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
@@ -10940,7 +10957,7 @@ static NTSTATUS host_memory(void *p)
 
 // The native host's side of the entries (SILICA_METAL_HOST=1): each entry's
 // argument struct, copied to the host's call page and back.
-#define ENTRIES 30
+#define ENTRIES 31
 static const u64 entry_arg_bytes[ENTRIES] = {
     sizeof(struct init_args), 0, sizeof(struct layer_args), sizeof(struct present_args), sizeof(struct wrap_args),
     sizeof(struct release_args), sizeof(struct pipeline_args), sizeof(struct submit_args), sizeof(struct wait_args),
@@ -10950,7 +10967,7 @@ static const u64 entry_arg_bytes[ENTRIES] = {
     sizeof(struct panel_args), sizeof(struct thread_qos_args), sizeof(struct memory_args), sizeof(struct placed_args),
     sizeof(struct structure_args), sizeof(struct poll_mouse_args), sizeof(struct vm_remap_args),
     sizeof(struct vm_detach_args), sizeof(struct host_memory_args), sizeof(struct wm_dualsense),
-    sizeof(struct memory_writable_args), sizeof(struct rest_args)};
+    sizeof(struct memory_writable_args), sizeof(struct rest_args), sizeof(struct present_taken_args)};
 
 // Runs `entry` in the host on a copy of its arguments and copies them back.
 // `in` (moved) is a memory entry the host maps for the call, `in_size` bytes,
@@ -11488,6 +11505,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
 #endif
     memory_writable,
     rest,
+    present_taken,
 };
 _Static_assert(sizeof(__wine_unix_call_funcs) / sizeof(__wine_unix_call_funcs[0]) == ENTRIES, "one name per entry");
 

@@ -299,6 +299,10 @@ pub(crate) fn present(
             pending = PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner());
         }
         *pending += 1;
+        drop(pending);
+        if depth == 1 {
+            m.presents_taken();
+        }
     }
     enqueue_submit(SubmitJob::Present { frame, size, texture, overlay });
 }

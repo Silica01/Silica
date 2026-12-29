@@ -8,6 +8,8 @@
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
 mod spare_trial;
+pub(crate) mod list_priority;
+mod present_later;
 pub(crate) mod bridge;
 pub(crate) mod format;
 pub(crate) mod governor;
@@ -856,6 +858,15 @@ impl Metal {
         HAS_LAYER.load(Ordering::Acquire)
     }
 
+    /// `SILICA_METAL_PRESENT_LATER`: waits until the presents sent so far have their drawables, so that the title gets no
+    /// further ahead of the display than where the submit thread waits for them.
+    pub(crate) fn presents_taken(&self) {
+        if present_later::wanted() {
+            // SAFETY: the entry's struct.
+            unsafe { self.bridge.call(Call::PresentTaken, &mut bridge::PresentTakenArgs::default()) };
+        }
+    }
+
     /// Shows title frame `frame`, whose shown plane is `size` (width,
     /// height) when known, in Silica's window.
     pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle) {
@@ -877,6 +888,7 @@ impl Metal {
             overlay,
             pipes_left: crate::pipeline::making(),
             pipes_done: crate::pipeline::made_so_far(),
+            later: u64::from(present_later::now()),
             ..Default::default()
         };
         // SAFETY: the entry's struct.

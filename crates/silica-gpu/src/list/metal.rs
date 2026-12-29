@@ -2063,6 +2063,7 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
 }
 
 extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate::object::HRESULT {
+    crate::metal::list_priority::list_begins();
     // Drop the list's upload references; any segments already submitted retain
     // their own `Arc<Upload>` clones until the GPU finishes running them.
     // SAFETY: called from the list's own methods.

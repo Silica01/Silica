@@ -111,8 +111,36 @@ impl Drop for Stream {
     }
 }
 
+/// The calling thread before all others, as the device's own: it works some microseconds each 10 ms, and what it is late
+/// is missing from the sound. At the usual priority the title's busy threads held it up to 34 ms, with [`AHEAD`] at 30.
+#[cfg(target_os = "macos")]
+fn real_time() -> bool {
+    unsafe extern "C" {
+        fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
+        fn thread_policy_set(port: u32, flavor: i32, value: *const u32, count: u32) -> i32;
+    }
+    const TIME_CONSTRAINT: i32 = 2;
+    let mut base = [0u32; 2];
+    // SAFETY: the struct is two integers.
+    if unsafe { mach_timebase_info(&raw mut base) } != 0 || base[0] == 0 {
+        return false;
+    }
+    let ticks = |us: u64| (us * 1000 * u64::from(base[1]) / u64::from(base[0])) as u32;
+    // Every 10 ms, for up to 0.5 ms, done within 2 ms; may be interrupted.
+    let policy = [ticks(10_000), ticks(500), ticks(2_000), 1];
+    // SAFETY: THREAD_TIME_CONSTRAINT_POLICY, four integers; this thread's port.
+    unsafe { thread_policy_set(silica_os::thread::current_id() as u32, TIME_CONSTRAINT, policy.as_ptr(), 4) == 0 }
+}
+#[cfg(not(target_os = "macos"))]
+fn real_time() -> bool {
+    false
+}
+
 /// Sets the title's event whenever the device needs frames.
 fn pace(s: &Stream) {
+    if !real_time() {
+        eprintln!("silica-mac: the thread that paces the sound has the usual priority");
+    }
     let mut st = lock(&s.state);
     while !st.closed {
         // Asked again after a while: the title may have reset its event.

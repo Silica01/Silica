@@ -1,6 +1,9 @@
 //! Measuring (`SILICA_TITLE_SPARE=swap`): sends the title's background threads to the efficiency cores and back every three
 //! seconds and logs what the frames of each stretch took. The order runs there and back, so that a drift cancels out.
+//! `SILICA_LIST_PRIORITY=swap` does the same with the recording threads' priority (`list_priority`),
+//! `SILICA_METAL_PRESENT_LATER=swap` with where the display's drawables are waited for (`present_later`).
 
+use super::{list_priority, present_later};
 use silica_os::thread::SPARE_TITLE;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -43,7 +46,7 @@ fn sums(at: Instant, gpu_ns: u64) -> Sums {
 pub(super) fn frame(now: Instant, gpu_ns: u64) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static NOW: Mutex<Option<Stretch>> = Mutex::new(None);
-    if !*ON.get_or_init(|| std::env::var("SILICA_TITLE_SPARE").is_ok_and(|v| v.trim() == "swap")) {
+    if !*ON.get_or_init(|| list_priority::swaps() || present_later::swaps() || std::env::var("SILICA_TITLE_SPARE").is_ok_and(|v| v.trim() == "swap")) {
         return;
     }
     let mut s = NOW.lock().unwrap_or_else(|e| e.into_inner());
@@ -74,7 +77,11 @@ pub(super) fn frame(now: Instant, gpu_ns: u64) {
         (to.fast_ns - from.fast_ns) as f64 / 1e6 / frames,
     );
     s.number += 1;
-    if let Some(set) = SPARE_TITLE.get() {
+    if list_priority::swaps() {
+        list_priority::raise(ORDER[s.number % ORDER.len()]);
+    } else if present_later::swaps() {
+        present_later::set(ORDER[s.number % ORDER.len()]);
+    } else if let Some(set) = SPARE_TITLE.get() {
         set(ORDER[s.number % ORDER.len()]);
     }
     (s.changed, s.from) = (now, None);

@@ -64,6 +64,8 @@ pub(crate) enum Call {
     DualSense = 27,
     MemoryWritable = 28,
     Rest = 29,
+    /// Returns once every present sent so far has its drawables (`present_later`).
+    PresentTaken = 30,
 }
 
 /// What [`super::Metal::rest`] does with a buffer's memory.
@@ -348,6 +350,15 @@ pub(crate) struct PresentArgs {
     /// counter's shader rows).
     pub(crate) pipes_left: u64,
     pub(crate) pipes_done: u64,
+    /// The drawables may come later (`present_later`).
+    pub(crate) later: u64,
+}
+
+/// `present_taken`'s.
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct PresentTakenArgs {
+    pub(crate) waited_ns: u64,
 }
 
 /// `resident`'s: the buffer wrapped without residency that is to be resident.
