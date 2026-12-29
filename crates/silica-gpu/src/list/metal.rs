@@ -1883,6 +1883,35 @@ impl Recording {
         }
     }
 
+    /// `SILICA_SUN_MASK`: the image the title's sun shadow programs write, kept by the bridge.
+    fn sun_mask(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::descriptor::View;
+        if !crate::sun_mask::on() || !p.stages.first().is_some_and(|s| crate::sun_mask::writes(&s.0.hash)) {
+            return;
+        }
+        let (slot, offset) = crate::sun_mask::MASK;
+        let Some(Root::Table(table)) = self.roots[1].get(usize::from(slot)) else { return };
+        let Some(pin) = crate::descriptor::view(table + u64::from(offset) * 4) else { return };
+        let placed = crate::descriptor::host::placed_texture(&pin);
+        let mask = match placed.as_ref().unwrap_or(&pin) {
+            &View::Unordered(r, ..) if r != 0 => r as This,
+            _ => return,
+        };
+        let Some(t) = crate::metal::texture::texture(mask) else { return };
+        if t.kind != crate::metal::texture::kind::TWO {
+            return;
+        }
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| {
+            tracing::info!(width = t.width, height = t.height, format = t.format, "SILICA_SUN_MASK: the first mask of the sun's shadow");
+        });
+        self.current.stream.barrier();
+        let size = u64::from(t.width) | (u64::from(t.height) << 32);
+        self.current.stream.clear_uav(crate::sun_mask::KEEP, t.handle, 0, size, 1, [0; 4]);
+        self.current.stream.barrier();
+        self.current.keep.push(t);
+    }
+
     /// Clears or scales the 3D ray-traced alpha-light volume right after
     /// `CS_SpatialFilterAlpha` (`SILICA_ALPHA_LIGHT`, matching `draw::State::alpha_light`).
     fn alpha_light(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
@@ -2737,6 +2766,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.arg_fixes = arg_fixes;
         r.ambient(p);
         r.alpha_light(p);
+        r.sun_mask(p);
     });
 }
 
@@ -3911,6 +3941,7 @@ impl Recording {
             self.arg_fixes = arg_fixes;
             self.ambient(p);
             self.alpha_light(p);
+            self.sun_mask(p);
             return true;
         }
         // Indirect RECTANGLE_LIST draws (indexed or non-indexed) with a vertex input layout:
