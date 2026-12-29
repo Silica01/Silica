@@ -5,12 +5,16 @@
 // From the two real frames, their depth and their motion (the vectors lie on the later frame's grid and point to the
 // earlier one, in pixels of the input; depth is reversed):
 //   fo_prep   each place takes the motion of the nearest thing about it; kept for the two presents after this one
-//   fo_lost   on foot: whether the title tells the player a motion that is far off, as it does now and then in a fast turn
+//   fo_lost   on foot: whether the title tells the player a motion that is far off, as it does now and then in a fast turn;
+//             and whether the camera jumped, a cut the title does not tell of
 //   fo_close  a wire is thinner than a place of the depth: closes the gaps between two pieces of one, whatever way it runs
 //   fo_shift  how far the camera went ahead, how long this step was against the one before it, and by how much its turn
 //             and its height changed
 //   fo_cam    the camera's way in both steps: what stands still in the world is moved by it, the road behind a fast car above all
 //   fo_car    while the camera swings or the car slides, and on foot: how what goes with the player, its shadow with it, moves
+//   fo_light  how light the ground is about the player's car, kept over some frames: its shadow stands still there while the
+//             road runs through, so that the shadow lies in one place even where it is in strips (a rear wing)
+//   fo_trust  whether that holds for these two frames; not where the light changes, under a bridge
 //   fo_rim    what lies fast on the screen: the darkened or reddened border, so that it does not travel with the world
 //   fo_splat  what lies where at the time between: the later frame's places moved back, the earlier one's moved on, nearest wins
 //   fo_field  the motion at that time and which of the frames shows the place; holes from what is about them,
@@ -211,6 +215,46 @@ static NSString *const fg_own_src =
     @"    return o.z > 0 && length(by_itself - with_car) < 1.0f * length(by_itself - o.xy / o.z);\n"
     @"}\n"
     @"// The same, but of what stands still it is known: by its way so far and its distance it is told from all else.\n"
+    @"// Whether something stands off the ground at a place: along a row the ground's distance runs evenly (its inverse), so what is\n"
+    @"// nearer than halfway between two places left and right of it is a thing: a part torn off, a leg, no shadow on the road.\n"
+    @"static bool raised(texture2d<float, access::read> D, float2 at, float2 in_size)\n"
+    @"{\n"
+    @"    float mine = exp2(-D.read(uint2(clamp(at, float2(0), in_size - 1))).z);\n"
+    @"    for (float d = 12; d < 100; d *= 2) {\n"
+    @"        float2 l = at - float2(d, 0), m = at + float2(d, 0);\n"
+    @"        if (l.x < 0 || m.x >= in_size.x) break;\n"
+    @"        if (mine > 1.004f * 0.5f * (exp2(-D.read(uint2(l)).z) + exp2(-D.read(uint2(m)).z))) return true;\n"
+    @"    }\n"
+    @"    return false;\n"
+    @"}\n"
+    @"// A part torn off or someone thrown moves, and yet the title gives them the vector of what stands still. The other frame\n"
+    @"// tells: where they would stand it has only what lies behind, or has them there as far off as they are now, though the\n"
+    @"// camera went on. `at` in `D`, `to` in `O` at the distance `z`. Where they go nobody knows: they are shown where a frame has\n"
+    @"// them, whole, not in pieces of both.\n"
+    @"static bool astray(texture2d<float, access::read> D, texture2d<float, access::read> O, constant Args &a, float2 at, float2 to, float z)\n"
+    @"{\n"
+    @"    float mine = D.read(uint2(at)).z, lz = log2(max(z, 1e-3f));\n"
+    @"    if (mine > 9 || !in(to, a)) return false;\n"
+    @"    float there = O.read(uint2(to)).z;\n"
+    @"    if (there < lz + 0.05f) {\n"
+    @"        if (fabs(there - mine) > 0.06f || fabs(lz - mine) < 0.10f) return false;\n"
+    @"        return raised(D, at, a.in_size);\n"
+    @"    }\n"
+    @"    const float2 by[4] = { float2(2, 0), float2(-2, 0), float2(0, 2), float2(0, -2) };\n"
+    @"    for (int k = 0; k < 4; k++) if (!in(to + by[k], a) || O.read(uint2(to + by[k])).z < lz + 0.05f) return false;\n"
+    @"    return raised(D, at, a.in_size);\n"
+    @"}\n"
+    @"// The same for a place of the frame before that was foretold to stand still.\n"
+    @"static bool astray_too(texture2d<float, access::read> A, texture2d<float, access::read> B, constant Args &a, constant float2 *found, uint2 g)\n"
+    @"{\n"
+    @"    constant float4 *cam = (constant float4 *)found + 8;\n"
+    @"    float2 at = float2(g) + 0.5f;\n"
+    @"    float z = exp2(B.read(g).z);\n"
+    @"    float3 o;\n"
+    @"    if (cam[9].x < 1 || cam[10].x < 1 || !stands(cam + 6, at, z, B.read(g).xy, a, o)) return false;\n"
+    @"    o = seen_from(cam + 3, at, z, a);\n"
+    @"    return o.z > 0.02f * z && astray(B, A, a, at, o.xy / o.z, o.z);\n"
+    @"}\n"
     @"static On on(texture2d<float, access::read> B, texture2d<float, access::read> C, constant Args &a, constant float2 *found, uint2 g)\n"
     @"{\n"
     @"    constant float4 *cam = (constant float4 *)found + 8;\n"
@@ -244,7 +288,7 @@ static NSString *const fg_own_src =
     @"    return r;\n"
     @"}\n"
     @"// A place of the next frame: its vector, the part of it up to the time between, and whether the frame before shows it.\n"
-    @"struct Way { float2 m; float h; bool seen; };\n"
+    @"struct Way { float2 m; float h; bool seen, stays; };\n"
     @"static Way way(texture2d<float, access::read> A, texture2d<float, access::read> B, texture2d<float, access::read> C,\n"
     @"               constant Args &a, constant float2 *found, uint2 g)\n"
     @"{\n"
@@ -253,10 +297,19 @@ static NSString *const fg_own_src =
     @"    Way r;\n"
     @"    r.m = v.xy;\n"
     @"    r.seen = false;\n"
+    @"    r.stays = false;\n"
     @"    float2 at = float2(g) + 0.5f, b = at + r.m;\n"
     @"    float z = exp2(v.z), zb = max(z + found[2].x, 0.3f * z);\n"
     @"    float3 w;\n"
-    @"    if (cam[9].x > 0 && stands(cam, at, z, r.m, a, w)) zb = w.z;\n"
+    @"    if (cam[9].x > 0 && stands(cam, at, z, r.m, a, w)) {\n"
+    @"        zb = w.z;\n"
+    @"        if (astray(A, B, a, at, b, zb)) {\n"
+    @"            r.m = 0;\n"
+    @"            r.h = 1 - a.t;\n"
+    @"            r.stays = true;\n"
+    @"            return r;\n"
+    @"        }\n"
+    @"    }\n"
     @"    constant float4 *ride = (constant float4 *)found + RIDE;\n"
     @"    if (ride[9].x > 0 && in(b, a)) {\n"
     @"        float3 v = by(ride, space(at, z, a));\n"
@@ -365,7 +418,14 @@ static NSString *const fg_own_src =
     @"// are, the motion is wrong. found[LOST]: x whether, yz the motion told. fo_close then has these places stand still, which\n"
     @"// is right to a few pixels: the view turns about the player.\n"
     @"constant int LOST = 31;\n"
+    @"// A cut the title does not tell of: the camera is somewhere else at once, and a frame between would be torn from both. Of 256\n"
+    @"// places all over the picture few find anything near their own distance where their motion leads, or few their colour (168\n"
+    @"// pairs of frames of the title: never under 0.36 and 0.60, in fast swings too). found[CUT]: x now, y the time before.\n"
+    @"// fo_make then shows the real frame that is nearer in time.\n"
+    @"constant int CUT = 32;\n"
     @"kernel void fo_lost(\n"
+    @"    texture2d<float, access::sample> before [[texture(1)]],\n"
+    @"    texture2d<float, access::sample> next [[texture(2)]],\n"
     @"    texture2d<float, access::read> raw [[texture(5)]],\n"
     @"    texture2d<float, access::read> B [[texture(6)]],\n"
     @"    constant Args &a [[buffer(0)]],\n"
@@ -379,14 +439,27 @@ static NSString *const fg_own_src =
     @"    float4 v = raw.read(g);\n"
     @"    float2 b = float2(g) + 0.5f + v.xy;\n"
     @"    bool player = v.z < 5.95f;\n"
-    @"    how[t] = !player ? 0 : 1 + 2 * (in(b, a) && fabs(B.read(uint2(max(b, 0.0f))).z - v.z) < 0.085f) + 4 * (fabs(B.read(g).z - v.z) < 0.085f);\n"
+    @"    int seen = !player ? 0 : 1 + 2 * (in(b, a) && fabs(B.read(uint2(max(b, 0.0f))).z - v.z) < 0.085f) + 4 * (fabs(B.read(g).z - v.z) < 0.085f);\n"
+    @"    constexpr sampler LIN(filter::linear, address::clamp_to_edge);\n"
+    @"    float2 c = floor((float2(t % 16, t / 16) + 0.5f) / 16 * a.in_size) + 0.5f;\n"
+    @"    float4 w = raw.read(uint2(c));\n"
+    @"    float2 to = c + w.xy;\n"
+    @"    if (w.z < 17 && in(to, a)) {\n"
+    @"        float3 off = fabs(clamp(next.sample(LIN, c / a.in_size, level(0)).rgb, 0, 1) - clamp(before.sample(LIN, to / a.in_size, level(0)).rgb, 0, 1));\n"
+    @"        seen += 8 + 16 * (fabs(B.read(uint2(to)).z - w.z) < 0.5f) + 32 * (max3(off.x, off.y, off.z) < 0.12f);\n"
+    @"    }\n"
+    @"    how[t] = seen;\n"
     @"    x[t] = player ? v.x : 1e9f;\n"
     @"    float mx = middle(x, res, 0, t, x[t]);\n"
     @"    x[t] = player ? v.y : 1e9f;\n"
     @"    float my = middle(x, res, 1, t, x[t]);\n"
     @"    if (t) return;\n"
-    @"    int all_of = 0, told = 0, still = 0;\n"
-    @"    for (int k = 0; k < 256; k++) { int h = int(how[k]); all_of += h & 1; told += h >> 1 & 1; still += h >> 2 & 1; }\n"
+    @"    int all_of = 0, told = 0, still = 0, solid = 0, near = 0, same = 0;\n"
+    @"    for (int k = 0; k < 256; k++) {\n"
+    @"        int h = int(how[k]);\n"
+    @"        all_of += h & 1; told += h >> 1 & 1; still += h >> 2 & 1; solid += h >> 3 & 1; near += h >> 4 & 1; same += h >> 5 & 1;\n"
+    @"    }\n"
+    @"    found[CUT] = float4(solid >= 60 && (near < 0.33f * solid || same < 0.56f * solid), found[CUT].x, near, same);\n"
     @"    found[LOST] = float4(all_of >= 40 && told * 5 < all_of && still * 5 > all_of * 2 && length(float2(mx, my)) > 40, mx, my, 0);\n"
     @"}\n"
     @"// The camera's way between two frames from 256 places, a group for each of the two steps: least squares over how it turned\n"
@@ -660,9 +733,16 @@ static NSString *const fg_own_src =
     @"    int fits = 0, all_of = 0;\n"
     @"    float3 car = 0, way = 0;\n"
     @"    for (int i = 0; i < 256; i++) { all_of += off[i].w >= 0; if (off[i].w > 0) { fits++; car += off[i].xyz; way += turned[i].xyz; } }\n"
+    @"    if (all_of >= 12 && size_of >= 12) out[9].z = 1; // too large for someone on foot, whatever it is\n"
     @"    // On foot (fg_ride finds no car): arms and legs go their own ways and no one turn fits them. The shadow goes over the\n"
     @"    // ground with the player and does not turn with them: the camera's own turn, about the player.\n"
     @"    bool walks = found[0].z < 0 || found[LOST].x > 0;\n"
+    @"    if (!walks && all_of >= 12) {\n"
+    @"        // Seen from above fg_ride takes someone on foot for a car. How far the player went over the ground tells, in near planes,\n"
+    @"        float4 o = float4(body / eye, 1);\n"
+    @"        float3 stood = float3(dot(cam[0], o), dot(cam[1], o), dot(cam[2], o)) * eye, went = float3(dot(cam_turn[0], body), dot(cam_turn[1], body), dot(cam_turn[2], body)) + foot;\n"
+    @"        walks = fits < 0.85f * all_of && length(stood - went) < 4.0f; // and a car moves as one piece\n"
+    @"    }\n"
     @"    if (walks) walks = size_of < 12; // near planes: in the title 6 to 9 for a person, 18 to 23 for a car\n"
     @"    if (walks) {\n"
     @"        if (all_of < 12) return;\n"
@@ -727,7 +807,11 @@ static NSString *const fg_own_src =
     @"    float far = A.read(g).z;\n"
     @"    if (far < SKY) far += log2(clamp(a.t / max(1 - r.h, 1e-3f), 0.25f, 8.0f));\n"
 
-    @"    if (in(h, a)) atomic_fetch_max_explicit(&mid[uint(h.y) * w + uint(h.x)], word_of(far, i, bits), memory_order_relaxed);\n"
+    @"    if (in(h, a) && !(r.stays && a.t < 0.5f)) atomic_fetch_max_explicit(&mid[uint(h.y) * w + uint(h.x)], word_of(far, i, bits), memory_order_relaxed);\n"
+    @"    if (astray_too(A, B, a, found, g)) {\n"
+    @"        if (a.t < 0.5f) atomic_fetch_max_explicit(&mid[n + i], word_of(B.read(g).z, i, bits), memory_order_relaxed);\n"
+    @"        return;\n"
+    @"    }\n"
     @"    On o = on(B, C, a, found, g);\n"
     @"    if (!in(o.mid, a)) return;\n"
     @"    bool still = false;\n"
@@ -790,7 +874,7 @@ static NSString *const fg_own_src =
     @"    if (key && old) {\n"
     @"        uint i = place_of(old, bits);\n"
     @"        if (near_of(old, bits) <= near_of(key, bits) + 8) old = 0;\n"
-    @"        else if (On o = on(B, C, a, found, uint2(i % w, i / w)); o.rides ? false : near_of(old, bits) <= near_of(key, bits) + 36 || o.in_n) old = 0;\n"
+    @"        else if (On o = on(B, C, a, found, uint2(i % w, i / w)); o.rides || astray_too(A, B, a, found, uint2(i % w, i / w)) ? false : near_of(old, bits) <= near_of(key, bits) + 36 || o.in_n) old = 0;\n"
     @"    }\n"
     @"    if (key && !old) {\n"
     @"        uint i = place_of(key, bits);\n"
@@ -880,7 +964,7 @@ static NSString *const fg_own_src =
     @"        side = k ? -away[1] : away[0];\n"
     @"    }\n"
     @"    if (best == ~0u && !old) { field.write(float4(0, 0, 1 - a.t, 1), g); return; }\n"
-    @"    Way r = { 0, 1 - a.t, false };\n"
+    @"    Way r = { 0, 1 - a.t, false, false };\n"
     @"    float2 y = 0;\n"
     @"    if (best != ~0u) {\n"
     @"        uint i = place_of(best, bits);\n"
@@ -894,6 +978,7 @@ static NSString *const fg_own_src =
     @"        uint i = place_of(old, bits);\n"
     @"        uint2 p = uint2(i % w, i / w);\n"
     @"        On o = on(B, C, a, found, p);\n"
+    @"        if (astray_too(A, B, a, found, p)) { field.write(float4((float2(p) - float2(g)) / a.t, 1 - a.t, 3), g); return; }\n"
     @"        uint like = ~0u, lz = near_of(old, bits);\n"
     @"        for (int k = 0; k < 8; k++)\n"
     @"            if (got[k] && (like == ~0u || absdiff(near_of(got[k], bits), lz) < absdiff(near_of(like, bits), lz))) like = got[k];\n"
@@ -1334,18 +1419,149 @@ static NSString *const fg_own_src =
     @"    float f = w - 1;\n"
     @"    return f < 0.45f ? 0 : f < 0.72f ? (f - 0.5f) * 5 : (0.75f - f) * 5;\n"
     @"}\n"
+    @"// How light the ground is about the player's car, as the car sees it: its shadow stands still there while the road runs\n"
+    @"// through below, so over some frames the road's own look goes and the shadow stays. A frame's screen, xyz the logarithm of\n"
+    @"// the light, w how many frames are in it. The ground a place shows was seen in the frame before as well, at another place\n"
+    @"// of the memory: how much lighter or darker than usual it was there, a line or a stain, does not count here.\n"
+    @"static float3 linear(float3 c) { return pow(max(c, 0.004f), 2.2f); }\n"
+    @"static float3 log_at(texture2d<float, access::sample> t, float2 uv, float2 px)\n"
+    @"{\n"
+    @"    float3 c = 0;\n"
+    @"    for (int i = 0; i < 4; i++) c += linear(t.sample(S, uv + float2(i & 1 ? 1 : -1, i & 2 ? 1 : -1) * 1.5f * px).xyz);\n"
+    @"    return log(0.25f * c);\n"
+    @"}\n"
+    @"// The memory at a place, of what was ground there alone. w: 0 if it does not know the place.\n"
+    @"static float4 light_at(texture2d<float, access::sample> light, float2 uv, float least)\n"
+    @"{\n"
+    @"    float2 size = float2(light.get_width(), light.get_height()), f = uv * size - 0.5f, i = floor(f), k = f - i;\n"
+    @"    float4 all_of = 0;\n"
+    @"    float sum = 0;\n"
+    @"    if (!inside(uv)) return 0;\n"
+    @"    for (int t = 0; t < 4; t++) {\n"
+    @"        float2 o = float2(t & 1, t >> 1), w = mix(1 - k, k, o);\n"
+    @"        float4 l = light.read(uint2(clamp(i + o, float2(0), size - 1)));\n"
+    @"        if (l.w < least) continue;\n"
+    @"        all_of += w.x * w.y * l;\n"
+    @"        sum += w.x * w.y;\n"
+    @"    }\n"
+    @"    return sum > 0.2f ? all_of / sum : 0;\n"
+    @"}\n"
+    @"// How much the remembered light changes about a place: there lies the rim of a shadow, soft and never quite where it is remembered.\n"
+    @"static float rim_at(texture2d<float, access::sample> light, float2 uv)\n"
+    @"{\n"
+    @"    float2 px = 3.0f / float2(light.get_width(), light.get_height());\n"
+    @"    float least = 1e9f, most = -1e9f;\n"
+    @"    for (int i = 0; i < 9; i++) {\n"
+    @"        float4 l = light_at(light, uv + px * float2(i % 3 - 1, i / 3 - 1), 1.0f);\n"
+    @"        if (l.w < 1) continue;\n"
+    @"        float b = dot(l.xyz, float3(0.3f, 0.6f, 0.1f));\n"
+    @"        least = min(least, b);\n"
+    @"        most = max(most, b);\n"
+    @"    }\n"
+    @"    return smoothstep(0.5f, 1.2f, most - least);\n"
+    @"}\n"
+    @"kernel void fo_light(\n"
+    @"    texture2d<float, access::sample> before [[texture(1)]],\n"
+    @"    texture2d<float, access::sample> next [[texture(2)]],\n"
+    @"    texture2d<float, access::read> A [[texture(3)]],\n"
+    @"    texture2d<float, access::write> light [[texture(4)]],\n"
+    @"    texture2d<float, access::sample> was [[texture(5)]],\n"
+    @"    constant Args &a [[buffer(0)]],\n"
+    @"    constant float2 *found [[buffer(1)]],\n"
+    @"    uint2 g [[thread_position_in_grid]])\n"
+    @"{\n"
+    @"    constant float4 *ride = (constant float4 *)found + RIDE;\n"
+    @"    float2 at = float2(g) + 0.5f, uv = at / a.in_size, px = 1 / float2(next.get_width(), next.get_height());\n"
+    @"    float4 v = A.read(g), l = 0;\n"
+    @"    bool on = ride[9].x > 0;\n"
+    @"    if (uv.y > 0.4f && (on || found[1].x >= 0) && ride[9].y != 2 && v.z < SKY && !any(((constant float4 *)found)[CUT].xy > 0)) {\n"
+    @"        float2 back = on ? on_picture(by(ride, space(at, exp2(v.z), a)), a) / a.in_size : uv + found[0], from = (at + v.xy) / a.in_size;\n"
+    @"        // What stands still in the world: the road, not another car.\n"
+    @"        constant float4 *cam = (constant float4 *)found + 8;\n"
+    @"        float4 p = float4(space(at, exp2(v.z), a), 1);\n"
+    @"        float3 w = float3(dot(cam[0], p), dot(cam[1], p), dot(cam[2], p));\n"
+    @"        bool still = cam[9].x > 0 && w.z > 0 && length(on_picture(w, a) - at - v.xy) < 1.5f + 0.04f * length(v.xy);\n"
+    @"        if (still && length((back - from) * a.in_size) > 4) {\n"
+    @"            float3 now = log_at(next, uv, px);\n"
+    @"            l = float4(now, 1);\n"
+    @"            float4 old = light_at(was, back, 1), there = light_at(was, from, 1);\n"
+    @"            const float3 y = float3(0.3f, 0.6f, 0.1f);\n"
+    @"            float3 seen = now;\n"
+    @"            bool shaded = false;\n"
+    @"            if (there.w >= 1) {\n"
+    @"                float3 had = log_at(before, from, px) - there.xyz; // the road's own look\n"
+    @"                shaded = dot(had, y) < -1.0f;\n"
+    @"                float far = fabs(dot(had, y));\n"
+    @"                seen = mix(now - had, now, 0.3f * (1 - smoothstep(0.5f, 1.5f, far)));\n"
+    @"            }\n"
+    @"            if (old.w >= 1) {\n"
+    @"                // Much darker than remembered: the shade of a bridge or a house, where the car has none of its own. The\n"
+    @"                // memory waits for the sun, for some frames. Much lighter: it was made in such a shade.\n"
+    @"                float off = dot(seen - old.xyz, y), up = dot(now - old.xyz, y);\n"
+    @"                if (up > 2.0f) l = float4(now, 1);\n"
+    @"                else if (shaded || off < -1.0f) l = old.w > 2 ? float4(old.xyz, old.w - 1) : float4(now, 1);\n"
+    @"                else l = float4(mix(old.xyz, seen, max(1 / (old.w + 1), 0.15f)), min(old.w + 1, 8.0f));\n"
+    @"            } else l.xyz = seen;\n"
+    @"        }\n"
+    @"    }\n"
+    @"    light.write(l, g);\n"
+    @"}\n"
+    @"// Whether the memory holds for these two frames: looked at in 256 places about the car. Where the light changes, under a\n"
+    @"// bridge or in and out of the shade of houses, it does not, and the picture is made without it.\n"
+    @"constant int TRUST = 33;\n"
+    @"kernel void fo_trust(\n"
+    @"    texture2d<float, access::sample> before [[texture(1)]],\n"
+    @"    texture2d<float, access::sample> next [[texture(2)]],\n"
+    @"    texture2d<float, access::read> A [[texture(3)]],\n"
+    @"    texture2d<float, access::sample> light [[texture(4)]],\n"
+    @"    constant Args &a [[buffer(0)]],\n"
+    @"    device float4 *found [[buffer(1)]],\n"
+    @"    uint me [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint row [[simdgroup_index_in_threadgroup]],\n"
+    @"    uint rows [[simdgroups_per_threadgroup]], threadgroup float *x [[threadgroup(0)]])\n"
+    @"{\n"
+    @"    device float4 *ride = found + RIDE;\n"
+    @"    float2 px = 1 / float2(next.get_width(), next.get_height()), uv = float2(0.2f, 0.5f) + float2(0.6f, 0.49f) * (float2(me % 16, me / 16) + 0.5f) / 16;\n"
+    @"    float4 v = A.read(uint2(uv * a.in_size)), l = light.read(uint2(uv * a.in_size));\n"
+    @"    float ground = 0, bad = 0;\n"
+    @"    if (l.w >= 1) {\n"
+    @"        ground = 1;\n"
+    @"        bad = l.w < 2.0f;\n"
+    @"        float2 back = uv + float2(found[0].xy);\n"
+    @"        if (ride[9].x > 0) {\n"
+    @"            float3 p = space(uv * a.in_size, exp2(v.z), a);\n"
+    @"            back = on_picture(float3(dot(ride[0], float4(p, 1)), dot(ride[1], float4(p, 1)), dot(ride[2], float4(p, 1))), a) / a.in_size;\n"
+    @"        }\n"
+    @"        if (inside(back)) {\n"
+    @"            const float3 y = float3(0.3f, 0.6f, 0.1f);\n"
+    @"            float d = dot(log_at(next, uv, 3 * px) - l.xyz, y), e = dot(log_at(before, back, 3 * px) - l.xyz, y);\n"
+    @"            if ((d * e > 0 && min(fabs(d), fabs(e)) > 0.6f) || min(d, e) < -1.5f) bad = 1;\n"
+    @"        }\n"
+    @"    }\n"
+    @"    x[me] = ground;\n"
+    @"    x[me + 256] = bad;\n"
+    @"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    @"    if (me) return;\n"
+    @"    float n = 0, b = 0;\n"
+    @"    for (int i = 0; i < 256; i++) { n += x[i]; b += x[i + 256]; }\n"
+    @"    found[TRUST] = float4(n > 30 ? 1 - smoothstep(0.08f, 0.2f, b / n) : 0, n, b, 0);\n"
+    @"}\n"
     @"kernel void fo_make(\n"
     @"    texture2d<float, access::write> out [[texture(0)]],\n"
     @"    texture2d<float, access::sample> before [[texture(1)]],\n"
     @"    texture2d<float, access::sample> next [[texture(2)]],\n"
     @"    texture2d<float, access::read> A [[texture(3)]],\n"
     @"    texture2d<float, access::read> B [[texture(6)]],\n"
+    @"    texture2d<float, access::sample> light [[texture(4)]],\n"
     @"    texture2d<float, access::read> field [[texture(9)]],\n"
     @"    constant Args &a [[buffer(0)]],\n"
     @"    constant float2 *found [[buffer(1)]],\n"
     @"    uint2 g [[thread_position_in_grid]])\n"
     @"{\n"
     @"    float2 size = float2(out.get_width(), out.get_height()), px = 1 / size, uv = (float2(g) + 0.5f) * px, to = 1 / a.in_size;\n"
+    @"    if (any(((constant float4 *)found)[CUT].xy > 0)) {\n"
+    @"        out.write(float4((a.t < 0.5f ? before : next).sample(S, uv, level(0)).rgb, 1), g);\n"
+    @"        return;\n"
+    @"    }\n"
     @"    float2 f = uv * a.in_size - 0.5f;\n"
     @"    constant float4 *rim = (constant float4 *)(found + 8);\n"
     @"    int2 i = int2(floor(f)), top = int2(a.in_size) - 1;\n"
@@ -1446,11 +1662,16 @@ static NSString *const fg_own_src =
     @"    Shadow s = shadow_at(A, B, a, found, uv, p, q, part, who == 3);\n"
     @"    // Where the shadow of the player's car may lie.\n"
     @"    bool ground = uv.y >= 0.5f && (found[1].x >= 0 || s.on) && ((constant float4 *)found)[RIDE + 9].y != 2;\n"
+    @"    bool thing = ground && who <= 3 && (who == 3 ? raised(B, p * a.in_size, a.in_size) : raised(A, q * a.in_size, a.in_size));\n"
+    @"    if (thing) ground = false;\n"
+    @"    bool foot = s.on ? ((constant float4 *)found)[RIDE + 9].y == 2 && ((constant float4 *)found)[RIDE + 9].w < 0.85f : found[1].x < 0 && ((constant float4 *)found)[RIDE + 9].z == 0; // the player is in no car\n"
     @"    if (inside(p) && inside(q)) {\n"
     @"        float3 b = to_here(sharp(before, p, size), p, uv, rim), n = to_here(sharp(next, q, size), q, uv, rim), e = fabs(b - n);\n"
     @"        c = who == 1 ? mix(b, n, a.t) : who == 3 ? b : n;\n"
+    @"        if (thing && who == 1) c = mix(c, n, smoothstep(0.15f, 0.3f, max3(e.x, e.y, e.z)));\n"
     @"        float rode = 0; // how far this place follows another motion than its own\n"
-    @"        if (who != 1) c = ridden(before, next, a, found, uv, size, c, float2(0.35f, 0.7f), s, who == 3 ? p : q, who == 3);\n"
+    @"        if (who != 1 && !thing) c = ridden(before, next, a, found, uv, size, c, float2(0.35f, 0.7f), s, who == 3 ? p : q, who == 3);\n"
+    @"        else if (who != 1) { }\n"
     @"        else if (sky && max3(e.x, e.y, e.z) > 0.03f) {\n"
     @"            // Something thin before the sky in one of them alone, a wire that has moved on: the other shows the sky.\n"
     @"            float3 bb = 0, nn = 0;\n"
@@ -1467,7 +1688,7 @@ static NSString *const fg_own_src =
     @"            // about the player's car: its shadow rides with it (fg_ride).\n"
     @"            float2 car = found[0], reach = found[1];\n"
     @"            float wide = reach.x + reach.y, off = uv.x - 0.5f;\n"
-    @"            bool by_car = reach.x >= 0 && uv.y >= 0.5f && max(-off - reach.x, off - reach.y) < 2.6f * wide;\n"
+    @"            bool by_car = !thing && reach.x >= 0 && uv.y >= 0.5f && max(-off - reach.x, off - reach.y) < 2.6f * wide;\n"
     @"            // The soft rim of a shadow differs too little to be judged by itself and would stay, a thin line about where the\n"
     @"            // shadow was: judged by the place beside it that differs most (`by`).\n"
     @"            float2 by = 0;\n"
@@ -1489,18 +1710,28 @@ static NSString *const fg_own_src =
     @"            // In the shadow of the car in one of them and in the light in the other: as the place is now.\n"
     @"            float2 fore = a.t * car, aft = (a.t - 1) * car;\n"
     @"            if (!s.on) { s.p = uv + fore; s.q = uv + aft; s.pb = p + fore; s.qb = p + aft; s.pn = q + fore; s.qn = q + aft; }\n"
-    @"            else by_car = s.near > 0 && inside(s.p) && inside(s.q);\n"
+    @"            else by_car = !thing && s.near > 0 && inside(s.p) && inside(s.q);\n"
     @"            float lb = by_car ? lit(before, next, s.pb + by, s.qb + by, px) : 0, ln = by_car ? lit(before, next, s.pn + by, s.qn + by, px) : 0;\n"
     @"            float light = dot(n - b, float3(0.3f, 0.6f, 0.1f));\n"
     @"            bool shaded = by_car && fabs(ln - lb) > 0.04f * dark && (ln - lb) * light > 0;\n"
     @"            // Farther off only what is plainly a shadow, not the side of another car.\n"
     @"            if (shaded && !s.on && max(-off - reach.x, off - reach.y) >= wide) shaded = fabs(ln - lb) > (beside ? 0.04f : 0.1f) * dark && shade(b, n);\n"
+    @"            // On foot the player's own shadow lies among those of leaves, and pieces of one taken for the other fray both: all\n"
+    @"            // of them whole, as the nearer frame has them (below).\n"
+    @"            bool whole = false;\n"
+    @"            if (foot && shade(b, n)) {\n"
+    @"                constant float4 *cam = (constant float4 *)found + 8;\n"
+    @"                float2 at = q * a.in_size;\n"
+    @"                float3 o;\n"
+    @"                whole = cam[9].x > 0 && stands(cam, at, exp2(A.read(uint2(clamp(at, float2(0), a.in_size - 1))).z), (p - q) * a.in_size, a, o);\n"
+    @"                if (whole) shaded = false;\n"
+    @"            }\n"
     @"            if (shaded) {\n"
     @"                rode = 1;\n"
     @"                bool soft = ((constant float4 *)found)[RIDE + 9].y == 2;\n"
     @"                float now = soft ? lit(before, next, s.p, s.q, px) : lit(before, next, s.p, s.q, px), part = (now - lb) / (ln - lb);\n"
     @"                c = mix(b, n, soft ? saturate(part) : smoothstep(0.2f, 0.8f, part));\n"
-    @"            } else if (road > 0.12f * dark) for (int t = 0; t < 9; t++) {\n"
+    @"            } else if (!whole && road > 0.12f * dark) for (int t = 0; t < 9; t++) {\n"
     @"                float4 o = float4(car * a.in_size, 1 - a.t, 1);\n"
     @"                if (t == 8 && (!by_car || (!s.on && max(-off - reach.x, off - reach.y) >= wide))) break;\n"
     @"                int r = t < 4 ? 20 : 60;\n"
@@ -1523,6 +1754,17 @@ static NSString *const fg_own_src =
     @"                }\n"
     @"            }\n"
     @"        }\n"
+    @"        if (foot && who == 1 && !sky && rode < 1) {\n"
+    @"            // Ground and walls that stand still, and yet the frames differ: the shadow of leaves in the wind lies elsewhere in\n"
+    @"            // each. It has no motion of its own to go by, and mixed it lies there twice and washed out, sharp again in the next\n"
+    @"            // real frame: that flickers. So it is as the nearer frame has it.\n"
+    @"            constant float4 *cam = (constant float4 *)found + 8;\n"
+    @"            float differs = max3(e.x, e.y, e.z) / dim(b, n);\n"
+    @"            float3 o;\n"
+    @"            float2 at = q * a.in_size;\n"
+    @"            if (differs > 0.06f && cam[9].x > 0 && stands(cam, at, exp2(A.read(uint2(clamp(at, float2(0), a.in_size - 1))).z), (p - q) * a.in_size, a, o))\n"
+    @"                c = mix(c, a.t < 0.5f ? b : n, smoothstep(0.06f, 0.14f, differs) * (1 - rode));\n"
+    @"        }\n"
     @"        if (who == 1 && !sky) c = mix(c, lean > 0 ? n : b, fabs(lean) * (1 - rode));\n"
     @"        // Where one of the frames ends the other takes over bit by bit: the title darkens its picture toward the border.\n"
     @"        float2 half_way = 0.5f * (p - q);\n"
@@ -1534,7 +1776,58 @@ static NSString *const fg_own_src =
     @"        bool later = inside(q) || who == 4 || who == 2;\n"
     @"        float2 at = clamp(later ? q : p, px, 1 - px);\n"
     @"        c = to_here(later ? sharp(next, at, size) : sharp(before, at, size), at, uv, rim);\n"
-    @"        c = ridden(before, next, a, found, uv, size, c, float2(0.2f, 0.45f), s, at, !later);\n"
+    @"        if (!thing) c = ridden(before, next, a, found, uv, size, c, float2(0.2f, 0.45f), s, at, !later);\n"
+    @"    }\n"
+    @"    float about = s.on ? s.near : 1 - smoothstep(0.55f * (found[1].x + found[1].y), 0.85f * (found[1].x + found[1].y), max(0.5f - uv.x - found[1].x, uv.x - 0.5f - found[1].y));\n"
+    @"    about *= ((constant float4 *)found)[TRUST].x;\n"
+    @"    if (ground && !sky && who <= 3 && about > 0) {\n"
+    @"        // The shadow of the player's car, by how light it is where this ground lay about the car and where it lies now.\n"
+    @"        float4 l0 = light_at(light, s.on ? s.q : uv - (1 - a.t) * found[0], 2.0f);\n"
+    @"        bool ib = inside(p) && who != 2, in_n = inside(q) && who != 3;\n"
+    @"        float2 r1 = s.on ? s.qb : p - found[0];\n"
+    @"        float4 l1 = light_at(light, r1, 2.0f), l2 = light_at(light, q, 2.0f);\n"
+    @"        ib = ib && l1.w >= 2.0f;\n"
+    @"        in_n = in_n && l2.w >= 2.0f;\n"
+    @"        if (l0.w >= 2.0f && (ib || in_n)) {\n"
+    @"            const float3 y = float3(0.3f, 0.6f, 0.1f);\n"
+    @"            float3 d1 = l0.xyz - l1.xyz, d2 = l0.xyz - l2.xyz;\n"
+    @"            d1 *= smoothstep(0.06f, 0.2f, fabs(dot(d1, y)));\n"
+    @"            d2 *= smoothstep(0.06f, 0.2f, fabs(dot(d2, y)));\n"
+    @"            float w = !ib ? 1 : !in_n ? 0 : a.t;\n"
+    @"            // Another shade lies on this ground, of a bridge or a house: the car's own is not seen there and it stays as it is.\n"
+    @"            // Known from the frame that has it out of the car's shadow; if neither has, from what both show at this place now.\n"
+    @"            float3 s1 = log_at(before, p, px) - l1.xyz, s2 = log_at(next, q, px) - l2.xyz;\n"
+    @"            float e1 = ib ? dot(s1, y) : 0, e2 = in_n ? dot(s2, y) : 0;\n"
+    @"            float sun = 1 - smoothstep(0.8f, 1.4f, -min(e1, e2));\n"
+    @"            if (max(dot(d1, y) * float(ib), dot(d2, y) * float(in_n)) > 0.5f) {\n"
+    @"                float2 b0 = s.on ? s.p : uv + a.t * found[0], n0 = s.on ? s.q : uv - (1 - a.t) * found[0];\n"
+    @"                float e3 = dot(log_at(before, b0, px) - l0.xyz, y), e4 = dot(log_at(next, n0, px) - l0.xyz, y);\n"
+    @"                sun *= 1 - smoothstep(0.8f, 1.4f, -max(e3, e4));\n"
+    @"            }\n"
+    @"            about *= sun;\n"
+    @"            // Out of the deep shade a place would have to be made many times lighter, and its grain with it: rather the frame\n"
+    @"            // that has it in the light, and where neither has, what the ground looks like there on the whole.\n"
+    @"            float g1 = dot(d1, y), g2 = dot(d2, y);\n"
+    @"            if (ib && in_n) {\n"
+    @"                float k1 = (1 - w) * exp(-max(g1, 0.0f)), k2 = w * exp(-max(g2, 0.0f));\n"
+    @"                w = k2 / (k1 + k2);\n"
+    @"            }\n"
+    @"            // On the rim of the shadow a frame is not relit: the other has the place clear of it, or else the memory tells.\n"
+    @"            float m1 = ib ? rim_at(light, r1) : 1, m2 = in_n ? rim_at(light, q) : 1;\n"
+    @"            float h1 = (1 - w) * (1 - m1), h2 = w * (1 - m2), rim = saturate(1 - h1 - h2);\n"
+    @"            if (ib && in_n) {\n"
+    @"                rim = min(m1, m2);\n"
+    @"                float n1 = (1 - w + 0.05f) * (1.001f - m1), n2 = (w + 0.05f) * (1.001f - m2);\n"
+    @"                w = mix(w, n2 / (n1 + n2), max(m1, m2));\n"
+    @"            }\n"
+    @"            float rise = mix(g1, g2, w);\n"
+    @"            float3 o = (1 - w) * (ib ? linear(sharp(before, p, size)) * exp(d1) : 0) + w * (in_n ? linear(sharp(next, q, size)) * exp(d2) : 0);\n"
+    @"            o = mix(o, exp(l0.xyz), max(rim, smoothstep(1.5f, 3.0f, rise)));\n"
+    @"            // What is made without it is sharper where it is right: the memory only mends what is plainly wrong.\n"
+    @"            float near_rim = max(ib ? m1 : 0, in_n ? m2 : 0) * (1 - rim_at(light, s.on ? s.q : uv - (1 - a.t) * found[0]));\n"
+    @"            about *= smoothstep(mix(0.4f, 0.2f, near_rim), mix(0.9f, 0.5f, near_rim), fabs(dot(log(max(o, 0.0001f)) - log(linear(c)), y)));\n"
+    @"            c = mix(c, pow(o, 1 / 2.2f), about);\n"
+    @"        }\n"
     @"    }\n"
     @"    // Behind the player's car the next frame shows the ground down to where its border was, and the one before what lies\n"
     @"    // below: no place in both, so each is mirrored a little into the other.\n"
@@ -1563,15 +1856,17 @@ static NSString *const fg_own_src =
 
 // fg_edge_args and when the frame is, between 0 (the one before) and 1 (the next).
 struct fo_args { struct fg_edge_args edge; float t, eye; };
-enum { FO_PREP, FO_LOST, FO_CLOSE, FO_CLEAR, FO_SHIFT, FO_CAM, FO_RIM, FO_CAR, FO_SPLAT, FO_FIELD, FO_TIDY, FO_MAKE, FO_KERNELS };
+enum { FO_PREP, FO_LOST, FO_CLOSE, FO_CLEAR, FO_SHIFT, FO_CAM, FO_RIM, FO_CAR, FO_SPLAT, FO_FIELD, FO_TIDY, FO_MAKE, FO_LIGHT, FO_TRUST, FO_KERNELS };
 // Under submit_lock, but for the sums.
 static id<MTLComputePipelineState> fo_pso[FO_KERNELS];
 static id<MTLTexture> fo_seen[3], fo_field[2]; // the last three frames as fo_prep leaves them; the field and the tidied one
+static id<MTLTexture> fo_lit[2]; // the memory of fo_light: this frame's and the last one's
 static id<MTLBuffer> fo_mid, fo_found;
 static __strong id fo_at;
 static NSUInteger fo_w, fo_h;
 static u64 fo_turn;               // the frame prepared last, `fo_seen[fo_turn % 3]`
 static int fo_have;               // how many that follow each other are prepared
+static int fo_lit_have;           // the last frame left a memory
 static int fo_took_over;          // MetalFX's own history has a gap since
 static _Atomic int fo_way;        // the way frames are made now (ab): 1 ours
 static _Atomic u64 fo_gpu_ns[2], fo_gpu_n[2]; // the frame between on the GPU, by who made it: 0 MetalFX, 1 ours
@@ -1661,7 +1956,7 @@ static int fo_ready(NSUInteger in_w, NSUInteger in_h, NSMutableArray *held)
     static int made; // 1 the programs are there, -1 failed
     if (!made) {
         made = -1;
-        NSString *names[FO_KERNELS] = { @"fo_prep", @"fo_lost", @"fo_close", @"fo_clear", @"fo_shift", @"fo_cam", @"fo_rim", @"fo_car", @"fo_splat", @"fo_field", @"fo_tidy", @"fo_make" };
+        NSString *names[FO_KERNELS] = { @"fo_prep", @"fo_lost", @"fo_close", @"fo_clear", @"fo_shift", @"fo_cam", @"fo_rim", @"fo_car", @"fo_splat", @"fo_field", @"fo_tidy", @"fo_make", @"fo_light", @"fo_trust" };
         NSError *err = nil;
         u64 t = now_ns();
         id<MTLLibrary> lib = [device newLibraryWithSource:fg_own_src options:nil error:&err];
@@ -1673,13 +1968,14 @@ static int fo_ready(NSUInteger in_w, NSUInteger in_h, NSMutableArray *held)
         }
         // fg_ride finds the player's car for both ways.
         int car = fg_edge_pipeline() && fg_ride_on;
-        fo_found = [device newBufferWithLength:512 options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+        fo_found = [device newBufferWithLength:592 options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
         fo_at = mtl4_make_arg_table(3, 10, 0, NO);
         if (n == FO_KERNELS && car && fo_found && fo_at && fo_pso[FO_SHIFT].maxTotalThreadsPerThreadgroup >= FG_RIDE_THREADS &&
             fo_pso[FO_LOST].maxTotalThreadsPerThreadgroup >= FG_RIDE_THREADS &&
             fo_pso[FO_CAM].maxTotalThreadsPerThreadgroup >= FG_RIDE_THREADS &&
             fo_pso[FO_RIM].maxTotalThreadsPerThreadgroup >= FG_RIDE_THREADS &&
-            fo_pso[FO_CAR].maxTotalThreadsPerThreadgroup >= FG_RIDE_THREADS) {
+            fo_pso[FO_CAR].maxTotalThreadsPerThreadgroup >= FG_RIDE_THREADS &&
+            fo_pso[FO_TRUST].maxTotalThreadsPerThreadgroup >= FG_RIDE_THREADS) {
             make_resident(fo_found);
             made = 1;
         }
@@ -1691,8 +1987,9 @@ static int fo_ready(NSUInteger in_w, NSUInteger in_h, NSMutableArray *held)
     // Another input size: all of it anew. What the last present still reads is held by it.
     fo_w = fo_h = 0;
     fo_have = 0;
-    id<MTLTexture> t[5];
-    for (int i = 0; i < 5; i++) {
+    fo_lit_have = 0;
+    id<MTLTexture> t[7];
+    for (int i = 0; i < 7; i++) {
         u64 w = 0, h = 0, fmt = 0, usage = 0;
         t[i] = nil;
         id<MTLTexture> fresh = mfx_ensure_private_tex(&t[i], &w, &h, &fmt, &usage, in_w, in_h, MTLPixelFormatRGBA16Float,
@@ -1700,10 +1997,10 @@ static int fo_ready(NSUInteger in_w, NSUInteger in_h, NSMutableArray *held)
         if (!fresh) { for (int k = 0; k < i; k++) defer_unresident(t[k]); return 0; }
     }
     id<MTLBuffer> mid = [device newBufferWithLength:in_w * in_h * 8 options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
-    if (!mid) { for (int k = 0; k < 5; k++) defer_unresident(t[k]); return 0; }
+    if (!mid) { for (int k = 0; k < 7; k++) defer_unresident(t[k]); return 0; }
     make_resident(mid);
-    for (int i = 0; i < 5; i++) {
-        id<MTLTexture> __strong *slot = i < 3 ? &fo_seen[i] : &fo_field[i - 3];
+    for (int i = 0; i < 7; i++) {
+        id<MTLTexture> __strong *slot = i < 3 ? &fo_seen[i] : i < 5 ? &fo_field[i - 3] : &fo_lit[i - 5];
         if (*slot) { [held addObject:*slot]; defer_unresident(*slot); }
         *slot = t[i];
     }
@@ -1722,9 +2019,9 @@ static int fo_encode(id<MTL4CommandBuffer> cb, id<MTLFence> fence, u64 args_at, 
                      id<MTLTexture> depth, id<MTLTexture> motion, id<MTLTexture> before, id<MTLTexture> next, id<MTLTexture> out, id<MTLTexture> out2,
                      NSMutableArray *held)
 {
-    if (!fo_on()) { fo_have = 0; return 0; }
+    if (!fo_on()) { fo_have = fo_lit_have = 0; return 0; }
     if (!fo_ready(in_w, in_h, held)) { fo_have = 0; fo_broken = 1; return 0; }
-    if (cut) fo_have = 0;
+    if (cut) fo_have = fo_lit_have = 0;
     fo_turn++;
     if (fo_have < 3) fo_have++;
     int whole = fo_have == 3;
@@ -1748,9 +2045,11 @@ static int fo_encode(id<MTL4CommandBuffer> cb, id<MTLFence> fence, u64 args_at, 
     then();
     [at setTexture:fo_field[0].gpuResourceID atIndex:5];
     [at setTexture:b.gpuResourceID atIndex:6];
-    for (NSUInteger m = 0; m < 3; m++) [e setThreadgroupMemoryLength:FG_RIDE_THREADS * 4 atIndex:m];
+    for (NSUInteger m = 0; m < 3; m++) [e setThreadgroupMemoryLength:FG_RIDE_THREADS * (m ? 4 : 8) atIndex:m];
     [e setThreadgroupMemoryLength:48 atIndex:3];
     MTLSize one = MTLSizeMake(1, 1, 1), all = MTLSizeMake(FG_RIDE_THREADS, 1, 1);
+    [at setTexture:before.gpuResourceID atIndex:1];
+    [at setTexture:next.gpuResourceID atIndex:2];
     [e setComputePipelineState:fo_pso[FO_LOST]];
     [e dispatchThreadgroups:one threadsPerThreadgroup:all];
     then();
@@ -1766,8 +2065,6 @@ static int fo_encode(id<MTL4CommandBuffer> cb, id<MTLFence> fence, u64 args_at, 
         [at setTexture:c.gpuResourceID atIndex:7];
         [at setTexture:fo_field[1].gpuResourceID atIndex:9];
         [at setTexture:out.gpuResourceID atIndex:0];
-        [at setTexture:before.gpuResourceID atIndex:1];
-        [at setTexture:next.gpuResourceID atIndex:2];
         [e setComputePipelineState:fo_pso[FO_CLEAR]];
         [e dispatchThreads:in threadsPerThreadgroup:group];
         then();
@@ -1788,12 +2085,25 @@ static int fo_encode(id<MTL4CommandBuffer> cb, id<MTLFence> fence, u64 args_at, 
                 [e setComputePipelineState:fo_pso[k]];
                 if (k == FO_CAR) [e dispatchThreadgroups:one threadsPerThreadgroup:all];
                 else [e dispatchThreads:k == FO_MAKE ? MTLSizeMake(out.width, out.height, 1) : in threadsPerThreadgroup:group];
+                if (k != FO_CAR || n) continue;
+                // Once a real frame. Without a memory a prepared frame stands in for it: its fourth part, how many frames are in it, is 0.
+                then();
+                [at setTexture:fo_lit[fo_turn & 1].gpuResourceID atIndex:4];
+                [at setTexture:(fo_lit_have ? fo_lit[~fo_turn & 1] : b).gpuResourceID atIndex:5];
+                [e setComputePipelineState:fo_pso[FO_LIGHT]];
+                [e dispatchThreads:in threadsPerThreadgroup:group];
+                then();
+                [e setComputePipelineState:fo_pso[FO_TRUST]];
+                [e dispatchThreadgroups:one threadsPerThreadgroup:all];
+                then();
+                [at setTexture:fo_field[0].gpuResourceID atIndex:5];
             }
         }
     }
+    fo_lit_have = whole;
     [e updateFence:fence afterEncoderStages:MTLStageDispatch];
     [e endEncoding];
-    for (id t in @[ a, b, c, fo_field[0], fo_field[1], fo_mid ]) [held addObject:t];
+    for (id t in @[ a, b, c, fo_field[0], fo_field[1], fo_lit[0], fo_lit[1], fo_mid ]) [held addObject:t];
     return whole;
 }
 
