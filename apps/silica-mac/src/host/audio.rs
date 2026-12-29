@@ -10,13 +10,14 @@
 //! `+0x4dcbc9d`, the same under Wine with `mmdevapi` disabled).
 //!
 //! The pace is the device's: a thread per stream sets the event while fewer
-//! than [`AHEAD`] mixed frames wait, and the AudioUnit's callback takes them.
+//! than [`ahead`] mixed frames wait, and the AudioUnit's callback takes them.
+//! `SILICA_MAC_AUDIO_AHEAD_MS` sets that reserve for every device.
 //! `SILICA_MAC_AUDIO=0` leaves the title without a device.
 
 use super::{handles, sync, system};
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,13 @@ const RATE: u32 = 48_000;
 const PERIOD: usize = 480;
 /// Mixed frames kept waiting for the device (30 ms).
 const AHEAD: usize = 3 * PERIOD;
+/// Up to this many frames at once are usual (512 of 44.1 or 48 kHz). A device that takes more has what it takes on top
+/// of [`AHEAD`]: Bluetooth headphones whose microphone is in use run at 24 kHz and take 20 ms, and of 30 ms too little
+/// is left for a title that is late once. 40 ms in place of these 50 were not heard to come sooner.
+const USUAL_BLOCK: usize = 600;
+/// How often the output device is looked at, and how often gaps in the sound are written to the log.
+const LOOK: Duration = Duration::from_millis(500);
+const REPORT: Duration = Duration::from_secs(10);
 
 const S_OK: i32 = 0;
 const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
@@ -104,6 +112,53 @@ static STREAMS: Mutex<Vec<Arc<Stream>>> = Mutex::new(Vec::new());
 /// Frames the device took, and of these the ones a playing stream had none for: silence in the middle of the sound.
 pub static TAKEN: AtomicU64 = AtomicU64::new(0);
 pub static MISSED: AtomicU64 = AtomicU64::new(0);
+/// How many times the device was given too few frames.
+static GAPS: AtomicU64 = AtomicU64::new(0);
+/// The reserve for the present device.
+static RESERVE: AtomicUsize = AtomicUsize::new(AHEAD);
+
+/// Mixed frames kept waiting for the device.
+fn ahead() -> usize {
+    RESERVE.load(Relaxed)
+}
+/// The reserve for a device that takes `block` frames of its own `rate` at once; `asked` (milliseconds) goes before it.
+fn reserve(rate: f64, block: u32, asked: Option<usize>) -> usize {
+    if let Some(ms) = asked {
+        return ms.clamp(10, 500) * RATE as usize / 1000;
+    }
+    let taken = if rate > 0.0 { (f64::from(block) * f64::from(RATE) / rate).ceil() as usize } else { 0 };
+    if taken > USUAL_BLOCK { (AHEAD + taken).min(RATE as usize / 2) } else { AHEAD }
+}
+
+/// Follows the default output, which can change or go into its call mode while the title plays, and logs the gaps.
+fn watch() {
+    let asked = std::env::var("SILICA_MAC_AUDIO_AHEAD_MS").ok().and_then(|v| v.trim().parse().ok());
+    let mut last = None;
+    let (mut gaps, mut missed, mut at) = (0, 0, Instant::now());
+    loop {
+        let now = crate::native::audio_device();
+        if now != last && let Some(d) = now {
+            let frames = reserve(d.rate, d.block, asked);
+            RESERVE.store(frames, Relaxed);
+            tracing::info!(
+                transport = %String::from_utf8_lossy(&d.transport),
+                rate = d.rate,
+                block = d.block,
+                reserve_ms = frames * 1000 / RATE as usize,
+                "sound device"
+            );
+        }
+        last = now;
+        if at.elapsed() >= REPORT {
+            let (g, m) = (GAPS.load(Relaxed), MISSED.load(Relaxed));
+            if g > gaps {
+                tracing::info!(gaps = g - gaps, silent_ms = (m - missed) * 1000 / u64::from(RATE), all_gaps = g, "sound gaps: the title was late");
+            }
+            (gaps, missed, at) = (g, m, Instant::now());
+        }
+        std::thread::sleep(LOOK);
+    }
+}
 
 impl Drop for Stream {
     fn drop(&mut self) {
@@ -145,7 +200,7 @@ fn pace(s: &Stream) {
     while !st.closed {
         // Asked again after a while: the title may have reset its event.
         let waiting = st.asked.is_some_and(|at| at.elapsed() < Duration::from_millis(100));
-        if st.running && !waiting && st.ready.len() < AHEAD {
+        if st.running && !waiting && st.ready.len() < ahead() {
             st.asked = Some(Instant::now());
             drop(st);
             // SAFETY: an event handle we hold a reference of.
@@ -166,7 +221,11 @@ fn pull(out: &mut [f32]) {
         if st.running {
             let n = st.ready.len().min(out.len() / 2);
             if st.updates > 0 {
-                MISSED.fetch_add((out.len() / 2 - n) as u64, Relaxed);
+                let missed = (out.len() / 2 - n) as u64;
+                MISSED.fetch_add(missed, Relaxed);
+                if missed > 0 {
+                    GAPS.fetch_add(1, Relaxed);
+                }
             }
             for (o, f) in out.as_chunks_mut::<2>().0.iter_mut().zip(st.ready.drain(..n)) {
                 o[0] += f[0];
@@ -193,6 +252,7 @@ fn start_device() {
         if cfg!(test) {
             return;
         }
+        let _ = std::thread::Builder::new().name("silica-mac audio device".into()).spawn(watch);
         let status = crate::native::audio_start(RATE, 2, fill);
         eprintln!("silica-mac: audio device started, status {status}");
         if status != 0 {
@@ -655,6 +715,15 @@ mod tests {
     type Give = unsafe extern "win64" fn(*mut c_void, Out) -> i32;
     type Plain = unsafe extern "win64" fn(*mut c_void) -> i32;
 
+    #[test]
+    fn a_device_that_takes_more_at_once_gets_a_longer_reserve() {
+        let ms = |rate, block, asked| reserve(rate, block, asked) * 1000 / RATE as usize;
+        assert_eq!([(48_000.0, 512), (44_100.0, 512), (96_000.0, 512), (0.0, 0)].map(|(r, b)| ms(r, b, None)), [30; 4]);
+        assert_eq!(ms(24_000.0, 480, None), 50, "AirPods with their microphone in use");
+        assert_eq!(ms(16_000.0, 512, None), 62);
+        assert_eq!([0, 120, 9000].map(|asked| ms(24_000.0, 480, Some(asked))), [10, 120, 500]);
+    }
+
     /// The title's own sequence of calls, through the tables.
     #[test]
     fn the_title_plays_through_the_spatial_stream() {
@@ -718,6 +787,18 @@ mod tests {
             pull(&mut out);
             assert_eq!((out[0], out[1]), (0.25, 0.0), "left only");
             assert_eq!((out[2 * 959], out[2 * 960]), (0.25, 0.0), "two updates, then silence");
+
+            // With a longer reserve the title is asked until that much waits, and no more.
+            RESERVE.store(reserve(24_000.0, 480, None), Relaxed);
+            let mut updates = 0;
+            while handles::wait(&[event], false, 300) == handles::WAIT_OBJECT_0 {
+                assert_eq!(begin(stream, &mut 0, &mut 0), S_OK);
+                assert_eq!(method::<Plain>(stream, 9)(stream), S_OK);
+                updates += 1;
+                assert!(updates <= 5, "more than the reserve");
+            }
+            RESERVE.store(AHEAD, Relaxed);
+            assert_eq!(lock(&lock(&STREAMS)[0].state).ready.len(), 5 * PERIOD);
 
             type Release = unsafe extern "win64" fn(*mut c_void) -> u32;
             for o in [left, stream, formats, client, plain, device, list, e] {

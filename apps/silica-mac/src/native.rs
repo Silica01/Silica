@@ -59,6 +59,7 @@ unsafe extern "C" {
     fn vm_audio_start(rate: u32, channels: u32, fill: Fill, ctx: *mut c_void) -> i32;
     fn vm_audio_frames() -> u64;
     fn vm_audio_stop();
+    fn vm_audio_device(transport: *mut u32, rate: *mut f64, block: *mut u32) -> i32;
     fn vm_display_awake(on: i32) -> i32;
     fn vm_window_rect(out: *mut i32) -> i32;
     fn dlopen(path: *const c_char, mode: i32) -> *mut c_void;
@@ -173,6 +174,20 @@ pub fn xinput_pads() -> silica_os::exports::Pads {
 pub fn audio_start(rate: u32, channels: u32, fill: Fill) -> i32 {
     // SAFETY: a callback of the right type that takes no context.
     unsafe { vm_audio_start(rate, channels, fill, std::ptr::null_mut()) }
+}
+
+/// The Mac's default output now: transport (CoreAudio's four letters), rate in Hz and frames of one block.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct AudioDevice {
+    pub transport: [u8; 4],
+    pub rate: f64,
+    pub block: u32,
+}
+pub fn audio_device() -> Option<AudioDevice> {
+    let (mut transport, mut rate, mut block) = (0u32, 0.0, 0);
+    // SAFETY: three numbers to write.
+    let there = unsafe { vm_audio_device(&raw mut transport, &raw mut rate, &raw mut block) } != 0;
+    there.then(|| AudioDevice { transport: transport.to_be_bytes(), rate, block })
 }
 
 /// The connected pads (GameController's extended gamepads).

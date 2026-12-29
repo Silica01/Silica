@@ -60,6 +60,7 @@ pub const SOURCE: &str = r#####"
 #import <GameController/GameController.h>
 #import <CoreHaptics/CoreHaptics.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import <CoreAudio/CoreAudio.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #include <dlfcn.h>
 #include <os/lock.h>
@@ -562,6 +563,23 @@ int vm_audio_start(uint32_t rate, uint32_t channels, vm_fill f, void *ctx) {
     return (int)AudioOutputUnitStart(unit);
 }
 uint64_t vm_audio_frames(void) { return atomic_load(&rendered); }
+/* The default output as it is now: its transport (a four-letter code), rate and block size. 0 without one. */
+int vm_audio_device(uint32_t *transport, double *rate, uint32_t *block) {
+    AudioObjectPropertyAddress a = {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal,
+                                    kAudioObjectPropertyElementMain};
+    AudioDeviceID d = kAudioObjectUnknown;
+    UInt32 z = sizeof d;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, &z, &d) || d == kAudioObjectUnknown) return 0;
+    a.mSelector = kAudioDevicePropertyTransportType;
+    z = sizeof *transport;
+    if (AudioObjectGetPropertyData(d, &a, 0, NULL, &z, transport)) return 0;
+    a.mSelector = kAudioDevicePropertyNominalSampleRate;
+    z = sizeof *rate;
+    if (AudioObjectGetPropertyData(d, &a, 0, NULL, &z, rate)) return 0;
+    a.mSelector = kAudioDevicePropertyBufferFrameSize;
+    z = sizeof *block;
+    return AudioObjectGetPropertyData(d, &a, 0, NULL, &z, block) == noErr;
+}
 void vm_audio_stop(void) {
     if (unit) {
         AudioOutputUnitStop(unit);

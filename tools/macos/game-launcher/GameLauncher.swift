@@ -176,6 +176,8 @@ final class LauncherSettings: ObservableObject {
     @AppStorage("gpuTimes") var gpuTimes = false
     @AppStorage("texCompress") var texCompress = true
     @AppStorage("prebuild") var prebuild = true
+    /// The Mac's own microphone in place of Bluetooth headphones' while the game runs (Microphone.swift).
+    @AppStorage("macMicrophone") var macMicrophone = false
     /// What runs the game's Windows code: Silica's own runtime (tools/macos/nowine.sh), or Wine.
     @AppStorage("withoutWine") var withoutWine = true
     /// The memory profile: a set's name (tools/macos/sets), or empty for the start script's own.
@@ -259,6 +261,10 @@ final class GameRunner: ObservableObject {
     @Published var startedAt: Date?
     @Published var prebuild: PrebuildProgress?
     private var poll: Timer?
+    private let microphone = MicrophoneKeeper()
+
+    /// Gives back the input a launcher chose that ended before its game, or ends now.
+    func restoreMicrophone() { microphone.end() }
 
     func start(_ settings: LauncherSettings) {
         guard !running else { return }
@@ -296,6 +302,7 @@ final class GameRunner: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.stopPolling()
+                self.microphone.end()
                 self.running = false
                 let minutes = self.startedAt.map { Int(Date().timeIntervalSince($0) / 60) } ?? 0
                 self.message = status == 0
@@ -309,6 +316,7 @@ final class GameRunner: ObservableObject {
         do {
             try p.run()
             running = true
+            if settings.macMicrophone { microphone.begin() }
             startedAt = Date()
             if settings.prebuild {
                 // Kept in front while the pipelines are built: hidden once the game starts.
@@ -756,6 +764,9 @@ struct Workshop: View {
                     MemoryRow(memory: $settings.memory)
                     SwitchRow(title: tr("Pipelines vor dem Start bauen", "Build pipelines before the start", "Construire les pipelines avant le démarrage"),
                               detail: tr("Beim ersten Mal rund 6 Minuten, danach nur fehlende. Weniger Hänger im Spiel.", "About 6 minutes the first time, later only missing ones. Fewer hitches in the game.", "Environ 6 minutes la première fois, ensuite seulement ceux qui manquent. Moins de saccades en jeu."), on: $settings.prebuild)
+                    SwitchRow(title: tr("Mac-Mikrofon bei Bluetooth-Kopfhörern", "Mac microphone with Bluetooth headphones", "Micro du Mac avec un casque Bluetooth"),
+                              detail: tr("Hält den Ton gut und pünktlich, solange das Spiel läuft. Discord muss auf „Standard“ stehen.", "Keeps the sound good and on time while the game runs. Discord’s input must be “Default”.", "Garde un son net et sans retard pendant le jeu. L’entrée de Discord doit être « Par défaut »."),
+                              on: $settings.macMicrophone)
                     SwitchRow(title: tr("Texturkompression (Test)", "Texture compression (test)", "Compression des textures (test)"),
                               detail: tr("Verlustfrei. Lernt im ersten Lauf (mindestens 5 Minuten spielen) und spart ab dem nächsten Start.", "Lossless. Learns in the first run (play at least 5 minutes) and saves memory from the next start on.", "Sans perte. Apprend pendant la première partie (au moins 5 minutes) et économise de la mémoire dès le démarrage suivant."),
                               on: $settings.texCompress)
@@ -763,14 +774,6 @@ struct Workshop: View {
                               detail: tr("Schreibt alle 5 Sekunden die Zeiten pro Shader und Durchgang ins Log.", "Writes the times per shader and pass to the log every 5 seconds.", "Écrit toutes les 5 secondes dans le journal les temps par shader et par passe."), on: $settings.gpuTimes)
                 }
                 .disabled(runner.running)
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 22) {
-                        LinkButton(title: tr("Einrichtung", "Setup", "Installation"), action: openSetup)
-                        LinkButton(title: tr("Silica-Ordner zeigen", "Show Silica folder", "Afficher le dossier Silica")) { NSWorkspace.shared.activateFileViewerSelecting([repoRoot]) }
-                        LinkButton(title: tr("Startskript zeigen", "Show start script", "Afficher le script")) { NSWorkspace.shared.activateFileViewerSelecting([startScript]) }
-                    }
-                    UpdateLink(updater: updater, blocked: runner.running || installing)
-                }
             }
             .frame(width: 470, alignment: .leading)
 
@@ -797,6 +800,14 @@ struct Workshop: View {
                             LinkButton(title: tr("Im Finder", "In Finder", "Dans le Finder")) { NSWorkspace.shared.activateFileViewerSelecting([log]) }
                         }
                     }
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 22) {
+                        LinkButton(title: tr("Einrichtung", "Setup", "Installation"), action: openSetup)
+                        LinkButton(title: tr("Silica-Ordner zeigen", "Show Silica folder", "Afficher le dossier Silica")) { NSWorkspace.shared.activateFileViewerSelecting([repoRoot]) }
+                        LinkButton(title: tr("Startskript zeigen", "Show start script", "Afficher le script")) { NSWorkspace.shared.activateFileViewerSelecting([startScript]) }
+                    }
+                    UpdateLink(updater: updater, blocked: runner.running || installing)
                 }
             }
         }
@@ -931,7 +942,8 @@ struct LauncherView: View {
         // Each way needs its own parts.
         .onChange(of: settings.withoutWine) { setup.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await updater.check() } }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in setup.stop(); fsr4.stop() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in setup.stop(); fsr4.stop(); runner.restoreMicrophone() }
+        .onAppear { if !runner.running { runner.restoreMicrophone() } }
         .ignoresSafeArea()
         .frame(width: Theme.width, height: Theme.height)
         .preferredColorScheme(.dark)
