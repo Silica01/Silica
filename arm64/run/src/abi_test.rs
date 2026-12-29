@@ -297,11 +297,26 @@ pub fn run(path: &Path, seconds: f64) -> Result<i32> {
         let grown = footprint().saturating_sub(memory);
         c.check(&format!("400 short threads one after another, {} KiB kept for each", grown / 400 / 1024), ok && wait(1) && grown / 400 < 64 << 10);
 
-        println!("-- time");
+        println!("-- the short way");
         const N: u64 = 2_000_000;
         let calls = at::<(u64,), ()>(f("g_calls")?);
-        let nothing = at::<(), ()>(f("g_nothing")?);
         calls.call((1000,));
+        let long = (0..3).map(|_| { let t = Instant::now(); calls.call((N,)); t.elapsed() }).min().unwrap_or_default();
+        silica_cross::short(&["h_nothing", "h_f32", "h_i32", "h_i8", "h_clobber", "h_third"].map(|n| host(n).expect("listed")));
+        c.check("results of every size", at::<(), i32>(f("g_results")?).call(()) == 1);
+        c.check("a jump in place of a call, back to ARM64 code", at::<(i32,), i32>(f("g_tail")?).call((41,)) == -42);
+        let changed = at::<(), u32>(f("g_preserved")?).call(());
+        c.check(&format!("rbx rbp rsi rdi r12-r15 xmm6-xmm15 kept ({changed} of 28 changed)"), changed == 0);
+        c.check("another rounding goes the long way", at::<(), i32>(f("g_modes")?).call(()) == 1);
+        let wrong = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..8).map(|_| s.spawn(|| at::<(*const AtomicU64, u64), u64>(worker).call((&shared, 200_000)))).collect();
+            threads.into_iter().map(|t| t.join().expect("a test thread")).sum::<u64>()
+        });
+        c.check("8 threads, 200,000 calls each", wrong == 0 && shared.load(Relaxed) == rounds + 1_600_000);
+        println!("     the long way {:.1} ns", long.as_nanos() as f64 / N as f64);
+
+        println!("-- time");
+        let nothing = at::<(), ()>(f("g_nothing")?);
         nothing.call(());
         let best = |run: &dyn Fn()| {
             (0..3).map(|_| { let t = Instant::now(); run(); t.elapsed() }).min().unwrap_or_default().as_nanos() as f64 / N as f64

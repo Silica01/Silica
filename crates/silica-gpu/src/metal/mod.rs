@@ -1060,6 +1060,17 @@ impl Metal {
                     "metal late entries: slot entries a frame written by the GPU after an upload, and copies a frame bound again while changed"
                 );
             }
+            // Slots that went from one streamed texture to another (`SILICA_MIPS_ON_CARD`; nothing without any).
+            let [empty, shown] = crate::descriptor::metal::take_mip_slots_kept();
+            if empty + shown != 0 {
+                tracing::info!(
+                    empty,
+                    shown,
+                    a_frame = format_args!("{:.2}", (empty + shown) as f64 / frames),
+                    "metal mip slots kept: slots whose old texture stood until the GPU had the new one; without that, empty: \
+                     null for the work before (an object black or gone for a frame), shown: a texture perhaps not filled yet"
+                );
+            }
             // mac: streamed chunks final from placement to release (`SILICA_FINAL_RANGES`), and what the
             // title's stream pool holds (`SILICA_STREAM_CENSUS`); nothing without them.
             crate::streamed::census_line(p.frames.max(1) as u64);

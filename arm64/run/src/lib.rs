@@ -76,6 +76,16 @@ fn run(args: &[String]) -> Result<i32> {
     silica_cross::start(Path::new(framework), || teb::current() as usize).map_err(|e| anyhow!(e))?;
     // The loader's patches change code the framework may have translated.
     let _ = silica_os::mem::CODE_CHANGED.set(reach::changed);
+    // The C library's functions of floats, which the title calls some three million times a second. 28 Dec: every float
+    // through each, and 1.3 billion pairs through those of two, gives the same with x86-64 code's modes, but for NaNs'
+    // bits and numbers next to 0 (which are 0 where the title asks for that).
+    if what != "abi" && std::env::var("SILICA_CROSS_SHORT").as_deref() != Ok("0") {
+        const FLOATS: [&str; 16] = [
+            "sinf", "cosf", "tanf", "expf", "exp2f", "logf", "log2f", "log10f", "acosf", "asinf", "atanf", "sinhf", "sqrtf", "fmodf",
+            "atan2f", "powf",
+        ];
+        silica_cross::short(&FLOATS.map(|f| host::resolve("ucrtbase.dll", f).expect("a function of ours")));
+    }
     println!("{} host functions of apps/silica-mac carried over", env!("SILICA_HOST_FUNCTIONS"));
     seh::install();
     let value = |flag: &str| rest.iter().position(|a| a == flag).and_then(|i| rest.get(i + 1));
