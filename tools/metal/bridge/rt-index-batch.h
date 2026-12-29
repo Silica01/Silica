@@ -1,6 +1,12 @@
 #ifndef RT_INDEX_BATCH_H
 #define RT_INDEX_BATCH_H
 #include <stdint.h>
+#include <string.h>
+
+static inline int rt_index_batch_requested(const char *value)
+{
+    return !value || !strcmp(value, "1");
+}
 
 // A thread writes 12 bytes, either one 32-bit triangle or two 16-bit ones.
 // Keep one descriptor per geometry, even when a group needs several rounds.
@@ -118,7 +124,7 @@ static int rt_index_enabled(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *v = getenv("SILICA_METAL_RT_INDEX_BATCH");
-        enabled = v && !strcmp(v, "1") && device.hasUnifiedMemory && device.supportsRaytracing &&
+        enabled = rt_index_batch_requested(v) && device.hasUnifiedMemory && device.supportsRaytracing &&
             !getenv("SILICA_METAL_ENCODER_TRACE") && !getenv("SILICA_METAL_ENCODER_SPLIT") &&
             !getenv("SILICA_METAL_CAPTURE") && !getenv("MTL_CAPTURE_ENABLED");
     });

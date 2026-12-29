@@ -15,6 +15,12 @@ static RTIndexBuffer buffer(uint64_t h)
 
 int main(void)
 {
+    assert(rt_index_batch_requested(NULL));
+    assert(rt_index_batch_requested("1"));
+    assert(!rt_index_batch_requested("0"));
+    assert(!rt_index_batch_requested(""));
+    assert(!rt_index_batch_requested("10"));
+
     uint64_t w[65][10] = {0};
     RTIndexTile tiles[RT_INDEX_JOBS];
     RTIndexBuffer dst = buffer(3);
