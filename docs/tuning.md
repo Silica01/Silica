@@ -128,6 +128,12 @@ SILICA_GI_QUALITY= SILICA_UPSCALER_MODE= tools/macos/repro-native.sh "<exe>"
 
 Hardware rays use `SILICA_METAL_RT_OVERLAP=1` by default. Metal can run consecutive geometry preparation jobs together when they use the same pipeline and write disjoint ranges in the same private buffer. Set `SILICA_METAL_RT_OVERLAP=0` to restore a barrier between jobs when comparing performance or troubleshooting rendering issues.
 
+With overlap enabled, Metal 4 batches compatible plain index decodes by default after cache hits are
+removed. Set `SILICA_METAL_RT_INDEX_BATCH=0` to dispatch each decode separately. Single jobs, geometries
+over 1,024 triangles and incompatible buffers always use the usual decoder. Bridge CPU and GPU timing,
+encoder tracing and capture also disable batching. Run `tools/macos/tests/rt-index-batch.sh --metal`
+to check both index widths.
+
 ---
 
 ## 4. Trackpad, mouse and keyboard
