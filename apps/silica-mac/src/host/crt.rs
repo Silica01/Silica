@@ -1106,8 +1106,7 @@ pub extern "win64" fn mb_cur_max() -> i32 {
 
 // ---- sprintf and sscanf ----
 /// Writes `text` (and a NUL) into `buf` of `count` units; the length, or -1 when it did not fit.
-unsafe fn put_narrow(buf: *mut u8, count: usize, text: &str, standard: bool) -> i32 {
-    let b = text.as_bytes();
+unsafe fn put_narrow(buf: *mut u8, count: usize, b: &[u8], standard: bool) -> i32 {
     if buf.is_null() || count == 0 {
         return if standard || buf.is_null() { b.len() as i32 } else { -1 };
     }
@@ -1144,12 +1143,12 @@ unsafe fn put_wide(buf: *mut u16, count: usize, text: &str, standard: bool) -> i
 }
 const STANDARD_SNPRINTF: u64 = 2;
 pub unsafe extern "win64" fn vsprintf(o: u64, buf: *mut u8, count: usize, f: *const c_char, _l: usize, va: *const u64) -> i32 {
-    let text = fmt::format(&fmt::chars_narrow(f), &mut Args(va), false, o);
+    let text = fmt::format_narrow(f, &mut Args(va), o);
     // SAFETY: the caller's buffer.
     unsafe { put_narrow(buf, count, &text, o & STANDARD_SNPRINTF != 0) }
 }
 pub unsafe extern "win64" fn vsprintf_s(o: u64, buf: *mut u8, count: usize, f: *const c_char, _l: usize, va: *const u64) -> i32 {
-    let text = fmt::format(&fmt::chars_narrow(f), &mut Args(va), false, o);
+    let text = fmt::format_narrow(f, &mut Args(va), o);
     if text.len() >= count {
         if !buf.is_null() && count > 0 {
             // SAFETY: the caller's buffer.
@@ -1162,7 +1161,7 @@ pub unsafe extern "win64" fn vsprintf_s(o: u64, buf: *mut u8, count: usize, f: *
     unsafe { put_narrow(buf, count, &text, false) }
 }
 pub unsafe extern "win64" fn vsnprintf_s(o: u64, buf: *mut u8, count: usize, max: usize, f: *const c_char, _l: usize, va: *const u64) -> i32 {
-    let text = fmt::format(&fmt::chars_narrow(f), &mut Args(va), false, o);
+    let text = fmt::format_narrow(f, &mut Args(va), o);
     let limit = if max == usize::MAX { count } else { (max + 1).min(count) };
     // SAFETY: as above.
     let r = unsafe { put_narrow(buf, limit, &text, false) };
@@ -1485,6 +1484,29 @@ mod tests {
             let wargv = *p_wargv() as *const usize;
             assert_eq!(*(*wargv as *const u16), u16::from(b'g'));
         }
+    }
+
+    /// Narrow formats and strings are bytes, passed through as they are: the title's German price format has a
+    /// UTF-8 no-break space before the `$`, which came out as "\u{c2}\u{a0}".
+    #[test]
+    fn sprintf_leaves_utf8_as_it_is() {
+        let run = |f: &CStr, args: &[u64], count: usize| {
+            let mut buf = [0xffu8; 64];
+            // SAFETY: the buffer's own size, and as many arguments as the format asks for.
+            let n = unsafe { vsprintf(STANDARD_SNPRINTF, buf.as_mut_ptr(), count, f.as_ptr(), 0, args.as_ptr()) };
+            (n, CStr::from_bytes_until_nul(&buf).unwrap().to_bytes().to_vec())
+        };
+        let price = c"9 500".as_ptr() as u64;
+        assert_eq!(run(c"%s\xc2\xa0$", &[price], 64), (8, b"9 500\xc2\xa0$".to_vec()));
+        let umlaut = c"verf\xc3\xbcgbar".as_ptr() as u64;
+        assert_eq!(run(c"%s", &[umlaut], 64), (10, b"verf\xc3\xbcgbar".to_vec()));
+        // Single bytes, and a precision and a width that count bytes.
+        assert_eq!(run(c"%c%c", &[0xc3, 0xbc], 64), (2, b"\xc3\xbc".to_vec()));
+        assert_eq!(run(c"%.6s|%12s", &[umlaut, umlaut], 64), (19, b"verf\xc3\xbc|  verf\xc3\xbcgbar".to_vec()));
+        // A wide argument becomes UTF-8.
+        let wide: Vec<u16> = "\u{fc}\0".encode_utf16().collect();
+        assert_eq!(run(c"%ls", &[wide.as_ptr() as u64], 64), (2, b"\xc3\xbc".to_vec()));
+        assert_eq!(run(c"%s", &[umlaut], 5), (10, b"verf".to_vec()));
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]

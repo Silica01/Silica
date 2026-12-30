@@ -3,7 +3,9 @@
 //! than 8 bytes by reference).
 //!
 //! Narrow and wide formats share one engine: the format is decoded to
-//! characters and the output is built as a `String`. In the wide functions
+//! characters and the output is built as a `String`. A narrow function's
+//! characters are its bytes, one each, so UTF-8 passes through unchanged and
+//! widths count bytes (`format_narrow`). In the wide functions
 //! `%s` and `%c` take wide arguments unless the call asks for ISO behaviour
 //! (MSVC's legacy wide specifiers are the default its headers pass).
 
@@ -25,20 +27,33 @@ impl Args {
 /// The options' bit for MSVC's legacy wide specifiers (`%s` wide in wprintf).
 pub const LEGACY_WIDE: u64 = 4;
 
-fn narrow(p: u64) -> String {
+/// One character for each byte.
+fn byte_chars(b: &[u8]) -> String {
+    b.iter().map(|&b| b as char).collect()
+}
+/// Narrow text as the engine holds it: decoded in a wide function, its bytes in a narrow one.
+fn from_narrow(b: &[u8], wide_fn: bool) -> String {
+    if wide_fn { String::from_utf8_lossy(b).into_owned() } else { byte_chars(b) }
+}
+/// Wide text as the engine holds it: as it is in a wide function, its UTF-8 bytes in a narrow one.
+fn from_wide(w: &[u16], wide_fn: bool) -> String {
+    let text = String::from_utf16_lossy(w);
+    if wide_fn { text } else { byte_chars(text.as_bytes()) }
+}
+fn narrow(p: u64, wide_fn: bool) -> String {
     if p == 0 {
         return "(null)".into();
     }
     // SAFETY: a NUL-terminated string the format asked for.
-    unsafe { CStr::from_ptr(p as *const c_char) }.to_string_lossy().into_owned()
+    from_narrow(unsafe { CStr::from_ptr(p as *const c_char) }.to_bytes(), wide_fn)
 }
-fn wide(p: u64) -> String {
+fn wide(p: u64, wide_fn: bool) -> String {
     if p == 0 {
         return "(null)".into();
     }
     let p = p as *const u16;
     // SAFETY: as above, NUL-terminated UTF-16.
-    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, wide_len(p)) })
+    from_wide(unsafe { std::slice::from_raw_parts(p, wide_len(p)) }, wide_fn)
 }
 
 #[derive(Default)]
@@ -269,8 +284,8 @@ pub fn format(fmt: &[char], args: &mut Args, wide_fn: bool, options: u64) -> Str
                     Some(w) => w,
                     None => (conv == 'c') == (wide_fn && legacy),
                 };
-                let ch = if is_wide { char::from_u32(v as u16 as u32) } else { Some(v as u8 as char) }.unwrap_or('?');
-                pad(&mut out, ch.to_string(), &s, false);
+                let text = if is_wide { from_wide(&[v as u16], wide_fn) } else { (v as u8 as char).to_string() };
+                pad(&mut out, text, &s, false);
             }
             's' | 'S' => {
                 let v = args.next();
@@ -278,7 +293,7 @@ pub fn format(fmt: &[char], args: &mut Args, wide_fn: bool, options: u64) -> Str
                     Some(w) => w,
                     None => (conv == 's') == (wide_fn && legacy),
                 };
-                let mut text = if is_wide { wide(v) } else { narrow(v) };
+                let mut text = if is_wide { wide(v, wide_fn) } else { narrow(v, wide_fn) };
                 if let Some(p) = s.precision {
                     text = text.chars().take(p).collect();
                 }
@@ -295,9 +310,9 @@ pub fn format(fmt: &[char], args: &mut Args, wide_fn: bool, options: u64) -> Str
                         let len = *(v as *const u16) as usize;
                         let buf = *((v + 8) as *const u64);
                         if s.wide == Some(true) {
-                            String::from_utf16_lossy(std::slice::from_raw_parts(buf as *const u16, len / 2))
+                            from_wide(std::slice::from_raw_parts(buf as *const u16, len / 2), wide_fn)
                         } else {
-                            String::from_utf8_lossy(std::slice::from_raw_parts(buf as *const u8, len)).into_owned()
+                            from_narrow(std::slice::from_raw_parts(buf as *const u8, len), wide_fn)
                         }
                     }
                 };
@@ -351,6 +366,12 @@ pub fn format(fmt: &[char], args: &mut Args, wide_fn: bool, options: u64) -> Str
     out
 }
 
+/// A narrow function's output, in bytes.
+pub fn format_narrow(fmt: *const c_char, args: &mut Args, options: u64) -> Vec<u8> {
+    format(&chars_narrow(fmt), args, false, options).chars().map(|c| c as u8).collect()
+}
+
+/// One character for each byte, as `format` and `scan` take narrow text.
 pub fn chars_narrow(p: *const c_char) -> Vec<char> {
     if p.is_null() {
         return Vec::new();

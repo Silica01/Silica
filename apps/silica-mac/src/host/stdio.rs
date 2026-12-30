@@ -287,8 +287,8 @@ pub unsafe extern "win64" fn stream_buffer_pointers(_f: *mut Stream, base: *mut 
     0
 }
 pub unsafe extern "win64" fn vfprintf(options: u64, f: *mut Stream, format: *const c_char, _l: usize, va: *const u64) -> i32 {
-    let text = fmt::format(&fmt::chars_narrow(format), &mut Args(va), false, options);
-    stream(f).map_or(-1, |s| s.write(text.as_bytes()) as i32)
+    let text = fmt::format_narrow(format, &mut Args(va), options);
+    stream(f).map_or(-1, |s| s.write(&text) as i32)
 }
 pub unsafe extern "win64" fn vfwprintf(options: u64, f: *mut Stream, format: *const u16, _l: usize, va: *const u64) -> i32 {
     let text = fmt::format(&fmt::chars_wide(format), &mut Args(va), true, options);
