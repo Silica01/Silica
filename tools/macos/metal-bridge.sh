@@ -7261,9 +7261,51 @@ static const char *const RT_POSITIONS_SOURCE =
     "    uint w = i < a.ilimit ? ib[i] : 0u;\n"
     "    return a.index_size == 2u ? (w >> ((b & 2u) * 8u)) & 0xFFFFu : w;\n"
     "}\n"
+    "#ifdef SHARE_VERTICES\n"
+    "static inline uint3 position_bits(const device uint *vb, uint step, uint i) {\n"
+    "    return uint3(*(const device packed_uint3 *)(vb + step*i));\n"
+    "}\n"
+    "#endif\n"
     "kernel void rt_positions(const device uint *vb [[buffer(0)]], const device uint *ib [[buffer(1)]], const device float *tf [[buffer(2)]],\n"
     "                         device uint *out [[buffer(3)]], constant Args &a [[buffer(4)]], device atomic_uint *diag [[buffer(5)]],\n"
+    "#ifdef SHARE_VERTICES\n"
+    "                         uint lane [[thread_index_in_simdgroup]],\n"
+    "#endif\n"
     "                         uint t [[thread_position_in_grid]]) {\n"
+    "#ifdef SHARE_VERTICES\n"
+    "    // Read only whole float3s. Keep the original per-word bounds checks on a short or unmapped source.\n"
+    "    if (a.format == 30u && a.transform == 0u && a.index_size && a.vertices && !(a.vbias & 3u) &&\n"
+    "        (a.stride == 12u || a.stride == 16u) &&\n"
+    "        ulong(a.vertices-1u)*a.stride + a.vbias + 12u <= 4ul*a.vlimit && simd_sum(uint(t < a.triangles)) == 32u) {\n"
+    "        const device uint *v = vb + (a.vbias >> 2);\n"
+    "        uint step = a.stride >> 2;\n"
+    "        uint3 i = min(uint3(index_of(ib,a,3u*t), index_of(ib,a,3u*t+1u), index_of(ib,a,3u*t+2u)), uint3(a.vertices-1u));\n"
+    "        uint lo = simd_min(min(i.x,min(i.y,i.z)));\n"
+    "        uint hi = simd_max(max(i.x,max(i.y,i.z)));\n"
+    "        uint3 x, y, z;\n"
+    "        if (hi-lo < 32u) {\n"
+    "            // One owner lane per referenced vertex. Holes do not read the source.\n"
+    "            uint3 r = i - lo;\n"
+    "            uint used = simd_or((1u << r.x) | (1u << r.y) | (1u << r.z));\n"
+    "            uint3 p = uint3(0u);\n"
+    "            if (used & (1u << lane)) p = position_bits(v,step,lo+lane);\n"
+    "            x = simd_shuffle(p,ushort(r.x));\n"
+    "            y = simd_shuffle(p,ushort(r.y));\n"
+    "            z = simd_shuffle(p,ushort(r.z));\n"
+    "        } else {\n"
+    "            x = position_bits(v,step,i.x);\n"
+    "            y = position_bits(v,step,i.y);\n"
+    "            z = position_bits(v,step,i.z);\n"
+    "        }\n"
+    "        // Count bad corners, including repeated references to the same vertex. Store their original bits.\n"
+    "        uint bad = uint(any(abs(as_type<float3>(x)) > 100000.0f)) + uint(any(abs(as_type<float3>(y)) > 100000.0f))\n"
+    "                 + uint(any(abs(as_type<float3>(z)) > 100000.0f));\n"
+    "        if (bad) atomic_fetch_add_explicit(diag+5,bad,memory_order_relaxed);\n"
+    "        device packed_uint3 *dst = (device packed_uint3 *)(out + ((a.area + 36u*(a.first+t)) >> 2));\n"
+    "        dst[0] = packed_uint3(x); dst[1] = packed_uint3(y); dst[2] = packed_uint3(z);\n"
+    "        return;\n"
+    "    }\n"
+    "#endif\n"
     "    if (t >= a.triangles) return;\n"
     "    uint at = (a.area + 36u * (a.first + t)) >> 2;\n"
     "    for (uint c = 0u; c < 3u; c++) {\n"
@@ -7291,7 +7333,22 @@ static id<MTLComputePipelineState> rt_positions_pipeline(void)
         NSError *e = nil;
         MTLCompileOptions *opts = [MTLCompileOptions new];
         opts.mathMode = MTLMathModeSafe;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:RT_POSITIONS_SOURCE] options:opts error:&e];
+        NSString *source = [NSString stringWithUTF8String:RT_POSITIONS_SOURCE];
+        // Keep one pipeline for the whole run. Consecutive independent jobs can skip the bind.
+        const char *share = getenv("SILICA_METAL_RT_SHARE_VERTICES");
+        if (share && !strcmp(share, "1")) {
+            NSString *trial = [@"#define SHARE_VERTICES 1\n" stringByAppendingString:source];
+            id<MTLLibrary> lib = [device newLibraryWithSource:trial options:opts error:&e];
+            id<MTLFunction> fn = [lib newFunctionWithName:@"rt_positions"];
+            id<MTLComputePipelineState> ps = fn ? [device newComputePipelineStateWithFunction:fn error:&e] : nil;
+            if (ps && ps.threadExecutionWidth == 32 && ps.maxTotalThreadsPerThreadgroup >= 64) {
+                made = ps;
+                return;
+            }
+            fprintf(stderr, "silica_metal: vertex sharing unavailable: %s\n", e.localizedDescription.UTF8String ?: "unsupported group size");
+            e = nil;
+        }
+        id<MTLLibrary> l = [device newLibraryWithSource:source options:opts error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"rt_positions"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (!made) fprintf(stderr, "silica_metal: the triangles' positions pipeline failed: %s\n", e.localizedDescription.UTF8String ?: "?");

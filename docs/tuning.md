@@ -126,6 +126,10 @@ To keep your own menu values for GI and the upscaler while rays stay on, set the
 SILICA_GI_QUALITY= SILICA_UPSCALER_MODE= tools/macos/repro-native.sh "<exe>"
 ```
 
+`SILICA_METAL_RT_SHARE_VERTICES=1` opts into a positions copy for indexed float3 geometry without a transform. A full group of 32 lanes can read a vertex once when all its indices fit in a span of 32 vertices. Wider spans use packed reads. Other formats, short sources and partial groups use the original loop. The copy still occupies 36 bytes per triangle. It takes fresh data on each update. Unset the variable to restore the default pipeline.
+
+Build the offscreen check with `sh tools/metal/rt-positions/build.sh` and run `target/rt-positions/check` on a Mac with a 32-lane Metal GPU. It compares the entire destination and the diagnostic counts, then checks which groups used sharing with a separate instrumented kernel.
+
 Hardware rays use `SILICA_METAL_RT_OVERLAP=1` by default. Metal can run consecutive geometry preparation jobs together when they use the same pipeline and write disjoint ranges in the same private buffer. Set `SILICA_METAL_RT_OVERLAP=0` to restore a barrier between jobs when comparing performance or troubleshooting rendering issues.
 
 ---
