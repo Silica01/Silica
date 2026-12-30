@@ -282,7 +282,7 @@ std::arch::global_asm!(
     "stp x29, x30, [sp, #0x00]", "stp x19, x20, [sp, #0x10]", "stp x21, x22, [sp, #0x20]", "stp x23, x24, [sp, #0x30]",
     "stp x25, x26, [sp, #0x40]", "stp x27, x28, [sp, #0x50]", "stp d8, d9, [sp, #0x60]", "stp d10, d11, [sp, #0x70]",
     "stp d12, d13, [sp, #0x80]", "stp d14, d15, [sp, #0x90]",
-    "mrs x9, FPCR", "stp x9, x3, [sp, #0xa0]", "str x1, [sp, #0xb0]",
+    "mrs x9, FPCR", "stp x9, x3, [sp, #0xa0]", "str x1, [sp, #0xb0]", "str w0, [sp, #0xc8]",
     // x86_call loads xmm0 to xmm3 alone; the others are ours to put in their registers, here and back at a boundary.
     "ldp q4, q5, [x1, #0x1d0]", "ldp q6, q7, [x1, #0x1f0]", "ldp q8, q9, [x1, #0x210]", "ldp q10, q11, [x1, #0x230]",
     "ldp q12, q13, [x1, #0x250]", "ldp q14, q15, [x1, #0x270]",
@@ -291,6 +291,13 @@ std::arch::global_asm!(
     "adrp x16, _silica_cross_x86_call@PAGE", "ldr x16, [x16, _silica_cross_x86_call@PAGEOFF]", "br x16",
     // x0 = where the x86-64 code goes, x1 = 1 when a return address (x2) is still to be pushed.
     ".globl _silica_cross_boundary", "_silica_cross_boundary:",
+    // One of the functions that go the short way (cpu::short)? Their table: the lowest address, the span, 64 places.
+    "adrp x9, _silica_cross_short@PAGE", "add x9, x9, _silica_cross_short@PAGEOFF",
+    "ldp x10, x11, [x9], #0x10", "sub x12, x0, x10", "cmp x12, x11", "b.hs 7f",
+    "ubfx x12, x0, #2, #6",
+    "5:", "add x13, x9, x12, lsl #4", "ldp x14, x15, [x13]", "cmp x14, x0", "b.eq 6f",
+    "cbz x14, 7f", "add x12, x12, #1", "and x12, x12, #0x3f", "b 5b",
+    "7:",
     "mov w4, #1",
     "1:",
     "ldp x9, x3, [sp, #0xa0]", "mrs x10, FPCR", "msr FPCR, x9", "stp x0, x1, [x3]", "stp x2, x4, [x3, #0x10]",
@@ -301,6 +308,23 @@ std::arch::global_asm!(
     "ldp x25, x26, [sp, #0x40]", "ldp x27, x28, [sp, #0x50]", "ldp d8, d9, [sp, #0x60]", "ldp d10, d11, [sp, #0x70]",
     "ldp d12, d13, [sp, #0x80]", "ldp d14, d15, [sp, #0x90]",
     "add sp, sp, #0xe0", "ret",
+    // The short way: its adapter (x15) runs here, on x86_call's frame and with the x86-64 code's modes, as writing the
+    // FPCR twice costs more than such a function. Only while that code rounds to nearest, as ours does.
+    "6:", "mrs x10, FPCR", "tst x10, #0xc00000", "b.ne 7b",
+    "ldr x5, [sp, #0xb0]", "stp x1, x2, [sp, #0xb8]",
+    "stp q4, q5, [x5, #0x1d0]", "stp q6, q7, [x5, #0x1f0]", "stp q8, q9, [x5, #0x210]", "stp q10, q11, [x5, #0x230]",
+    "stp q12, q13, [x5, #0x250]", "stp q14, q15, [x5, #0x270]",
+    "ldr x3, [sp, #0xa8]", "ldr x0, [x3, #0x28]", "mov x29, sp", "blr x15",
+    "ldr x5, [sp, #0xb0]", "ldp x1, x2, [sp, #0xb8]",
+    "ldp q4, q5, [x5, #0x1d0]", "ldp q6, q7, [x5, #0x1f0]", "ldp q8, q9, [x5, #0x210]", "ldp q10, q11, [x5, #0x230]",
+    "ldp q12, q13, [x5, #0x250]", "ldp q14, q15, [x5, #0x270]",
+    // On behind the call: the return address is in x2, or on the x86-64 stack (its rsp is at 0x30).
+    "cbnz x1, 8f", "ldr x6, [x5, #0x30]", "ldr x2, [x6], #8", "str x6, [x5, #0x30]",
+    "8:", "mov x0, x2", "bl _silica_cross_is_host", "cbnz w0, 9f",
+    "mov w9, #1", "strb w9, [x5, #0x15e]", "ldr w0, [sp, #0xc8]", "mov x1, x5",
+    "adrp x16, _silica_cross_x86_call@PAGE", "ldr x16, [x16, _silica_cross_x86_call@PAGEOFF]", "br x16",
+    // It returns to an address of ours: the long way from here.
+    "9:", "mov x0, x2", "mov x1, #0", "mov x2, #0", "b 7b",
     ".globl _silica_cross_syscall", "_silica_cross_syscall:",
     "mov w4, #2", "b 1b",
     // The same, with the x86-64 registers still in x0..x15 and q0..q3 and the target in x16.

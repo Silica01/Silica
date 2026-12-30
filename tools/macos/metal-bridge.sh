@@ -2375,6 +2375,14 @@ static _Atomic int fg_prev_ready;
 static id<MTLTexture> fg_depth_r32f;
 static u64 fg_depth_w, fg_depth_h, fg_depth_fmt, fg_depth_usage;
 static id<MTLTexture> fg_motion_snap;
+// SILICA_SUN_MASK: the title's mask of the sun's shadow, of the same frame as the two above.
+static id<MTLTexture> fg_sun_mask;
+__attribute__((unused)) static int fg_sun_fresh; // copied since the last frame between
+__attribute__((unused)) static u64 fg_sun_w, fg_sun_h, fg_sun_fmt, fg_sun_usage;
+// SILICA_WIRE_OVERLAY: how near the wires are that it drew, of the same frame, at the upscaler's output size; 0 where none is.
+static id<MTLTexture> fg_wire_depth;
+__attribute__((unused)) static int fg_wire_fresh; // copied since the last frame between
+__attribute__((unused)) static u64 fg_wire_w, fg_wire_h, fg_wire_fmt, fg_wire_usage;
 static u64 fg_mv_w, fg_mv_h, fg_mv_fmt, fg_mv_usage;
 static id<MTLTexture> fg_prev_color;
 static u64 fg_prev_w, fg_prev_h, fg_prev_fmt, fg_prev_usage;

@@ -178,6 +178,9 @@ mod ray_skip;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod wind_steps;
+// mac: `SILICA_SUN_MASK`, on with our own frames between. Plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod sun_mask;
 #[cfg(any(windows, test))]
 mod recent;
 // Its rules are plain std, so their tests run everywhere.

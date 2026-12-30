@@ -7,7 +7,7 @@ use crate::framework::{
     silica_cross_serve,
 };
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Relaxed, Release}};
 use std::sync::{Mutex, OnceLock};
 
 pub const RAX: usize = 0;
@@ -35,6 +35,35 @@ pub struct Left {
     kind: u64,
     /// Its rounding and denormal modes (`mxcsr`), as the Mac's `FPCR`: read as it is entered, written as it is left.
     modes: u64,
+    /// The thread's, for the adapters called without leaving ([`short`]).
+    cpu: *mut Cpu,
+}
+
+/// What `silica_cross_boundary` reads: the lowest address, the span, then 64 places of a function and its adapter.
+#[unsafe(no_mangle)]
+static silica_cross_short: [AtomicUsize; 2 + 2 * SHORT] = [const { AtomicUsize::new(0) }; 2 + 2 * SHORT];
+const SHORT: usize = 64;
+
+/// The functions at these addresses are called by the short way from now on: x86-64 code is not left, no state is kept
+/// for an unwinder, and they run with that code's modes: its NaNs are negative and, where it says so, numbers next to 0
+/// are 0. For small functions that are called by the million, take at most four arguments, all in registers, call no
+/// x86-64 code, raise nothing and give the same result with these modes. Once, after [`crate::start`].
+pub fn short(functions: &[usize]) {
+    assert!(functions.len() <= SHORT / 2 && silica_cross_short[1].load(Relaxed) == 0, "the short way: at most 32, once");
+    let (mut low, mut high) = (usize::MAX, 0);
+    for &f in functions {
+        let adapter = adapter(f as u64).expect("a function with an adapter");
+        // The boundary's own way to a place: bits 2 to 7, then the next free one.
+        let mut i = f >> 2 & (SHORT - 1);
+        while ![0, f].contains(&silica_cross_short[2 + 2 * i].load(Relaxed)) {
+            i = (i + 1) & (SHORT - 1);
+        }
+        silica_cross_short[3 + 2 * i].store(adapter as usize, Relaxed);
+        silica_cross_short[2 + 2 * i].store(f, Release);
+        (low, high) = (low.min(f), high.max(f + 1));
+    }
+    silica_cross_short[0].store(low, Release);
+    silica_cross_short[1].store(high.saturating_sub(low), Release);
 }
 
 /// The functions by address: open addressing, at most half full, so that most are found at the first look.
@@ -332,7 +361,7 @@ impl Cpu {
             push(rsp, done);
             loop {
                 if !framework::is_host(rip) {
-                    let mut left = Left { target: 0, push: 0, back: 0, kind: 0, modes: (*cpu).modes };
+                    let mut left = Left { target: 0, push: 0, back: 0, kind: 0, modes: (*cpu).modes, cpu };
                     silica_cross_enter(thread, context, rip, &mut left);
                     (*cpu).modes = left.modes;
                     match left.kind {
