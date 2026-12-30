@@ -170,10 +170,16 @@ final class LauncherSettings: ObservableObject {
     @AppStorage("upscalerMode") var mode = "quality"
     @AppStorage("output") var output = "1920x1080"
     @AppStorage("frameGen") var frameGen = true
+    /// Two in-between frames in place of one.
+    @AppStorage("frameGenTwo") var frameGenTwo = false
     @AppStorage("metal4") var metal4 = metal4Default
+    /// HDR where the main display has it (start-game.zsh looks); off: always the ordinary picture.
+    @AppStorage("hdr") var hdr = true
     @AppStorage("gpuTimes") var gpuTimes = false
     @AppStorage("texCompress") var texCompress = true
     @AppStorage("prebuild") var prebuild = true
+    /// The Mac's own microphone in place of Bluetooth headphones' while the game runs (Microphone.swift).
+    @AppStorage("macMicrophone") var macMicrophone = false
     /// What runs the game's Windows code: Silica's own runtime (tools/macos/nowine.sh), or Wine.
     @AppStorage("withoutWine") var withoutWine = true
     /// The memory profile: a set's name (tools/macos/sets), or empty for the start script's own.
@@ -192,6 +198,12 @@ final class LauncherSettings: ObservableObject {
     var gameFolder: String {
         if GameFolder.holdsGame(chosenFolder) { return chosenFolder }
         return GameFolder.holdsGame(GameFolder.usual) ? GameFolder.usual : ""
+    }
+
+    /// "off", "x2" (one in-between frame) or "x3" (two).
+    var frameGenChoice: String {
+        get { !frameGen ? "off" : frameGenTwo ? "x3" : "x2" }
+        set { frameGen = newValue != "off"; frameGenTwo = newValue == "x3" }
     }
 
     func chooseFolder() {
@@ -226,10 +238,12 @@ final class LauncherSettings: ObservableObject {
             "SILICA_UPSCALER_MODE": mode,
             "SILICA_OUTPUT": output,
             "SILICA_METALFX_FG": frameGen ? "1" : "0",
+            "SILICA_METALFX_FG_FRAMES": frameGenTwo ? "2" : "1",
             "SILICA_METAL4_CMD": metal4 ? "1" : "0",
             "SILICA_METAL_TEX_COMPRESS": texCompress ? "1" : "0",
             "SILICA_PREWARM": prebuild ? "full" : "0",
         ]
+        if !hdr { env["SILICA_HDR"] = "0" }
         if gpuTimes { env["SILICA_METAL_GPU_TIMES"] = "1" }
         if !memory.isEmpty { env["SILICA_SET"] = memory }
         return env
@@ -250,6 +264,10 @@ final class GameRunner: ObservableObject {
     @Published var startedAt: Date?
     @Published var prebuild: PrebuildProgress?
     private var poll: Timer?
+    private let microphone = MicrophoneKeeper()
+
+    /// Gives back the input a launcher chose that ended before its game, or ends now.
+    func restoreMicrophone() { microphone.end() }
 
     func start(_ settings: LauncherSettings) {
         guard !running else { return }
@@ -287,6 +305,7 @@ final class GameRunner: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.stopPolling()
+                self.microphone.end()
                 self.running = false
                 let minutes = self.startedAt.map { Int(Date().timeIntervalSince($0) / 60) } ?? 0
                 self.message = status == 0
@@ -300,6 +319,7 @@ final class GameRunner: ObservableObject {
         do {
             try p.run()
             running = true
+            if settings.macMicrophone { microphone.begin() }
             startedAt = Date()
             if settings.prebuild {
                 // Kept in front while the pipelines are built: hidden once the game starts.
@@ -443,6 +463,14 @@ var outputOptions: [Option] { outputs.map { c in
     Option(choice: c, note: c.value.replacingOccurrences(of: "x", with: " × "),
            detail: tr("Hochskaliert auf ", "Upscaled to ", "Mise à l’échelle vers ") + c.value.replacingOccurrences(of: "x", with: " × ") + ".")
 } }
+var frameGenOptions: [Option] { [
+    Option(choice: Choice(label: tr("Aus", "Off", "Désactivé"), value: "off"), note: tr("nur echte Bilder", "real frames only", "images réelles seules"),
+           detail: tr("Nur echte Bilder. Spart GPU-Zeit.", "Real frames only. Saves GPU time.", "Images réelles seules. Économise du temps GPU.")),
+    Option(choice: Choice(label: "x2", value: "x2"), note: tr("ein Zwischenbild", "one in-between frame", "une image intermédiaire"),
+           detail: tr("Ein Zwischenbild pro echtem Bild.", "One in-between frame per real frame.", "Une image intermédiaire par image réelle.")),
+    Option(choice: Choice(label: "x3", value: "x3"), note: tr("zwei Zwischenbilder", "two in-between frames", "deux images intermédiaires"),
+           detail: tr("Zwei Zwischenbilder. Braucht Metal 4 und 120 Hz.", "Two in-between frames. Needs Metal 4 and 120 Hz.", "Deux images intermédiaires. Requiert Metal 4 et 120 Hz.")),
+] }
 
 /// A setting with a list that opens above the bar.
 struct OptionItem: View {
@@ -598,8 +626,7 @@ struct ControlBar: View {
                                                                                     blocked: !setup.state.ready || setup.running || updater.state == .updating)))
                         OptionItem(name: tr("Modus", "Mode", "Mode"), options: modeOptions, value: $settings.mode)
                         OptionItem(name: tr("Ausgabe", "Output", "Sortie"), options: outputOptions, value: $settings.output)
-                        BarItem(name: "Frame Generation", value: settings.frameGen ? tr("An", "On", "Activé") : tr("Aus", "Off", "Désactivé"),
-                                note: settings.frameGen ? tr("mit Zwischenbildern", "with in-between frames", "images intermédiaires") : tr("nur echte Bilder", "real frames only", "images réelles seules")) { settings.frameGen.toggle() }
+                        OptionItem(name: "Frame Generation", options: frameGenOptions, value: $settings.frameGenChoice)
                             .help(tr("Erzeugt Zwischenbilder. Das kostet GPU-Zeit, ohne sie sind es mehr echte Bilder.", "Makes in-between frames. That costs GPU time; without them there are more real frames.", "Crée des images intermédiaires. Cela coûte du temps GPU ; sans elles, il y a plus d’images réelles."))
                     }
                     .disabled(runner.running)
@@ -718,7 +745,40 @@ struct LinkButton: View {
     }
 }
 
-/// Technical switches and the last runs, in place of the art.
+/// The pages of the advanced window.
+enum WorkshopPage: String, CaseIterable {
+    case game, performance, runs
+
+    var name: String {
+        switch self {
+        case .game: tr("Spiel", "Game", "Jeu")
+        case .performance: tr("Leistung", "Performance", "Performances")
+        case .runs: tr("Läufe", "Runs", "Parties")
+        }
+    }
+}
+
+/// A page's name in the advanced window's list.
+struct PageButton: View {
+    let title: String
+    let selected: Bool
+    let action: () -> Void
+    @Local private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title).font(Theme.poster(22)).foregroundStyle(selected || hover ? Theme.paper : Theme.lilac)
+                .padding(.horizontal, 14).frame(width: 190, height: 42, alignment: .leading)
+                .background(selected ? Theme.raised : .clear, in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// Technical switches and the last runs, in place of the art: one page at a time.
 struct Workshop: View {
     @ObservedObject var settings: LauncherSettings
     @ObservedObject var runner: GameRunner
@@ -726,68 +786,105 @@ struct Workshop: View {
     @ObservedObject var updater: Updater
     let installing: Bool
     let openSetup: () -> Void
+    @AppStorage("workshopPage") private var page = WorkshopPage.game
     @Local private var logs: [URL] = []
 
     var body: some View {
-        HStack(alignment: .top, spacing: 56) {
-            VStack(alignment: .leading, spacing: 15) {
-                Text(tr("Technik", "Advanced", "Avancé")).font(Theme.poster(40)).foregroundStyle(Theme.paper)
-                Group {
-                    SwitchRow(title: tr("Ohne Wine", "Without Wine", "Sans Wine"),
-                              detail: tr("Silica startet das Spiel selbst. Gleiche Spielstände.", "Silica starts the game itself. The same saves.",
-                                         "Silica lance lui-même le jeu. Mêmes sauvegardes."), on: $settings.withoutWine)
-                    SwitchRow(title: "Metal 4", detail: tr("Neuer Befehlsweg zur GPU, ab macOS 27 Standard. Bei schwarzem Bild oder Standbildern ausschalten.", "New command path to the GPU, the default from macOS 27 on. Turn it off if the picture is black or freezes.", "Nouvelle voie de commande vers le GPU, par défaut à partir de macOS 27. À désactiver si l’image est noire ou se fige."), on: $settings.metal4)
-                    MemoryRow(memory: $settings.memory)
-                    SwitchRow(title: tr("Pipelines vor dem Start bauen", "Build pipelines before the start", "Construire les pipelines avant le démarrage"),
-                              detail: tr("Beim ersten Mal rund 6 Minuten, danach nur fehlende. Weniger Hänger im Spiel.", "About 6 minutes the first time, later only missing ones. Fewer hitches in the game.", "Environ 6 minutes la première fois, ensuite seulement ceux qui manquent. Moins de saccades en jeu."), on: $settings.prebuild)
-                    SwitchRow(title: tr("Texturkompression (Test)", "Texture compression (test)", "Compression des textures (test)"),
-                              detail: tr("Verlustfrei. Lernt im ersten Lauf (mindestens 5 Minuten spielen) und spart ab dem nächsten Start.", "Lossless. Learns in the first run (play at least 5 minutes) and saves memory from the next start on.", "Sans perte. Apprend pendant la première partie (au moins 5 minutes) et économise de la mémoire dès le démarrage suivant."),
-                              on: $settings.texCompress)
-                    SwitchRow(title: tr("GPU-Zeiten messen", "Measure GPU times", "Mesurer les temps GPU"),
-                              detail: tr("Schreibt alle 5 Sekunden die Zeiten pro Shader und Durchgang ins Log.", "Writes the times per shader and pass to the log every 5 seconds.", "Écrit toutes les 5 secondes dans le journal les temps par shader et par passe."), on: $settings.gpuTimes)
-                }
-                .disabled(runner.running)
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 22) {
-                        LinkButton(title: tr("Einrichtung", "Setup", "Installation"), action: openSetup)
-                        LinkButton(title: tr("Silica-Ordner zeigen", "Show Silica folder", "Afficher le dossier Silica")) { NSWorkspace.shared.activateFileViewerSelecting([repoRoot]) }
-                        LinkButton(title: tr("Startskript zeigen", "Show start script", "Afficher le script")) { NSWorkspace.shared.activateFileViewerSelecting([startScript]) }
-                    }
-                    UpdateLink(updater: updater, blocked: runner.running || installing)
+        HStack(alignment: .top, spacing: 64) {
+            sidebar
+            VStack(alignment: .leading, spacing: 0) {
+                switch page {
+                case .game: gamePage
+                case .performance: performancePage
+                case .runs: runsPage
                 }
             }
-            .frame(width: 470, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 48)
+        }
+        .padding(.leading, 30).padding(.trailing, 44).padding(.top, 44)
+        .frame(width: Theme.width, height: Theme.artHeight, alignment: .topLeading)
+        .background(Theme.ink)
+        .overlay(alignment: .topTrailing) {
+            Button { shown = false } label: {
+                Image(systemName: "xmark").font(.system(size: 15, weight: .bold)).foregroundStyle(Theme.lilac)
+                    .frame(width: 32, height: 32).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).keyboardShortcut(.cancelAction).accessibilityLabel(tr("Schließen", "Close", "Fermer"))
+            .padding(.top, 44).padding(.trailing, 36)
+        }
+        .onAppear(perform: reload)
+    }
 
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(alignment: .center) {
-                    Text(tr("Läufe", "Runs", "Parties")).font(Theme.poster(40)).foregroundStyle(Theme.paper)
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(tr("Technik", "Advanced", "Avancé")).font(Theme.poster(40)).foregroundStyle(Theme.paper)
+                .padding(.leading, 14).padding(.bottom, 14)
+            ForEach(WorkshopPage.allCases, id: \.self) { p in
+                PageButton(title: p.name, selected: p == page) { page = p }
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                LinkButton(title: tr("Einrichtung", "Setup", "Installation"), action: openSetup)
+                LinkButton(title: tr("Silica-Ordner zeigen", "Show Silica folder", "Afficher le dossier Silica")) { NSWorkspace.shared.activateFileViewerSelecting([repoRoot]) }
+                LinkButton(title: tr("Startskript zeigen", "Show start script", "Afficher le script")) { NSWorkspace.shared.activateFileViewerSelecting([startScript]) }
+                UpdateLink(updater: updater, blocked: runner.running || installing)
+            }
+            .padding(.leading, 14).padding(.top, 40)
+        }
+        .frame(width: 190, alignment: .leading)
+    }
+
+    /// The rows of a page with a line between them; locked while the game runs.
+    private func rows<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        Group(subviews: content()) { all in
+            ForEach(all) { row in
+                row.padding(.vertical, 20)
+                if row.id != all.last?.id { Rectangle().fill(Theme.raised).frame(height: 1) }
+            }
+        }
+        .disabled(runner.running)
+    }
+
+    private var gamePage: some View {
+        rows {
+            SwitchRow(title: "HDR", detail: tr("Nur auf Displays mit HDR. Aus: normales Bild (SDR).", "Only on displays with HDR. Off: the ordinary picture (SDR).", "Seulement sur les écrans HDR. Désactivé : image normale (SDR)."), on: $settings.hdr)
+            SwitchRow(title: "Metal 4", detail: tr("Bei schwarzem Bild oder Standbildern ausschalten.", "Turn it off if the picture is black or freezes.", "À désactiver si l’image est noire ou se fige."), on: $settings.metal4)
+            SwitchRow(title: tr("Ohne Wine", "Without Wine", "Sans Wine"),
+                      detail: tr("Silica startet das Spiel selbst. Gleiche Spielstände.", "Silica starts the game itself. The same saves.", "Silica lance lui-même le jeu. Mêmes sauvegardes."), on: $settings.withoutWine)
+            SwitchRow(title: tr("Mac-Mikrofon bei Bluetooth-Kopfhörern", "Mac microphone with Bluetooth headphones", "Micro du Mac avec un casque Bluetooth"),
+                      detail: tr("Besserer Ton im Spiel. Eingabe in Discord auf „Standard“ stellen.", "Better sound in the game. Set Discord’s input to “Default”.", "Meilleur son en jeu. Réglez l’entrée de Discord sur « Par défaut »."),
+                      on: $settings.macMicrophone)
+        }
+    }
+
+    private var performancePage: some View {
+        rows {
+            MemoryRow(memory: $settings.memory)
+            SwitchRow(title: tr("Pipelines vor dem Start bauen", "Build pipelines before the start", "Construire les pipelines avant le démarrage"),
+                      detail: tr("Weniger Hänger. Dauert beim ersten Mal rund 6 Minuten.", "Fewer hitches. Takes about 6 minutes the first time.", "Moins de saccades. Environ 6 minutes la première fois."), on: $settings.prebuild)
+            SwitchRow(title: tr("Texturkompression (Test)", "Texture compression (test)", "Compression des textures (test)"),
+                      detail: tr("Spart Speicher, sobald du einmal 5 Minuten gespielt hast.", "Saves memory once you have played for 5 minutes.", "Économise la mémoire après une partie de 5 minutes."), on: $settings.texCompress)
+            SwitchRow(title: tr("GPU-Zeiten messen", "Measure GPU times", "Mesurer les temps GPU"),
+                      detail: tr("Schreibt alle 5 Sekunden Messwerte ins Log.", "Writes measurements to the log every 5 seconds.", "Écrit des mesures dans le journal toutes les 5 secondes."), on: $settings.gpuTimes)
+        }
+    }
+
+    private var runsPage: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if logs.isEmpty {
+                Text(tr("Noch kein Lauf. Nach dem ersten Start steht hier sein Log.", "No run yet. After the first start its log is listed here.", "Aucune partie. Après le premier démarrage, son journal apparaît ici."))
+                    .font(.system(size: 13)).foregroundStyle(Theme.lilac)
+            }
+            ForEach(logs, id: \.self) { log in
+                HStack(spacing: 20) {
+                    Text(runName(log)).font(.system(size: 14)).monospacedDigit().foregroundStyle(Theme.paper)
                     Spacer()
-                    Button { shown = false } label: {
-                        Image(systemName: "xmark").font(.system(size: 15, weight: .bold)).foregroundStyle(Theme.lilac)
-                            .frame(width: 32, height: 32).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain).keyboardShortcut(.cancelAction).accessibilityLabel(tr("Schließen", "Close", "Fermer"))
-                }
-                if logs.isEmpty {
-                    Text(tr("Noch kein Lauf. Nach dem ersten Start steht hier sein Log.", "No run yet. After the first start its log is listed here.", "Aucune partie. Après le premier démarrage, son journal apparaît ici."))
-                        .font(.system(size: 13)).foregroundStyle(Theme.lilac)
-                }
-                VStack(spacing: 6) {
-                    ForEach(logs, id: \.self) { log in
-                        HStack(spacing: 16) {
-                            Text(runName(log)).font(.system(size: 14)).monospacedDigit().foregroundStyle(Theme.paper)
-                            Spacer()
-                            LinkButton(title: tr("Öffnen", "Open", "Ouvrir")) { NSWorkspace.shared.open(log) }
-                            LinkButton(title: tr("Im Finder", "In Finder", "Dans le Finder")) { NSWorkspace.shared.activateFileViewerSelecting([log]) }
-                        }
-                    }
+                    LinkButton(title: tr("Öffnen", "Open", "Ouvrir")) { NSWorkspace.shared.open(log) }
+                    LinkButton(title: tr("Im Finder", "In Finder", "Dans le Finder")) { NSWorkspace.shared.activateFileViewerSelecting([log]) }
                 }
             }
         }
-        .padding(.horizontal, 44).padding(.top, 44)
-        .frame(width: Theme.width, height: Theme.artHeight, alignment: .topLeading)
-        .background(Theme.ink)
-        .onAppear(perform: reload)
+        .padding(.top, 20)
     }
 
     /// "play-2026-12-23-2130.log" as "23.12.2026, 21:30", in English as "2026-12-23, 21:30", in French as "23/12/2026, 21:30".
@@ -915,7 +1012,8 @@ struct LauncherView: View {
         // Each way needs its own parts.
         .onChange(of: settings.withoutWine) { setup.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await updater.check() } }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in setup.stop(); fsr4.stop() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in setup.stop(); fsr4.stop(); runner.restoreMicrophone() }
+        .onAppear { if !runner.running { runner.restoreMicrophone() } }
         .ignoresSafeArea()
         .frame(width: Theme.width, height: Theme.height)
         .preferredColorScheme(.dark)

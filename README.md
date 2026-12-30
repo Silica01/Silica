@@ -115,11 +115,11 @@ Everything below has a working default; change it only if your Mac or your taste
 | **Global illumination** | `SILICA_GI_QUALITY=low\|medium\|high\|ultra` (wins over the menu). With rays on, **low makes shadow edges flicker**: keep medium or higher | `settings.ini` (medium with rays) |
 | **Render size** | `SILICA_UPSCALER_MODE=quality\|balanced\|performance\|ultra performance`, or F10 > Upscaler mode | `settings.ini` (balanced with rays) |
 | **Output resolution** | F10 > Resolution (takes effect at the next start), or `SILICA_RESOLUTION=1920x1080` | 1280x720 (`repro-native.sh`), 1920x1080 (`play-logged.sh`) |
-| **Frame generation** | F10 > Frame generation (MetalFX, macOS 26 or newer), or `SILICA_METALFX_FG=0` | on |
+| **Frame generation** | Launcher: Frame Generation > Off, x2 or x3. F10 > Frame generation (macOS 26 or newer), or `SILICA_METALFX_FG=0`. x3 (`SILICA_METALFX_FG_FRAMES=2`) shows two made frames between every two real ones; it needs Metal 4, no Wine and a 120 Hz display | on (x2) |
 | **Trackpad pressure** | On a Force Touch trackpad the click's pressure is an analog throttle and brake while driving. F10 > Controls, or `SILICA_TRACKPAD_PRESSURE=0` | on, driving only |
 | **Mouse look** | Click the window to capture the mouse; **F8** or **Option+Esc** releases it. F10 > Mouse look speed | on |
 | **Frame-rate counter** | F10 > Frame-rate counter, or `SILICA_METAL_FPS_OVERLAY=0` | on |
-| **Memory profile** | Launcher: Advanced > Memory profile. Scripts: `SILICA_SET=16gb` or `SILICA_SET=32gb` in front | `16gb` in the launcher app, on every Mac; `32gb` is experimental. Macs with 32 GB or less get a Metal budget of 45 % of memory automatically |
+| **Memory profile** | Launcher: Advanced > Performance > Memory profile. Scripts: `SILICA_SET=16gb` or `SILICA_SET=32gb` in front | `16gb` in the launcher app, on every Mac; `32gb` is experimental. Macs with 32 GB or less get a Metal budget of 45 % of memory automatically |
 
 Examples:
 

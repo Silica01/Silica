@@ -21,7 +21,7 @@ mod framework;
 mod locked;
 
 pub use abi::{Args, Incoming, TitleFn, give, ours};
-pub use cpu::{Behind, Cpu, Entry, Registers, callable, crossings, cpus, done, stack_bounds, unresolved, want_stack};
+pub use cpu::{Behind, Cpu, Entry, Registers, callable, crossings, cpus, done, short, stack_bounds, unresolved, want_stack};
 pub use fault::{Cause, Dispatch, Exception, Fault, Hook, add_fault_hook, on_exception, remove_fault_hook};
 pub use framework::{invalidate, is_ours, start};
 

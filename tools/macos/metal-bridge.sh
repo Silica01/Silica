@@ -1196,6 +1196,7 @@ static void sync_arm64_metal_view(void *mv_ptr)
 
 // The layer's size in pixels from its bounds and its window's scale, on the main thread; set as its drawable size when
 // it differs (the window was resized, or moved to a screen of another scale).
+static _Atomic int screen_hz; // the display's highest refresh rate, 0 not known yet
 static CGSize fit_layer(void)
 {
 #ifdef SILICA_HOST_BUILD
@@ -1210,6 +1211,8 @@ static CGSize fit_layer(void)
 #if defined(__aarch64__)
         sync_arm64_metal_view(metal_view);
 #endif
+        NSScreen *screen = game_window().screen ?: NSScreen.mainScreen;
+        atomic_store_explicit(&screen_hz, (int)screen.maximumFramesPerSecond, memory_order_relaxed);
         CGSize points = layer.bounds.size;
         CGFloat scale = window_scale();
         if (layer.contentsScale != scale) layer.contentsScale = scale;
@@ -2372,6 +2375,14 @@ static _Atomic int fg_prev_ready;
 static id<MTLTexture> fg_depth_r32f;
 static u64 fg_depth_w, fg_depth_h, fg_depth_fmt, fg_depth_usage;
 static id<MTLTexture> fg_motion_snap;
+// SILICA_SUN_MASK: the title's mask of the sun's shadow, of the same frame as the two above.
+static id<MTLTexture> fg_sun_mask;
+__attribute__((unused)) static int fg_sun_fresh; // copied since the last frame between
+__attribute__((unused)) static u64 fg_sun_w, fg_sun_h, fg_sun_fmt, fg_sun_usage;
+// SILICA_WIRE_OVERLAY: how near the wires are that it drew, of the same frame, at the upscaler's output size; 0 where none is.
+static id<MTLTexture> fg_wire_depth;
+__attribute__((unused)) static int fg_wire_fresh; // copied since the last frame between
+__attribute__((unused)) static u64 fg_wire_w, fg_wire_h, fg_wire_fmt, fg_wire_usage;
 static u64 fg_mv_w, fg_mv_h, fg_mv_fmt, fg_mv_usage;
 static id<MTLTexture> fg_prev_color;
 static u64 fg_prev_w, fg_prev_h, fg_prev_fmt, fg_prev_usage;

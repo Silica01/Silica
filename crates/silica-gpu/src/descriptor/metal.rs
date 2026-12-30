@@ -1393,6 +1393,7 @@ impl MetalHeap {
         let new_texback = meta.texback;
         let wrap_id = meta.wrap_id;
         let null_view = meta.null_view;
+        let mip = meta.mip;
         let words = if self.memory.is_some() {
             super::host::address_words(view.as_deref(), crate::shader_cache::descriptor_as_data())
         } else {
@@ -1489,7 +1490,8 @@ impl MetalHeap {
             self.slot_levels[idx_u].store(meta.level, Ordering::Relaxed);
         }
         let mut late = false;
-        if new_tex.is_some() || had_tex {
+        let has_tex = new_tex.is_some();
+        if has_tex || had_tex {
             let same_tex = match (if had_tex { stripe.get(&index) } else { None }, new_tex.as_ref()) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
@@ -1509,6 +1511,14 @@ impl MetalHeap {
                 };
                 if let Some(old) = &old_tex {
                     crate::metal::texture::remove_slot(old);
+                    // `SILICA_MIPS_ON_CARD`: the title gave the slot another mip handle. Work the GPU already has
+                    // reads the slot: at once it would find it null (the handle shows nothing before the next
+                    // drain), or a texture whose levels are not copied yet: an object black, or a tree gone, for a
+                    // frame. So the GPU writes the entry too, after that work ([`take_late`]).
+                    if mip != 0 {
+                        late = true;
+                        MIP_SLOTS_KEPT[usize::from(has_tex)].fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             } else if late_entries() && let Some(t) = &new_tex {
                 late = crate::metal::texture::queue_upload(t);
@@ -1708,10 +1718,11 @@ impl MetalHeap {
         ((old_tex.is_some() || old_depth.is_some()).then_some((None, old_tex, old_depth)), wrap_noted)
     }
 
-    /// Writes slot `index`'s entry, or with `SILICA_METAL_LATE_ENTRIES` has
-    /// the GPU write it after what was submitted before ([`take_late`]) when
-    /// it views a copy waiting for an upload (`late`) or the slot has such an
-    /// entry still to write: work already submitted keeps reading the old
+    /// Writes slot `index`'s entry, or has the GPU write it after what was
+    /// submitted before ([`take_late`]) when it is `late` (it views a copy
+    /// waiting for an upload, with `SILICA_METAL_LATE_ENTRIES`, or the slot
+    /// goes from a texture to a mip handle) or the slot has such an entry
+    /// still to write: work already submitted keeps reading the old
     /// one, and `old`, the texture it views, until then.
     fn set(&self, index: u32, entry: Entry, late: bool, old: Option<&Arc<crate::metal::texture::MetalTexture>>) {
         let i = index as usize;
@@ -2060,9 +2071,18 @@ pub(crate) fn take_late_writes() -> u64 {
     LATE_WRITES.swap(0, Ordering::Relaxed)
 }
 
+/// Slots given another mip handle while they showed a texture, whose old entry stood until the GPU wrote the new one,
+/// since the last [`take_mip_slots_kept`]: the handle showed nothing yet (the slot would have been null for the work
+/// the GPU had), or a texture already.
+static MIP_SLOTS_KEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn take_mip_slots_kept() -> [u64; 2] {
+    std::array::from_fn(|i| MIP_SLOTS_KEPT[i].swap(0, Ordering::Relaxed))
+}
+
 /// Whether entries wait to be recorded for the GPU ([`take_late`]).
 pub(crate) fn has_late() -> bool {
-    late_entries() && !LATE.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    !LATE.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
 }
 
 /// `SILICA_MIPS_ON_CARD`: slot `index` of the heap at `heap`,
@@ -4958,6 +4978,65 @@ mod tests {
         assert!(!late(), "and the slot takes entries at once again");
         h.set(5, entry(50), false, None);
         assert_eq!(read(5), entry(50));
+    }
+
+    /// A slot that shows a texture and is given a mip handle that shows none yet keeps its entry, and the texture,
+    /// until the GPU writes the new one; a slot that showed none is written at once.
+    #[test]
+    fn a_slot_given_another_mip_handle_keeps_its_texture_until_the_gpu_writes_it() {
+        let name = "a_slot_given_another_mip_handle_keeps_its_texture_until_the_gpu_writes_it";
+        let (Some(m), Some(h)) = (crate::metal::metal(), MetalHeap::new(false, 8)) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        const RGBA8_UNORM: u32 = 28;
+        let res = crate::resource::test_texture(16, 16, RGBA8_UNORM, 1);
+        let old = crate::metal::texture::texture(res).expect("Metal texture");
+        // A handle's shape (bit 62, a generation, an index) that no test hands out: it shows nothing.
+        let handle = 1u64 << 62 | 0x7ABC << 24 | 0xFF_FFF0;
+        assert!(crate::mips::is_handle(handle));
+        let resource = [3, 0, 0, 0, 256, 0, 256, 1 | 9 << 16, 71, 1, 0, 0, 0, 0];
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[2], desc[5]) = (71, 4, 0x1688, 9);
+        (desc[10], desc[11]) = (handle as u32, (handle >> 32) as u32);
+        let give = |index: u32, key: u64| {
+            let mut stripe = h.slot_locks[0].lock().unwrap_or_else(|e| e.into_inner());
+            let view = super::super::ViewPin { view: View::Placed(false, resource, desc), held: [0; 2] };
+            drop(h.write_view_in_stripe(&mut stripe, index, key, (key >> 32) as u32, Some(view), false));
+        };
+        // SAFETY: inside the entries.
+        let read = |i: usize| unsafe { h.entries.add(i).read() };
+        let shown = Entry { gpu: 0, view: 77, metadata: 0 };
+        {
+            let mut stripe = h.slot_locks[0].lock().unwrap_or_else(|e| e.into_inner());
+            crate::metal::texture::add_slot(&old);
+            crate::metal::texture::note_slot_level(&old, 0, true);
+            stripe.insert(5, old.clone());
+            h.tex_bits[0].fetch_or(1 << 5, Ordering::Release);
+            h.set(5, shown, false, None);
+        }
+        let holders = Arc::strong_count(&old);
+        give(5, 1 << 32 | 1);
+        assert_eq!(read(5), shown, "work the GPU has reads the old texture, not a null one");
+        assert_eq!(Arc::strong_count(&old), holders, "which the late entry holds in the slot's place");
+        assert!(has_late(), "the next submission writes the entry, without SILICA_METAL_LATE_ENTRIES too");
+        give(6, 1 << 32 | 2);
+        assert_ne!(h.late_bits[0].load(Ordering::Acquire) & 1 << 5, 0);
+        assert_eq!(h.late_bits[0].load(Ordering::Acquire) & 1 << 6, 0, "a slot that showed nothing is written at once");
+        let null = read(6);
+        let mut stream = crate::metal::Stream::default();
+        if let Some(staging) = take_late(&mut stream) {
+            let serial = m.submit(&mut stream).expect("submitted");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            drop(staging);
+        }
+        // Another test's submission may have taken it: it writes it too.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while h.late_bits[0].load(Ordering::Acquire) & 1 << 5 != 0 && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(read(5), null, "the GPU wrote the handle's null entry");
+        assert!(Arc::strong_count(&old) < holders, "and the old texture was let go");
     }
 
     #[test]
